@@ -310,4 +310,6 @@ ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt,profile \
 
 ---
 
-<font color="red">如果你觉得很有帮助，记得去 GitHub Star 一下 ⭐</font>
+```diff
+- 如果你觉得很有帮助，记得去 GitHub Star 一下 ⭐
+```
