@@ -20,8 +20,8 @@
             <Setter Property="BorderBrush" Value="#2C313A"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="10"/>
-            <Setter Property="Padding" Value="16,14"/>
-            <Setter Property="Margin" Value="0,0,0,12"/>
+            <Setter Property="Padding" Value="16,12"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
         </Style>
 
         <Style x:Key="KeyText" TargetType="TextBlock">
@@ -76,7 +76,7 @@
         </Style>
     </Window.Resources>
 
-    <Grid Margin="22,20,22,18">
+    <Grid Margin="22,16,22,14">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -104,7 +104,7 @@
                         <TextBlock Text="项目介绍" FontSize="13.5" FontWeight="SemiBold"
                                    Foreground="#DDE1EA" Margin="0,0,0,7"/>
                         <TextBlock x:Name="IntroText" Style="{StaticResource ValText}"
-                                   Foreground="#B9C0CC" FontSize="12.5" LineHeight="20"
+                                   Foreground="#B9C0CC" FontSize="12.5" LineHeight="19"
                                    Text=""/>
                     </StackPanel>
                 </Border>
@@ -117,6 +117,7 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
@@ -133,6 +134,15 @@
                         <TextBlock Grid.Row="2" Grid.Column="0" Text="项目地址" Style="{StaticResource KeyText}"/>
                         <TextBlock Grid.Row="2" Grid.Column="1" x:Name="UrlText" Style="{StaticResource LinkText}"
                                    MouseLeftButtonUp="OnUrlClick" ToolTip="点击在浏览器里打开"/>
+
+                        <!-- Star 提示：红色，放在项目地址下面（文案见 AboutWindow.xaml.cs 的 StarHint） -->
+                        <TextBlock Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2"
+                                   x:Name="StarText"
+                                   Text="如果你觉得很有帮助，记得去 GitHub Star 一下"
+                                   FontSize="12.5" FontWeight="SemiBold"
+                                   Foreground="#FF6B6B"
+                                   TextWrapping="Wrap"
+                                   Margin="0,9,0,0"/>
                     </Grid>
                 </Border>
 
@@ -171,7 +181,7 @@
                         </Grid>
 
                         <!-- 捐赠须知：金额上限必须写清楚，别让人扫码之后才发现不对 -->
-                        <Border Margin="0,14,0,0" CornerRadius="8" Padding="12,10"
+                        <Border Margin="0,12,0,0" CornerRadius="8" Padding="12,10"
                                 Background="#2A2118" BorderBrush="#5A4428" BorderThickness="1">
                             <StackPanel>
                                 <TextBlock Text="捐赠须知" FontSize="12.5" FontWeight="SemiBold"

@@ -22,6 +22,9 @@ public partial class AboutWindow : Window
     private const string Mail = "10853913@qq.com";
     private const string ProjectUrl = "https://github.com/fogyisland/ScreenLink";
 
+    /// <summary>「项目地址」下面那句红色的 Star 提示。</summary>
+    private const string StarHint = "如果你觉得很有帮助，记得去 GitHub Star 一下";
+
     /// <summary>PayPal 链接。留空则显示「即将支持」。</summary>
     private const string PaypalUrl = "";
 
@@ -57,6 +60,7 @@ public partial class AboutWindow : Window
         AuthorText.Text = Author;
         MailText.Text = Mail;
         UrlText.Text = ProjectUrl;
+        StarText.Text = StarHint;
 
         // ---- 版本号：读程序集，不硬编码 ----
         try
