@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- TFM 不带 Windows SDK 版本号：省掉 24 MB 的 CsWinRT 投影，见 Core 里的注释 -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RootNamespace>ScreenLink.Windows.Test</RootNamespace>
+    <AssemblyName>MfTest</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="8.0.10" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ScreenLink.Windows.Core\ScreenLink.Windows.Core.csproj" />
+  </ItemGroup>
+</Project>

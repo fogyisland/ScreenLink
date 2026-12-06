@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- TFM 不带 Windows SDK 版本号：省掉 24 MB 的 CsWinRT 投影，见 Core 里的注释 -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RootNamespace>ScreenLink.Windows</RootNamespace>
+    <AssemblyName>ScreenLink</AssemblyName>
+    <UseWPF>true</UseWPF>
+    <!--
+        托盘图标要用 WinForms 的 NotifyIcon。
+        ⚠️ UseWindowsForms=true 会把 System.Windows.Forms 加进**隐式** using，
+           于是 `Application` / `LinkState` / `Color` 这些名字在 WPF 文件里会变成二义的 ——
+           所以那些地方都写成**完全限定名**。
+    -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!--
+        exe 本身的图标（任务栏按钮、Alt-Tab、资源管理器、开始菜单）。
+        没有这一行，exe 用的是系统默认图标。
+    -->
+    <ApplicationIcon>..\ScreenLink.Windows.Core\Assets\screenlink.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\ScreenLink.Windows.Core\ScreenLink.Windows.Core.csproj" />
+  </ItemGroup>
+
+</Project>

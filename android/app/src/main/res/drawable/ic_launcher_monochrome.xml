@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    单色图标（Android 13+ / API 33 的"主题图标"）。
+
+    系统只取 alpha 通道当形状，自己上色，所以这里只要剪影。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 显示器外框 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M26,30h56a6,6 0 0 1 6,6v34a6,6 0 0 1 -6,6h-56a6,6 0 0 1 -6,-6v-34a6,6 0 0 1 6,-6zM26,36v34h56v-34z" />
+    <!-- 底座 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M46,80h16v4h-16zM38,84h32v4h-32z" />
+    <!-- 无线信号：一个点 + 两道弧 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M84,20m-4,0a4,4 0 1,0 8,0a4,4 0 1,0 -8,0" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M88,30a14,14 0 0 1 0,20" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M95,24a24,24 0 0 1 0,32" />
+</vector>

@@ -1,0 +1,83 @@
+; ---------------------------------------------------------------------------
+; ScreenLink Virtual HID Keyboard —— 安装信息
+;
+; 这是一个 root 枚举出来的软件设备（背后没有真实硬件）。
+; 真正的"虚拟 HID 键盘"是 vhf.sys（VHF 框架）创建出来的，
+; 所以本设备的 LowerFilters 必须是 vhf。
+;
+; ⚠️ [Manufacturer] 里的平台列表写成 NTx86 / ntamd64（不带版本号），
+;    这样任何版本的 Windows 都能匹配上 —— 带 ".10.0...22000" 的写法
+;    在部分新版本 Windows 上匹配不到，设备就永远建不出来。
+; ---------------------------------------------------------------------------
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerString%
+DriverVer=01/01/2026,1.0.0.0
+CatalogFile=screenlinkvirtualhid.cat
+PnpLockdown=1
+
+[ControlFlags]
+ExcludeFromSelect=*
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskDesc%,,,
+
+[SourceDisksFiles]
+ScreenLinkVirtualHid.sys=1
+
+[Manufacturer]
+%ManufacturerString%=Standard,NTx86,ntamd64,ntarm64.10.0...22000
+
+[Standard.NTx86]
+%DeviceDesc%=Device,Root\ScreenLinkVirtualHid
+
+[Standard.NtAMD64]
+%DeviceDesc%=Device,Root\ScreenLinkVirtualHid
+
+[Standard.ntarm64.10.0...22000]
+%DeviceDesc%=Device,Root\ScreenLinkVirtualHid
+
+; ---- 驱动文件 ----
+[Device.NT]
+CopyFiles=KMDriverCopy
+AddReg=Device_AddReg
+
+[Device.NT.HW]
+AddReg=Device_AddReg
+
+; ---- vhf.sys 必须挂在本设备下面（虚拟 HID 设备就是它创建的）----
+[Device_AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
+
+; ---- 服务 ----
+[Device.NT.Services]
+AddService=ScreenLinkVirtualHid,0x00000002,Service_Inst
+
+[Device.NT.Wdf]
+KmdfService=ScreenLinkVirtualHid,WdfSect
+
+[WdfSect]
+; 必须和 build-msvc.ps1 的 -KmdfVersion 一致（当前 1.35，对应 26100 上的运行时）。
+KmdfLibraryVersion=1.35
+
+[Service_Inst]
+DisplayName=%SvcDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ScreenLinkVirtualHid.sys
+
+[KMDriverCopy]
+ScreenLinkVirtualHid.sys
+
+[Strings]
+ManufacturerString="ScreenLink"
+DeviceDesc="ScreenLink Virtual HID Keyboard"
+SvcDesc="ScreenLink Virtual HID Keyboard"
+DiskDesc="ScreenLink Virtual HID Keyboard Install Disk"

@@ -1,0 +1,461 @@
+# ScreenLink — 项目记忆（AGENTS.md）
+
+> 这是给"以后接手这个仓库的 AI/人"看的速查表。**每次开工前先读这个**。
+> 详细设计见 `docs/`：协议 `PROTOCOL.md`、服务架构 `SERVICE-ARCHITECTURE.md`、
+> 编码器 `MF-ENCODER-NOTES.md`、通用化 `GENERALIZATION-PLAN.md`。
+
+## 一、项目是什么
+
+Windows 端把桌面**投到安卓平板**，平板当"第二块屏"（可触控回传）。
+
+- `windows/ScreenLink.Windows.Core` —— 共享库：采集（ThreadedCapture/ScreenCapture）、
+  编码（H264Encoder/Media）、传输（LinkSession/AdbTunnel/LanDiscovery）、
+  协议（Protocol.cs）、配置（ServiceOptions/OptionsStore/SessionCatalog）
+- `windows/ScreenLink.Service` —— Windows 服务（Session 0），管配置、拉代理、转发 CAD
+- `windows/ScreenLink.Agent` —— 跑在**交互式会话**里的采集代理（真正干活的是它）
+- `windows/ScreenLink.Windows` —— WPF 主界面（设置 + 日志 + 托盘）
+- `windows/MfTest` —— 诊断工具集（协议 dump、编码器探针、截屏、内存测试…）
+- `windows/ScreenLink.VirtualHid` —— 旧的内核态 KMDF 虚拟 HID 驱动（**已弃用**，见下）
+- `windows/ScreenLink.VirtualHidUmdf` —— 新的 UMDF2+VHF 虚拟 HID 驱动（spike 中）
+- `android/` —— 平板端（Kotlin，协议在 `protocol/Protocol.kt`）
+
+## 二、构建 / 测试 / 部署
+
+```powershell
+# Windows（Release）
+cd D:\Screen\windows
+dotnet build ScreenLink.Windows\ScreenLink.Windows.csproj -c Release
+# ⚠️ 别用 PublishSingleFile：三个 exe 会各拷一份 Core.dll，体积翻倍还没更快
+dotnet publish ScreenLink.Windows\ScreenLink.Windows.csproj -c Release -r win-x64 `
+  --self-contained false -p:PublishSingleFile=false -o ..\UP\Windows
+
+# Android
+cd D:\Screen\android
+.\gradlew.bat :app:testDebugUnitTest --offline     # 53 个测试
+.\gradlew.bat :app:assembleDebug --offline
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+
+# 部署（必须先停服务，否则 exe 被占用）
+Stop-Service ScreenLink -Force
+Get-Process ScreenLink, ScreenLink.Agent, ScreenLink.Service | Stop-Process -Force
+Copy-Item "D:\Screen\UP\Windows\*" "C:\Program Files\ScreenLink\" -Recurse -Force
+Start-Service ScreenLink
+```
+
+**一键出成品**（Windows + Android 都发到 `UP\`，见下节）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build-up.ps1
+```
+
+Android 装机：`D:\Screen\tools\platform-tools\adb.exe`，设备 `30481af8`
+（Xiaomi Pad 6S Pro 12.4）。平板端截图：`adb shell screencap -p /sdcard/x.png` + `adb pull`。
+
+## 二之二、产品安装器（Inno Setup）
+
+```powershell
+# 产出真正的安装包 installer\output\ScreenLink-Setup-1.0.0.exe（约 20 MB）
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Rid win-arm64
+```
+
+- `installer/ScreenLink.iss` —— 安装脚本（服务注册/卸载、快捷方式、Program Files、可选的虚拟 HID 组件）
+- `installer/build-installer.ps1` —— 先 publish 三件套到 `installer\staging`，再调 ISCC
+- 需要 Inno Setup：`winget install --id JRSoftware.InnoSetup -e`（装到 `%LOCALAPPDATA%\Programs\Inno Setup 6`）
+- **Inno 官方没有中文语言包**，用社区的简体中译：
+  `https://raw.githubusercontent.com/kira-96/Inno-Setup-Chinese-Simplified-Translation/main/ChineseSimplified.isl`
+  存到 `%LOCALAPPDATA%\Programs\Inno Setup 6\Languages\ChineseSimplified.isl`
+- **安装/卸载的两个坑**（实测）：
+  - 安装前要**停服务 + 结束 Agent/界面进程**（exe 被锁 → 退出码 5）；
+    但**不要**用 `AppMutex`（静默安装时会弹确认框并默认取消 → 退出码 1）
+  - 卸载时要先 `sc config start= disabled`，否则"失败自动重启"会把服务拉起来，
+    服务删不掉、文件也因占用而残留
+- `installer\ScreenLink.iss` 里段级注释用 `;`（`{ }` 只在 [Code] 段里合法）
+
+## 二之三、成品目录 `UP\`（绿色版，非安装包）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build-up.ps1
+# 产物：
+#   UP\Windows\   三件套 + adb + 图标   （65 文件 / 16.3 MB，其中 adb 占 9.5 MB）
+#   UP\android\   ScreenLink.apk        （0.83 MB）
+```
+
+和 `二之二` 的区别：`installer\` 产出 **Setup.exe**（装到 Program Files、注册服务）；
+`tools\build-up.ps1` 产出 **解压即用的绿色版**（自己用 / 给同事试用）。
+
+### 为什么是「共享目录」而不是「三个单文件 exe」
+
+实测（2026-12-06，同一台机器）：
+
+| 方案 | 体积 | 文件数 | 界面启动 | 内存 |
+|---|---|---|---|---|
+| 3×单文件（TFM 带 SDK 版本） | 85.8 MB | 4 | — | — |
+| 3×单文件（TFM 去掉版本） | 12.7 MB | 4 | 0.88 s | 121 MB |
+| **共享目录（TFM 去掉版本）** | **6.5 MB** | 55 | 0.94 s | 121 MB |
+| 自包含共享目录 | 147.7 MB | 287 | — | — |
+
+- **省一半体积**：三个 exe 共用同一份 `ScreenLink.Windows.Core.dll` + Vortice/SharpGen；
+  单文件模式会各拷一份
+- **启动速度一样**（0.88 vs 0.94 s，噪声范围内）。单文件首次运行要往 `%TEMP%\.net\` 解包
+- **不能合成一个 exe**：服务在 Session 0，必须用 `CreateProcessAsUser` 在**用户会话**里
+  另起 Agent 和界面 —— 那是两个独立进程且必须跨会话。三个 exe 是架构决定的
+
+### ⚠️ TFM 里的 Windows SDK 版本号 = 24 MB
+
+`<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>` 会让 MSBuild 自动拉
+CsWinRT 投影包，产出 **`Microsoft.Windows.SDK.NET.dll`（24 MB）**。
+但本项目**一个 WinRT API 都没用**（采集走 P/Invoke + Vortice，编码走 Media Foundation）。
+改成 `net8.0-windows` 后单程序从 27 MB 降到 3 MB。
+
+> DPI 感知由 `app.manifest` 显式声明（`PerMonitorV2`），**不受 TFM 影响**，已实测界面无变化。
+> 以后真要再用 WinRT API（比如 `GraphicsCapturePicker`），就得把版本号加回来。
+
+### 单文件 exe 的解包代价
+
+`PublishSingleFile=true` 的 exe 每次启动都往 `%TEMP%\.net\<hash>\` 解包（本站实测
+现网部署产生了 7.8 MB 的临时副本）。改共享目录后这笔开销和磁盘占用都没了。
+
+### `Microsoft.Extensions.*` 是从哪来的
+
+`ScreenLink.Service` 用了 `Microsoft.Extensions.Hosting`（8.0.x）。它**不占多少**（几百 KB），
+但会带 `System.Diagnostics.EventLog*.dll`（约 950 KB）。真要进一步压体积，
+可以把服务改成手写 `ServiceBase`——**不建议**，为 1 MB 牺牲可维护性不值。
+
+
+## 三、⚠️ 血泪规则（违反过就要付出代价）
+
+### 1. 绝不用 PowerShell 的 Get-Content / Set-Content 读写源码
+
+`Get-Content -Raw` 按 **ANSI(cp936)** 解码 UTF-8，`Set-Content -Encoding UTF8` 再写回 →
+**中文全变乱码、还会吃掉换行和引号**。
+2026-12-04 就是这么把 `ScreenLinkService.kt`（1800 行）弄坏的，事后靠 .NET 的 cp936 编码器
+手工逆映射 + 421 个洞的词频/标点打分才还原回来。
+
+**正确做法**：
+
+```powershell
+$t = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
+[System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
+```
+
+或者直接用 edit / write 工具。
+
+### 2. `.ps1` 必须带 UTF-8 BOM
+
+PowerShell 5.1 读**无 BOM** 的 .ps1 会按 ANSI 解码 → 中文注释变乱码 → **语法错误**
+（`Unexpected token`）。写完 .ps1 立刻补 BOM：
+
+```powershell
+[System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($true)))
+```
+
+### 3. 写完代码后必须自查编码
+
+```powershell
+# 有没有乱码（乱码串按 gb18030 编码回来必然是合法 UTF-8）
+python -c "..."   # 见 docs/GENERALIZATION-PLAN.md 里的扫描脚本思路
+```
+
+### 4. 改完 .xaml 必须编译 + 启动验证
+
+WPF 的 XAML 是**运行时解析**的，编译能过但**启动就崩**（`XamlParseException`）。
+崩溃点通常是：
+
+- `Command="SomeCommandName"` —— 字符串会喂给 `CommandConverter`，它只认内置命令名，
+  认不出就抛 `NotSupportedException`。改用 `RoutedUICommand` 资源 + `{StaticResource}`。
+- `Modifiers="None"` —— `ModifierKeysConverter` 不认 "None"。不写 Modifiers 属性本身就是 None。
+
+**验证 WPF 界面改动的标准流程**（比"编译过"强得多，能抓到运行时解析错误）：
+
+```powershell
+# 1) 编译（抓 XAML 语义错误，比如属性名不存在）
+dotnet build ScreenLink.Windows\ScreenLink.Windows.csproj -c Release
+
+# 2) 发布 + 部署（先停服务，否则服务会把老 exe 重新拉起来，测的其实是老版本）
+dotnet publish ... -p:PublishSingleFile=true -o windows\publish
+Stop-Service ScreenLink -Force
+Get-Process ScreenLink, ScreenLink.Agent -ErrorAction SilentlyContinue | Stop-Process -Force
+Copy-Item windows\publish\ScreenLink.exe "C:\Program Files\ScreenLink\" -Force
+
+# 3) 启动（不要带 --tray，否则窗口不显示，只有托盘图标）
+Start-Process "C:\Program Files\ScreenLink\ScreenLink.exe"
+
+# 4) 截图：RDP 会话里 CopyFromScreen 会失败 → 用 PrintWindow(hwnd, dc, 2)
+#    （MfTest 里 CapAb.cs / CapCmp.cs 有现成实现）
+```
+
+**用 UI Automation 点按钮 + 截图**，比肉眼点靠谱（能重复、能断言）：
+
+```powershell
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$root=[System.Windows.Automation.AutomationElement]::RootElement
+$cond=New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ProcessIdProperty, (Get-Process ScreenLink).Id)
+$w=$root.FindAll([System.Windows.Automation.TreeScope]::Children,$cond)[0]
+$btnCond=New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Button)
+foreach($b in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btnCond)){
+  if($b.Current.Name -eq '设置'){ $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+}
+```
+
+### 4.1 WPF 的几个 API 陷阱（2026-12-05 踩到）
+
+- **`GradientStop` 没有 `StopOpacity` 属性** —— XAML 编译期报 MC3072。
+  半透明要写进颜色的十六进制里：`Color="#99000000"`（前两位 = alpha）。
+- **`Transform3DGroup` 不能赋给 `RenderTransform`** —— 两套继承链：
+  `Transform`（2D）≠ `Transform3D`（3D）。`UIElement.RenderTransform` 只吃 2D 的 `Transform`。
+  真 3D 得用 `Viewport3D` + `ContentVisual3D`，但那样**命中测试全废**
+  （`ContentVisual3D` 不参与 hit test）→ 里面的下拉框/复选框点不动。
+  所以"翻页"这种效果用 2D 的 `ScaleTransform` + `RotateTransform` 模拟就够了。
+- **`RotateTransform3D` 没有 `AxisAngleY`** —— 它的旋转角在 `Rotation` 属性里
+  （`AxisAngleRotation3D`），但因为上面那条用不上。
+- **`Button` 在这个项目里是二义的** —— `UseWindowsForms=true` 把
+  `System.Windows.Forms.Button` 也加进了隐式 using。写 `System.Windows.Controls.Button`。
+- **`Storyboard.SetTargetProperty` 要 `PropertyPath`，不是 `DependencyProperty`** ——
+  `new System.Windows.PropertyPath(UIElement.OpacityProperty)`。
+
+### 5. ANSI 工具读的文件必须是纯 ASCII（2026-12-05 踩到）
+
+`makecat` / `inf2cat` / `signtool` 这类老工具按**系统 ANSI 代码页（936）**读文件。
+UTF-8 中文里有些汉字的**次字节是 0x5C（反斜杠）** → 被当成续行符 → **把下一行吞进注释**。
+
+同一个坑在 **MSVC** 上也成立：源文件里有中文注释又不加 `/utf-8` 时，MSVC 按 936 读，
+某行中文的尾字节 0x5C 会把行尾"续"到下一行 → 注释错位 → 后面全是语法错误
+（表现为莫名其妙的 "p 未声明"）。
+
+- `.c/.h` 编译：**必须加 `/utf-8`**（否则中文注释会吃掉代码）
+- `.rgs` / 给 ANSI 工具读的清单文件：**只写 ASCII**（中文注释直接删掉）
+
+### 6. Android：`onCreate` 里 `lateinit` 的初始化顺序（2026-12-05 踩到）
+
+平板 App 更新后**启动即退出**（`kotlin.UninitializedPropertyAccessException: lateinit property prefs
+has not been initialized`）。原因：`setupCalibration()` 在 `prefs = getSharedPreferences(...)`
+**之前**被调用，而滑块的 `apply()` 里要 `prefs.edit()`。
+
+Kotlin 编译器**不会**报这个错（`lateinit` 就是把检查推迟到运行时），所以：
+
+- 改完 `MainActivity.onCreate` **必须真机启动验证**（`adb install -r` + `am start` + 看 logcat），
+  光 `assembleDebug` 通过不代表能起来；
+- 凡是 `setupXxx()` 会在初始化时**立刻读/写偏好**的，偏好必须在它之前就绪；
+- 附带坑：`setupCalibration()` 的 `apply()` 会把当前偏移**写回** prefs，
+  所以 `calibX/calibY` 也必须**先**从 prefs 读回来 —— 否则用户调好的校准每次启动都被清零
+  （这种"不崩但丢设置"的 bug 比崩溃更阴）。
+
+### 7. 触摸/键盘链路的 5 个坑（2026-12-05 一次全挖出来）
+
+**① 涟漪画在了错误的坐标系里**
+`TouchRippleView` 是 `container` 的子 View，但触摸坐标 `event.getX()` 是
+**videoView（SurfaceView）** 的视图坐标 → 圆圈会画在手指左边几百像素处。
+画之前必须 `+ videoView.left / + videoView.top` 换算到容器坐标。
+
+**② 功能键一次点击发两遍**
+`FunctionKeyBar.addKey()` 里同时挂了 `setOnClickListener`（UP 时触发）
+**和** `enableRepeat()`（DOWN 时立刻触发）→ 按一次发两个键
+（Windows 上 Tab 跳两个字段）。**普通键只能留触摸监听器**，
+修饰键才用 `setOnClickListener`。
+
+**③ 采集端取帧取了"最旧"的一帧 → 白白多 1~2 帧延迟**
+`ThreadedCapture.TryTakeFrame` 原来按采集序号取**最旧**的。
+采集是流水线（多线程并行，产出比发送快），队列里常驻 1~2 帧旧画面，
+取最旧 = 屏幕上显示的是 40~80ms 前的内容，而那些帧**根本没人看**。
+→ 现在永远取**最新**的一帧，更旧的直接丢（缓冲还回池子）。
+
+**④ 自适应分辨率无限震荡（每次震荡都重建编码器 + 平板解码器）**
+判断依据原来是"单帧耗时"（采集+编码+发送），但采集是流水线 ——
+消费端取帧时**有时**要等新帧（35ms），**有时**帧早转好了（0.1ms），
+这个值在 0 和 37 之间乱跳 → 缩放系数 `100% → 90% → 97% → 100%` 无限循环，
+实测**每 10 秒一次**，画面周期性卡顿。
+→ 改用**实测帧率**（`MeasuredFps`，1 秒窗口）跟目标帧率比：
+明显达不到（< 目标×0.75）才降一档；升回去要求**连续两次**达标（迟滞）；
+降了还不见效就恢复并停止折腾。
+
+**⑤ 滚轮慢速滑动完全滚不动**
+协议里 Scroll 的 `y` 以前是"每秒多少屏"（小数），
+Windows 侧 `SendScroll((int)ev.Y)` **直接截断** → 0.6 屏/秒变成 0 → 滚不动。
+→ 现在 `y` 的单位是**滚轮格数（可小数）**，Windows 侧用 `_scrollCarry` **累积零头**
+（攒够一整格才发，一格不丢）；平板端一次甩动按惯性（0.25 秒）换算格数，
+并**拆成 5 步、每步隔 40ms** 发出去 → Windows 上是平滑滚动不是瞬移。
+（协议语义变更，`docs/PROTOCOL.md` 已同步）
+
+### 怎么验证"点得准不准"（别再靠猜）
+
+坐标链有 4 段，每段都能单独证伪：
+
+| 环节 | 怎么证伪 |
+|---|---|
+| 平板：手指 → 归一化坐标 | App 日志「触摸链: raw=… view=… vv.left=… rect=… video=… -> norm=(x,y)」 |
+| Windows：归一化 → 桌面绝对坐标 | Agent 日志「触摸回传: Down 归一化(…) → 桌面(x,y)，区域 …」 |
+| 注入：桌面坐标 → 真实光标 | Agent 日志「注入校验: 请求(x,y) 实际(x,y) 偏差(dx,dy)」 |
+| 端到端 | 平板上点视频**最左/最右边缘** → 桌面坐标应分别≈0 和 ≈区域宽 |
+
+**注入校验**（`VerifyCursor`，注入完立刻 `GetCursorPos` 对比）是关键的一环：
+偏差≈0 → 注入没问题，偏移在上游；偏差几十像素 → 注入这一环坏了。
+实测平板上三个点（最左/中/最右）偏差都是 **1px**（纯取整）→ 链路是准的。
+
+### adb 输入注入：平板行，手机不行（但 monkey 行）
+
+- 平板 `30481af8`：`adb shell input tap/swipe` **完全可用** → 可以自动化测手势
+- 手机 `2b246389`（Xiaomi 15 Ultra / HyperOS）：`input tap/keyevent` **全部无效**
+  - 报错：`SecurityException: Injecting input events requires ... INJECT_EVENTS permission`
+  - **不是权限没授予**！`dumpsys package com.android.shell` 显示
+    `android.permission.INJECT_EVENTS: granted=true`
+  - 真正的原因：HyperOS 的「USB 调试（**安全设置**）」没开。
+    `sendevent` 也一样 `Permission denied`（触摸屏节点 `/dev/input/event7`
+    是 `root:input` 660，shell 不在 `input` 组）
+  - **绕过办法：`adb shell monkey`** —— monkey 是 instrumentation，自带注入权限，
+    能正常派发触摸（logcat 里能看到 `Monkey touch` 设备被创建）
+- 手机上没装 `uiautomator` 的 dump 权限（`uiautomator dump` 拿到的
+  是**别的 App** 的层级），别拿它当依据
+
+### 手机上的设置面板：宽度别乱改（已还原成 760dp）
+
+设置浮层是**固定 `760dp` 宽、两列**，居中显示。
+
+| 设备 | 横屏可用宽 | 760dp 是否放得下 |
+|---|---|---|
+| 平板 Pad 6S Pro（3048x2032 @400dpi） | 1219dp | 放得下（占 62%） |
+| 手机 15 Ultra（2400x1080 @450dpi） | 853dp | 放得下（占 89%） |
+
+**所以两个设备共用一套布局就够了，不需要资源限定符、也不需要运行时判断列数。**
+
+> ⚠️ 踩过的坑（2026-12-05）：曾经把宽度从 760dp 改成 **1100dp**（理由是"平板有 1219dp，
+> 用满一点好看"）→ 平板上面板占了 90%、显得过宽；同时一不做二不休又加了一整套
+> `layout-sw600dp/` 双布局 + `ui/SettingsLayout.kt` 运行时判定 + 单测 + `onConfigurationChanged` 里
+> `recreate()` 的分支。**这套东西全部已删除**，回到 760dp 单布局。
+> 教训：**没量过实际效果就别改布局常量**；改宽度前先算 `屏幕宽dp ÷ 760dp` 的占比。
+
+- 桌面图标名字用 `values-sw600dp/strings.xml` 区分（平板叫「ScreenLink 副屏 · 平板」）——
+  这条**保留**，它跟布局无关，纯改名，对 Windows 端零影响
+- 面板高度是 `wrap_content`（内容本身一屏放得下，不需要滚）
+- 若将来 MiniLED/折叠屏把横屏宽度压到 760dp 以下，**那时再加限定符**，别提前抽象
+
+> **为什么不拆成两个 APK**（`ScreenLinkForAndroidMobile` / `ScreenLinkForAndroidPad`）：
+> Windows 端到处硬编码了包名 `com.screenlink.android`
+> （`ServiceOptions.AndroidPackage` / `.AndroidActivity`、
+> `AdbTunnel` 的 quit.flag 路径两处、`LaunchAndroidAppAsync` 的默认参数）
+> —— 拆两个包名就得让 Windows 端先探测装的是哪个，多一套状态机；
+> 用户还得自己判断装哪个；协议/UI/逻辑维护两份。
+> **两套设备共用 760dp 一套布局，连限定符都不用。**
+
+## 四、这台机器的环境事实（省得重新查）
+
+- 物理小主机 `Win Element M10`，**Intel N150** + 真核显（`Intel(R) Graphics`，驱动 32.0.101.7088）
+- `HypervisorPresent=True` 是**本机开了 Hyper-V/VBS**，不是虚拟机
+- **HVCI（内存完整性）= 1** + `testsigning=Yes` → **test-signed 内核驱动被拒**
+  （`MiVerifyImageHeader` → 487 / 0xC000026C，压根不进 DriverEntry）
+- 会话布局：Session 0 = 服务，Session 1 = 物理控制台（真核显，1920×1080），
+  RDP 会话另开（`Microsoft Remote Display Adapter`）
+- 我这个 shell 在 RDP 会话里 → 截图用 `PrintWindow(hwnd, dc, 2)`（`CopyFromScreen` 会失败），
+  记得 `SetProcessDPIAware()`，否则窗口尺寸会差一个缩放倍数
+- 平板上的"副屏"下拉只列**代理会话**的显示器（正确）；Windows 端列的是**本会话**的（错，P1 待改）
+
+## 五、虚拟 HID 驱动：血泪史 + 现状
+
+### 三个蓝屏根因（都已修，详见 `windows/ScreenLink.VirtualHid/README.md`）
+
+| BUGCHECK | 根因 | 修法 |
+|---|---|---|
+| 0x7E | `/entry:DriverEntry` 跳过 `FxDriverEntryWorker` → `WdfFunctions_01033` 为 NULL | 必须 `/entry:FxDriverEntry` |
+| 0x1A | 手改 PE 头 / lld-link 产出**特性为 0 的节** → 崩在 `MiMakeDriverPagesPrivate` | 只用 MSVC+WDK，畸形包已清理 |
+| 0x0A | `tools/` 下改 PE 头再 `sc create` 灌内核 | 这条路径永久废弃 |
+
+### 为什么还要换 UMDF
+
+即使代码对了，**开着 HVCI 的机器上内核驱动装不上**（见上）。
+UMDF 2.0 驱动跑在用户态（WUDFHost.exe）：HVCI 管不到、崩了只重启宿主、**不可能蓝屏**，
+而且用户态驱动只要 **attestation 签名**（不需要 WHQL）就能分发 —— 通用化的关键。
+
+### 新驱动（`windows/ScreenLink.VirtualHidUmdf/`）的进度
+
+驱动写完、**编译通过**，链接只差一个库：把
+`C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\ucrt\x64\ucrt.lib`
+加进 `build-umdf.ps1` 的 `/link` 行（编译器把 `SL_Zero` 的循环识别成了 `memset`）。
+
+UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
+
+- 必须 `#include <windows.h>` 在 `<wdf.h>` 之前；**不能** include `<ntddk.h>`
+- `EvtDeviceAdd` 返回 **NTSTATUS**，签名 `(WDFDRIVER, PWDFDEVICE_INIT)`
+- `WdfDriverCreate` 是 **5 参数**（多 DriverAttributes）
+- `WdfDeviceInitSetFileObjectConfig` 返回 **void**
+- 没有 `DeviceGetContext` 宏 → 用全局结构体
+- 导入库：`WdfDriverStubUm.lib`（`Lib\wdf\umdf\x64\<ver>\`）+ `VhfUm.lib`（`Lib\<ver>\um\x64\`）
+- 链接要显式带 `ntdll.lib kernel32.lib`（入口点改成 DriverEntry 后 CRT 不会被拉进来）
+- INF 关键行：`Include = hidvhf.inf` + `Needs = vhfservice.NT` + `Needs = WUDFRD_UpperFilter.NT`
+  （本驱动是 VHF 服务之上的**上层过滤器**），设备是 root 枚举（`devcon install`）
+
+参考实现（社区里成熟的 UMDF2+VHF 项目）：`lurebat/WinUHid`（已拉到 `%TEMP%\opencode\winuhid`）。
+**但它的 INF 结构是错的**，要按微软自己的 UMDF INF（`C:\Windows\INF\ehstorpwddrv.inf`）来写：
+
+| 段 | 作用 | 写错的后果 |
+|---|---|---|
+| `[模型.CoInstallers]` + `HKR,,CoInstallers32,0x00010000,"WUDFCoInstaller.dll"` | 挂上 UMDF 的 co-installer | **没有它 coinstaller 根本不跑** → 设备显示"OK"但里面没有驱动 |
+| `[模型.Services]` + `AddService = WUDFRd,0x1fa,WUDFRD_ServiceInstall` | 装 WUDFRd 宿主 | 设备被当成内核设备 |
+| `[模型.Wdf]` + `UmdfService`/`UmdfServiceOrder` | 声明 UMDF 驱动 | 服务键不建（键在 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\<名>`，**不在** `Services` 下）|
+| `[模型.hw]`（**不是** `.NT.HW`） | 硬件相关 | 匹配不上 |
+| `UmdfLibraryVersion` | WDF 版本声明 | ① 写成 `$UMDFVERSION$` → inf2cat 不替换 → coinstaller 报 Error 87；② **写成比本机 INF schema 更新的版本 → `WUDFHost` 加载 DLL 后立刻 `0xC0000005`**（绑函数表时 `call [r9+rax]` 调到空指针）。本机只到 **2.23**（连 USB xHCI 都只写 2.23），见下 |
+| INF 文件名**全小写** `screenlinkvhfumdf.inf` | catalog 成员名要对上 | 0xE000024B "INF file hash is not present in catalog" |
+
+其它已验证的坑：
+
+- **`inf2cat` 在这台机器上是坏的**（任何参数都报 "Parameter format not correct"）→ 用 **makecat** 生成 catalog
+- makecat 的 `[CatalogFiles]` 是 `成员名=路径`，**同一路径只处理一次** → 要让小写 INF 进 catalog，
+  就把 INF 文件本身改名成小写（Windows 文件系统大小写不敏感，放不了两份同名文件）
+- `.rgs` 必须纯 ASCII（见上面第 5 条）
+- `WdfDeviceCreateSymbolicLink` 要的是 **DOS 路径** `\DosDevices\Global\...`，不是 `\Device\...`
+- **UMDF 版本必须三处一致**：`build-umdf.ps1` 选的 UMDF 头文件/`WdfDriverStubUm.lib` 版本、
+  INF 的 `UmdfLibraryVersion`、`/DUMDF_VERSION_MINOR`。
+  WDK 里装了 2.35 **不等于**本机 INF schema 支持 2.35 —— 本机只到 **2.23**
+  （`setupapi.dev.log` 里那条 `! Using WDF schema version 2.23 when section requires version 2.35`
+  是**警告**，极易忽略）。版本写高了 → `WUDFHost` 加载 DLL 后立刻 `0xC0000005`，
+  崩在 `call [r9+rax]`（WDF 函数表偏移），设备报 `CM_PROB_FAILED_ADD` / `0xC0000701`。
+  现在 `build-umdf.ps1` 有 `-UmdfVersion`（默认 **2.23**），编译完**自动把 INF 同步成同一版本**，杜绝漂移。
+- UMDF2 编译：`/utf-8 /Od /GS-`，链 `WdfDriverStubUm.lib`（`Lib\wdf\umdf\x64\<ver>\`）+ `VhfUm.lib` + `ntdll.lib kernel32.lib`；
+  **`/OUT:` 必须放在 `/link` 后面**（cl 自己会吞掉 `/OUT:`，产物落到当前目录）
+- 驱动里自己实现 `memset`/`memcpy`（这机器的 WDK 缺 `api-ms-win-crt-runtime-l1-1-0.lib`），
+  记得 `#pragma function(memset, memcpy)` 防止编译器把循环优化成对自身的递归调用
+- **查 UMDF 驱动的崩溃，先看 WER 的 `Report.wer`**，别只看事件日志：
+  `%PROGRAMDATA%\Microsoft\Windows\WER\ReportArchive\AppCrash_WUDFHost.exe_*\Report.wer`
+  里的 `Sig[3]`（故障模块）+ `Sig[7]`（异常偏移）直接给出崩在哪一行反汇编，
+  比任何日志都准（`dumpbin /disasm` 对着偏移一看就知道是哪次间接调用）
+- **UMDF 服务键的位置**：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\<名>`，
+  **不在** `HKLM\SYSTEM\CurrentControlSet\Services` 下。查错地方会得出"键没建起来"的错误结论
+
+## 六、协议与关键实现备忘
+
+- 协议：`docs/PROTOCOL.md`（消息类型、Status 位、RemoteLogon/DisplayList 布局）
+- `RemoteLogon(0x1C)`：**u16 长度 + 紧跟数据、无填充**（C# 与 Kotlin 两端必须一致）
+- `DisplayList(0x1D)` / `SelectDisplay(0x1E)`：副屏选择
+- 跨语言字节一致性测试：`android/app/src/test/.../DisplayListCrossLangTest.kt`
+  （用 `MfTest.exe displayhex` 导出的真实字节做断言）
+- `Win32.IsSecureDesktop()`：拆成了 `TryIsSecureDesktop(out bool)`，
+  **判不出来时一律当安全桌面**（保守）—— 判错成"不是"正是那次 40 分钟断链的触发条件
+- `ThreadedCapture` 的采集区域 **Y 坐标**以前被静默丢弃（已修：BitBlt/DXGI/FindMonitorDC 全用真 Y）
+- `ICodecAPI`：**别手搓 vtable 下标**。slot 3/4 是 `IsSupported`/`IsModifiable`，
+  `GetValue` 是 slot 8、`SetValue` 是 slot 9；值参数是 **VARIANT\***（16 字节，vt 在偏移 0、
+  值在偏移 8，VT_UI4=19）。以前写错了 → 硬件编码器参数**从来没设进去**却一直报"成功"
+- `MFT_FRIENDLY_NAME_Attribute = 314ffbae-5b41-4c95-9c19-4e7d586face3`
+  （以前用的 `5d34d0d0-…` 在 SDK 里根本不存在 → 编码器名字永远为空）
+- 硬件 MFT 要求**先设输入类型**才能枚举输出类型（`MF_E_TRANSFORM_TYPE_NOT_SET = 0xC00D6D60`；
+  注意 `0xC00D6D77` 是 `MF_E_TRANSFORM_ASYNC_LOCKED`，别认错）
+- Intel QSV 在这台机器上**不可用**：所有调用返回 `0xC00D6D77`（驱动初始化不了设备，
+  重启无效）→ 退回微软软件编码器 `H264 Encoder MFT`。UI 会显示 `（软件）` 并给橙色警告
+- `InputKind.Scroll(4)` 的 `y` 字段 = **滚轮格数**（不是"屏/秒"）→ 见上面第 ⑦ 条第 ⑤ 点
+- 触摸校准偏移存在 prefs：`calib_x` / `calib_y`（**归一化坐标**，0.01 = 视频宽度的 1%，
+  ±5%），设置面板里两个 SeekBar → `normalizeToContent` 里叠加
+- Windows 侧的触摸/键盘诊断日志：
+  - 「触摸回传: Down 归一化(x,y) → 桌面(x,y)，区域 …」→ **Down 每次都记**，
+    Move 才按 20 条节流（以前一律节流 → 用户点一下日志里啥都没有，根本没法排查）
+  - 「注入校验: 请求(x,y) 实际(x,y) 偏差(dx,dy)」→ 注入后立刻 `GetCursorPos` 对比
+  - 「滚轮: N 格（累计零头 X 格）」
+
+## 七、通用化（当前最高优先级）
+
+见 `docs/GENERALIZATION-PLAN.md`。要点：
+
+- 分层：核心功能（无驱动、任何机器可用） + 可选增强（虚拟 HID）
+- P0：`android/local.properties` 去机器依赖、RID 参数化（x64+arm64）、
+  真正的安装器（MSI/EXE）、驱动 attestation 签名
+- P1：Windows 端「某块显示器」下拉要列**代理会话**的显示器（现在列错了，选了不生效）

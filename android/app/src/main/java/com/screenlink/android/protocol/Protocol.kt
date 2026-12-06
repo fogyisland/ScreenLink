@@ -1,0 +1,560 @@
+package com.screenlink.android.protocol
+import android.view.KeyEvent
+
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
+/**
+ * ScreenLink 传输协议 v1 的编解码实现。
+ *
+ * 帧格式（见 docs/PROTOCOL.md）：
+ * ```
+ * +--------+------------------+------------------+
+ * | type   | length (u32 LE)  | payload          |
+ * | 1 byte | 4 bytes          | length bytes     |
+ * +--------+------------------+------------------+
+ * ```
+ * payload 内部多字节整数一律小端，浮点为 IEEE754 小端，字符串为 UTF-8（u16 长度前缀）。
+ */
+object MsgType {
+    // Windows -> Android
+    const val HELLO = 0x01
+    const val STREAM_CONFIG = 0x02
+    const val VIDEO_FRAME = 0x03
+    const val VIDEO_PARAMS = 0x04
+    const val PING = 0x05
+    const val BYE = 0x06
+
+    // Android -> Windows
+    const val READY = 0x11
+    const val INPUT = 0x12
+    const val PONG = 0x13
+    const val STATS = 0x14
+    const val HELLO_ACK = 0x15
+
+    /** Android -> Windows：平板端更新选项（触摸回传开关） */
+    const val SET_OPTIONS = 0x16
+
+    /** Windows -> Android：可投屏的 Windows 会话列表 */
+    const val SESSION_LIST = 0x17
+
+    /** Windows -> Android：平板端请求切换到某个 Windows 会话 */
+    const val SELECT_SESSION = 0x18
+
+    /** Windows -> Android：运行状态（能否注入输入等） */
+    const val STATUS = 0x19
+
+    /** Android -> Windows：键盘事件 */
+    const val KEY_EVENT = 0x1A
+
+    /**
+     * Android -> Windows：远程登录（用户在平板上输入用户名/密码）。
+     *
+     * payload: userLen:u16, user:utf8, pwdLen:u16, pwd:utf8
+     */
+    const val REMOTE_LOGON = 0x1C
+
+    /** Android -> Windows：发送 Ctrl+Alt+Del（安全注意序列），无 payload */
+    const val CTRL_ALT_DEL = 0x1B
+
+    /**
+     * Windows -> Android：可投屏的**显示器列表**（主屏 / 副屏）。
+     *
+     * payload: count:u32，然后每项
+     * { index:u32, left:i32, top:i32, width:u32, height:u32,
+     *   flags:u8(bit0=isPrimary), nameLen:u16, name:utf8 }
+     */
+    const val DISPLAY_LIST = 0x1D
+
+    /**
+     * Android -> Windows：平板端选择投**哪个显示器**。
+     *
+     * payload: index:u32（0xFFFFFFFF = 整个虚拟桌面）
+     */
+    const val SELECT_DISPLAY = 0x1E
+
+    /** SelectDisplay 里表示"整个虚拟桌面"的值 */
+    const val DISPLAY_INDEX_ALL = 0xFFFFFFFFL
+
+    /** KeyEvent.modifiers 的位标记 */
+    const val MOD_CTRL = 1
+    const val MOD_ALT = 2
+    const val MOD_SHIFT = 4
+    const val MOD_WIN = 8
+
+    /** Status.flags 的 bit0：当前无法注入输入（Windows 会话已断开） */
+    const val STATUS_INPUT_UNAVAILABLE = 0x1
+
+    /** Windows -> Android：采集目标没有画面（控制台会话没人登录等） */
+    const val STATUS_NO_PICTURE = 0x2
+
+    /** Windows -> Android：刚刚发送了 Ctrl+Alt+Del */
+    const val STATUS_CTRL_ALT_DEL = 0x4
+
+    /** Windows -> Android：Ctrl+Alt+Del 没能送达（目标会话没有登录用户） */
+    const val STATUS_CTRL_ALT_DEL_FAILED = 0x8
+
+    /**
+     * Windows -> Android：当前停在 Windows 登录界面（安全桌面）。
+     *
+     * 这时 Windows 禁止任何程序注入键盘/鼠标（SendInput → ACCESS_DENIED），
+     * 平板上的点击和按键都不会生效 —— 必须明确告诉用户。
+     */
+    const val STATUS_SECURE_DESKTOP = 0x10
+
+    /** SetOptions.flags 的 bit0：请求开启触摸回传 */
+    const val OPTION_TOUCH_RETURN = 0x1
+
+    fun name(type: Int): String = when (type) {
+        HELLO -> "Hello"
+        STREAM_CONFIG -> "StreamConfig"
+        VIDEO_FRAME -> "VideoFrame"
+        VIDEO_PARAMS -> "VideoParams"
+        PING -> "Ping"
+        BYE -> "Bye"
+        READY -> "Ready"
+        INPUT -> "Input"
+        PONG -> "Pong"
+        STATS -> "Stats"
+        HELLO_ACK -> "HelloAck"
+        SET_OPTIONS -> "SetOptions"
+        SESSION_LIST -> "SessionList"
+        SELECT_SESSION -> "SelectSession"
+        STATUS -> "Status"
+        KEY_EVENT -> "KeyEvent"
+        CTRL_ALT_DEL -> "CtrlAltDel"
+        REMOTE_LOGON -> "RemoteLogon"
+        DISPLAY_LIST -> "DisplayList"
+        SELECT_DISPLAY -> "SelectDisplay"
+        else -> "Unknown(0x" + Integer.toHexString(type) + ")"
+    }
+}
+
+/**
+ * 一个可投屏的 Windows 会话。
+ *
+ * @param id        Windows 会话号
+ * @param userName  登录用户名
+ * @param isConsole 是否物理控制台会话（RDP/网络会话为 false）
+ */
+data class SessionEntry(
+    val id: Int,
+    val userName: String,
+    val isConsole: Boolean
+) {
+    /** 展示用文本，例如「会话 4 · Administrator」。 */
+    fun display(): String = "会话 $id · $userName${if (isConsole) "（控制台）" else ""}"
+}
+
+/**
+ * 构造 KeyEvent 的负载。
+ *
+ * @param vkCode Windows 虚拟键码（0 表示没有）
+ * @param unicodeChar 字符的 Unicode 码点（0 表示没有）
+ * @param down true = 按下
+ * @param modifiers 修饰键位掩码（MOD_* ）
+ */
+fun buildKeyEvent(vkCode: Int, unicodeChar: Int, down: Boolean, modifiers: Int): ByteArray =
+    PayloadWriter(16)
+        .u32(vkCode.toLong())
+        .u32(unicodeChar.toLong())
+        .u8(if (down) 1 else 0)
+        .u8(modifiers)
+        .toByteArray()
+
+/**
+ * Android KeyEvent → Windows 虚拟键码（VK_*）的映射表。
+ *
+ * 只覆盖常用的按键；字母和数字按 VK 码表直接对应
+ * （A-Z = 0x41..0x5A，0-9 = 0x30..0x39）。
+ */
+object KeyMap {
+    /** 特殊键的映射（Android keyCode → Windows VK）。 */
+    private val SPECIAL = mapOf(
+        KeyEvent.KEYCODE_ENTER to 0x0D,          // VK_RETURN
+        KeyEvent.KEYCODE_TAB to 0x09,            // VK_TAB
+        KeyEvent.KEYCODE_DEL to 0x08,            // VK_BACK（Android 的 DEL 键就是退格）
+        KeyEvent.KEYCODE_FORWARD_DEL to 0x2E,    // VK_DELETE（向前删除）
+        KeyEvent.KEYCODE_ESCAPE to 0x1B,         // VK_ESCAPE
+        KeyEvent.KEYCODE_SPACE to 0x20,          // VK_SPACE
+        KeyEvent.KEYCODE_INSERT to 0x2D,         // VK_INSERT
+        KeyEvent.KEYCODE_HOME to 0x24,           // VK_HOME
+        KeyEvent.KEYCODE_MOVE_END to 0x23,       // VK_END
+        KeyEvent.KEYCODE_PAGE_UP to 0x21,        // VK_PRIOR
+        KeyEvent.KEYCODE_PAGE_DOWN to 0x22,      // VK_NEXT
+        KeyEvent.KEYCODE_DPAD_LEFT to 0x25,       // VK_LEFT
+        KeyEvent.KEYCODE_DPAD_RIGHT to 0x27,      // VK_RIGHT
+        KeyEvent.KEYCODE_DPAD_UP to 0x26,         // VK_UP
+        KeyEvent.KEYCODE_DPAD_DOWN to 0x28,       // VK_DOWN
+        KeyEvent.KEYCODE_MOVE_HOME to 0x24,
+        KeyEvent.KEYCODE_FORWARD_DEL to 0x2E,
+        KeyEvent.KEYCODE_CTRL_LEFT to 0x11,       // VK_CONTROL
+        KeyEvent.KEYCODE_CTRL_RIGHT to 0x11,
+        KeyEvent.KEYCODE_ALT_LEFT to 0x12,        // VK_MENU
+        KeyEvent.KEYCODE_ALT_RIGHT to 0x12,
+        KeyEvent.KEYCODE_SHIFT_LEFT to 0x10,      // VK_SHIFT
+        KeyEvent.KEYCODE_SHIFT_RIGHT to 0x10,
+        KeyEvent.KEYCODE_META_LEFT to 0x5B,       // VK_LWIN
+        KeyEvent.KEYCODE_META_RIGHT to 0x5C,      // VK_RWIN
+        KeyEvent.KEYCODE_F1 to 0x70,
+        KeyEvent.KEYCODE_F2 to 0x71,
+        KeyEvent.KEYCODE_F3 to 0x72,
+        KeyEvent.KEYCODE_F4 to 0x73,
+        KeyEvent.KEYCODE_F5 to 0x74,
+        KeyEvent.KEYCODE_F6 to 0x75,
+        KeyEvent.KEYCODE_F7 to 0x76,
+        KeyEvent.KEYCODE_F8 to 0x77,
+        KeyEvent.KEYCODE_F9 to 0x78,
+        KeyEvent.KEYCODE_F10 to 0x79,
+        KeyEvent.KEYCODE_F11 to 0x7A,
+        KeyEvent.KEYCODE_F12 to 0x7B,
+        KeyEvent.KEYCODE_PLUS to 0xBB,            // VK_OEM_PLUS
+        KeyEvent.KEYCODE_MINUS to 0xBD,           // VK_OEM_MINUS
+        KeyEvent.KEYCODE_EQUALS to 0xBB,
+        KeyEvent.KEYCODE_LEFT_BRACKET to 0xDB,    // VK_OEM_4
+        KeyEvent.KEYCODE_RIGHT_BRACKET to 0xDD,   // VK_OEM_6
+        KeyEvent.KEYCODE_BACKSLASH to 0xDC,      // VK_OEM_5
+        KeyEvent.KEYCODE_SEMICOLON to 0xBA,       // VK_OEM_1
+        KeyEvent.KEYCODE_APOSTROPHE to 0xDE,     // VK_OEM_7
+        KeyEvent.KEYCODE_GRAVE to 0xC0,          // VK_OEM_3
+        KeyEvent.KEYCODE_COMMA to 0xBC,           // VK_OEM_COMMA
+        KeyEvent.KEYCODE_PERIOD to 0xBE,          // VK_OEM_PERIOD
+        KeyEvent.KEYCODE_SLASH to 0xBF,           // VK_OEM_2
+    )
+
+    /** 把 Android keyCode 转成 Windows 虚拟键码；没有映射时返回 0。 */
+    fun toVk(androidKeyCode: Int): Int = when {
+        // 注意：Android 的 keycode 不是 ASCII 码（KEYCODE_A=29，而 'A'=0x41），
+        // 必须显式加上 ASCII 偏移，不能直接用 keycode。
+        androidKeyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z ->
+            0x41 + (androidKeyCode - KeyEvent.KEYCODE_A)
+        androidKeyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 ->
+            0x30 + (androidKeyCode - KeyEvent.KEYCODE_0)
+        else -> SPECIAL[androidKeyCode] ?: 0
+    }
+}
+
+/**
+ * 解析 Ping(0x05) 负载里的 id。
+ *
+ * ⚠️ **payload 长度不足 4 字节时不能抛**。
+ *
+ * 协议（docs/PROTOCOL.md）只写了 Ping 的 payload 是 `id:u32`，
+ * **没有约定 payload 长度**。Windows 端现在总是发 4 字节，所以一直没事；
+ * 但只要对端发一个空 payload 的 Ping，`PayloadReader.u32()` 里的
+ * `need(4)` 就会抛 `IOException`，而会话的兜底 `catch (e: Exception)`
+ * 会把它当成"连接坏了" → **整条会话直接断开**。
+ *
+ * 所以这里做长度检查：不够 4 字节就返回 0（调用方据此回一个 id=0 的 Pong），
+ * 绝不能因为一条心跳把会话搞掉。
+ *
+ * @return payload 够 4 字节时是真实的 id；不足时返回 0。
+ */
+fun parsePingId(payload: ByteArray): Long =
+    if (payload.size >= 4) PayloadReader(payload).u32() else 0L
+
+/**
+ * 解析 SessionList(0x17) 的负载。
+ *
+ * 格式：current:u32, count:u32，然后每项 { id:u32, kind:u8, userLen:u16, user:utf8 }
+ *
+ * @return (当前正在投屏的会话 id, 会话列表)
+ */
+fun parseSessionList(payload: ByteArray): Pair<Int, List<SessionEntry>> {
+    if (payload.size < 8) return 0 to emptyList()
+    val r = PayloadReader(payload)
+    val current = r.u32().toInt()
+    val count = r.u32().toInt()
+    val result = ArrayList<SessionEntry>(count)
+    repeat(count) {
+        if (r.remaining < 7) return current to result
+        val id = r.u32().toInt()
+        val kind = r.u8()
+        val nameLen = r.u16()
+        if (r.remaining < nameLen) return current to result
+        val user = r.utf8(nameLen)
+        result.add(SessionEntry(id, user, kind == 0))
+    }
+    return current to result
+}
+
+/**
+ * 一个可投到平板上的显示器（Windows 那边的主屏 / 副屏）。
+ */
+data class DisplayEntry(
+    val index: Int,
+    val deviceName: String,
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
+    val isPrimary: Boolean
+) {
+    /**
+     * 展示用文本，例如「主屏 · 1920×1080」或「副屏 2 · 2560×1440」。
+     */
+    fun display(): String {
+        val kind = if (isPrimary) "主屏" else "副屏"
+        return "$kind · ${width}×$height"
+    }
+}
+
+/**
+ * 解析 DisplayList 的负载。
+ *
+ * 格式：count:u32，然后每项
+ * { index:u32, left:i32, top:i32, width:u32, height:u32,
+ *   flags:u8(bit0=isPrimary), nameLen:u16, name:utf8 }
+ */
+fun parseDisplayList(payload: ByteArray): List<DisplayEntry> {
+    if (payload.size < 4) return emptyList()
+    val r = PayloadReader(payload)
+    val count = r.u32().toInt()
+    val result = ArrayList<DisplayEntry>(count.coerceAtLeast(0))
+    repeat(count) {
+        if (r.remaining < 21) return result
+        val index = r.u32().toInt()
+        val left = r.i32()
+        val top = r.i32()
+        val width = r.u32().toInt()
+        val height = r.u32().toInt()
+        val flags = r.u8()
+        val nameLen = r.u16()
+        if (r.remaining < nameLen) return result
+        val name = r.utf8(nameLen)
+        result.add(DisplayEntry(index, name, left, top, width, height, (flags and 1) != 0))
+    }
+    return result
+}
+
+/**
+ * 构造 SelectDisplay 的负载。
+ *
+ * @param index 显示器在列表里的序号；[MsgType.DISPLAY_INDEX_ALL] 表示整个虚拟桌面。
+ */
+fun buildSelectDisplay(index: Int): ByteArray =
+    PayloadWriter(4).u32(if (index < 0) MsgType.DISPLAY_INDEX_ALL else index.toLong()).toByteArray()
+
+/**
+ * 构造 RemoteLogon 的负载。
+ *
+ * 格式：**u16 长度 + 紧跟数据，不做对齐填充**
+ *     userLen:u16, user:utf8, pwdLen:u16, pwd:utf8
+ *
+ * ⚠️ 别加对齐填充 —— C# 端（`ProtocolCodec.ParseRemoteLogon`）也是
+ *    按"无填充"解析的。加了填充用户名/密码就会被读错，
+ *    而且报错走 Console.WriteLine（Agent 没有控制台）→ 一点痕迹都留不下。
+ */
+fun buildRemoteLogonPayload(user: String, password: String): ByteArray {
+    val u = user.toByteArray(Charsets.UTF_8)
+    val p = password.toByteArray(Charsets.UTF_8)
+    val payload = ByteArray(2 + u.size + 2 + p.size)
+    payload[0] = (u.size and 0xFF).toByte()
+    payload[1] = ((u.size shr 8) and 0xFF).toByte()
+    u.copyInto(payload, 2)
+    val off = 2 + u.size
+    payload[off] = (p.size and 0xFF).toByte()
+    payload[off + 1] = ((p.size shr 8) and 0xFF).toByte()
+    p.copyInto(payload, off + 2)
+    return payload
+}
+
+/** 触摸事件类型 */
+object InputKind {
+    const val DOWN = 0
+    const val MOVE = 1
+    const val UP = 2
+    const val CANCEL = 3
+    const val SCROLL = 4
+
+    /** 长按产生的右键（协议值与 Windows 端 InputKind.RightClick = 5 对齐）。 */
+    const val RIGHT_CLICK = 5
+}
+
+/** 协议版本号，Android 端固定为 1 */
+const val PROTOCOL_VERSION = 1
+
+/** 协议帧最大长度，防止异常长度导致 OOM（32MB 足够容纳 4K 关键帧） */
+private const val MAX_PAYLOAD = 32 * 1024 * 1024
+
+/** 一条协议消息 */
+class Frame(val type: Int, val payload: ByteArray) {
+    override fun toString(): String = "${MsgType.name(type)}(len=${payload.size})"
+}
+
+/**
+ * payload 写入器（小端）。
+ */
+class PayloadWriter(initialCapacity: Int = 64) {
+    private var buf = ByteArray(initialCapacity.coerceAtLeast(8))
+    private var pos = 0
+
+    private fun ensure(extra: Int) {
+        if (pos + extra > buf.size) {
+            var newSize = buf.size * 2
+            while (newSize < pos + extra) newSize *= 2
+            buf = buf.copyOf(newSize)
+        }
+    }
+
+    fun u8(v: Int): PayloadWriter {
+        ensure(1)
+        buf[pos++] = (v and 0xFF).toByte()
+        return this
+    }
+
+    fun u16(v: Int): PayloadWriter {
+        ensure(2)
+        buf[pos++] = (v and 0xFF).toByte()
+        buf[pos++] = ((v shr 8) and 0xFF).toByte()
+        return this
+    }
+
+    fun u32(v: Long): PayloadWriter {
+        ensure(4)
+        buf[pos++] = (v and 0xFF).toByte()
+        buf[pos++] = ((v shr 8) and 0xFF).toByte()
+        buf[pos++] = ((v shr 16) and 0xFF).toByte()
+        buf[pos++] = ((v shr 24) and 0xFF).toByte()
+        return this
+    }
+
+    fun i32(v: Int): PayloadWriter = u32(v.toLong() and 0xFFFFFFFFL)
+
+    fun f32(v: Float): PayloadWriter {
+        val b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(v).array()
+        ensure(4)
+        b.copyInto(buf, pos)
+        pos += 4
+        return this
+    }
+
+    fun bytes(b: ByteArray): PayloadWriter {
+        ensure(b.size)
+        b.copyInto(buf, pos)
+        pos += b.size
+        return this
+    }
+
+    /** UTF-8 字符串（u16 长度前缀） */
+    fun utf8(s: String): PayloadWriter {
+        val b = s.toByteArray(StandardCharsets.UTF_8)
+        u16(b.size)
+        return bytes(b)
+    }
+
+    fun toByteArray(): ByteArray = buf.copyOf(pos)
+}
+
+/**
+ * payload 读取器（小端）。
+ */
+class PayloadReader(private val buf: ByteArray) {
+    var pos = 0
+        private set
+
+    val remaining: Int get() = buf.size - pos
+
+    private fun need(n: Int) {
+        if (pos + n > buf.size) {
+            throw IOException("payload 越界: 需要 $n 字节, 仅剩 ${buf.size - pos} 字节")
+        }
+    }
+
+    fun u8(): Int {
+        need(1)
+        return buf[pos++].toInt() and 0xFF
+    }
+
+    fun u16(): Int {
+        need(2)
+        val v = (buf[pos].toInt() and 0xFF) or ((buf[pos + 1].toInt() and 0xFF) shl 8)
+        pos += 2
+        return v
+    }
+
+    fun u32(): Long {
+        need(4)
+        val v = (buf[pos].toLong() and 0xFF) or
+                ((buf[pos + 1].toLong() and 0xFF) shl 8) or
+                ((buf[pos + 2].toLong() and 0xFF) shl 16) or
+                ((buf[pos + 3].toLong() and 0xFF) shl 24)
+        pos += 4
+        return v
+    }
+
+    fun i32(): Int = u32().toInt()
+
+    fun f32(): Float {
+        need(4)
+        val v = ByteBuffer.wrap(buf, pos, 4).order(ByteOrder.LITTLE_ENDIAN).float
+        pos += 4
+        return v
+    }
+
+    fun bytes(n: Int): ByteArray {
+        need(n)
+        val r = buf.copyOfRange(pos, pos + n)
+        pos += n
+        return r
+    }
+
+    fun utf8(len: Int): String {
+        val b = bytes(len)
+        return String(b, StandardCharsets.UTF_8)
+    }
+}
+
+/**
+ * 组装一个完整帧：type(1) + length(4 LE) + payload
+ */
+fun buildFrame(type: Int, payload: ByteArray): ByteArray {
+    val out = ByteArray(5 + payload.size)
+    out[0] = (type and 0xFF).toByte()
+    out[1] = (payload.size and 0xFF).toByte()
+    out[2] = ((payload.size shr 8) and 0xFF).toByte()
+    out[3] = ((payload.size shr 16) and 0xFF).toByte()
+    out[4] = ((payload.size shr 24) and 0xFF).toByte()
+    payload.copyInto(out, 5)
+    return out
+}
+
+/**
+ * 帧读取器：从 socket 输入流中按帧读取。
+ * 返回 null 表示对端正常关闭（EOF）。
+ */
+class FrameReader(private val input: InputStream) {
+    private val header = ByteArray(5)
+
+    fun readFrame(): Frame? {
+        var got = 0
+        while (got < header.size) {
+            val n = input.read(header, got, header.size - got)
+            if (n < 0) {
+                if (got == 0) return null
+                throw EOFException("读取消息头时连接被中断 (已读 $got/${header.size} 字节)")
+            }
+            got += n
+        }
+        val type = header[0].toInt() and 0xFF
+        val len = (header[1].toInt() and 0xFF) or
+                ((header[2].toInt() and 0xFF) shl 8) or
+                ((header[3].toInt() and 0xFF) shl 16) or
+                ((header[4].toInt() and 0xFF) shl 24)
+        if (len < 0 || len > MAX_PAYLOAD) {
+            throw IOException("非法的消息长度: $len")
+        }
+        val payload = ByteArray(len)
+        var r = 0
+        while (r < len) {
+            val n = input.read(payload, r, len - r)
+            if (n < 0) throw EOFException("读取 payload 时连接被中断")
+            r += n
+        }
+        return Frame(type, payload)
+    }
+}

@@ -1,0 +1,327 @@
+# ScreenLink 传输协议 v1
+
+Windows 端 = **客户端 (Client)**，Android 端 = **服务端 (Server)**。
+
+USB 通道：Windows 通过 `adb forward tcp:<hostPort> tcp:5000` 建立 USB 隧道，
+再以 TCP 客户端连接 `127.0.0.1:<hostPort>`，流量被 ADB 转发到平板上的 `5000` 端口。
+Android 端是纯服务端，启动后立即 `bind()` 并 `listen()`，**绑定地址随连接方式变**：
+
+| 连接方式 | 绑定地址 | 说明 |
+|---|---|---|
+| USB（默认） | `127.0.0.1:5000` | 局域网里**没有任何设备能连进来**，只有 `adb forward` 能进 |
+| 网络（WiFi） | `0.0.0.0:5000` | Windows 可以直接从 WiFi 连过来，不用插线 |
+
+Windows 端连上即自动开始推流 —— 满足"安卓端启动后自动接受 Windows 连接"。
+
+## 帧格式
+
+所有消息都是同一条 TCP 连接上的二进制帧：
+
+```
++--------+------------------+------------------+
+| type   | length (u32 LE)  | payload          |
+| 1 byte | 4 bytes          | length bytes     |
++--------+------------------+------------------+
+```
+
+* `type`：消息类型（见下表）
+* `length`：payload 字节数（u32，小端）
+* `payload`：消息体
+
+payload 内部的多字节整数一律 **小端**；浮点为 IEEE754 小端；字符串为 UTF-8（长度前缀 u16）。
+
+## 消息类型
+
+| 值    | 名称           | 方向(W→A / A→W) | payload                                                     |
+|-------|----------------|------------------|-------------------------------------------------------------|
+| 0x01  | Hello          | W→A              | version:u32, flags:u32（bit0 = 平板请求触摸回传）            |
+| 0x02  | StreamConfig   | W→A              | width:u32, height:u32, fps:u32, sourceKind:u8, originX:i32, originY:i32, regionW:u32, regionH:u32, titleLen:u16, title:utf8 |
+| 0x03  | VideoFrame     | W→A              | H.264 **Annex-B** 访问单元（含 SPS/PPS），整帧一包            |
+| 0x04  | VideoParams    | W→A              | bitrate:u32(bps), fps:u32, gopSeconds:u32                    |
+| 0x05  | Ping           | W→A              | id:u32                                                      |
+| 0x06  | Bye            | W→A              | 无                                                           |
+| 0x11  | Ready          | A→W              | version:u32, nameLen:u16, name:utf8（设备名）, screenW:u32, screenH:u32（平板原生分辨率） |
+| 0x12  | Input          | A→W              | kind:u8, x:f32, y:f32, pressure:f32                           |
+| 0x13  | Pong           | A→W              | id:u32                                                      |
+| 0x14  | Stats          | A→W              | fps:u32, decodeMs:f32, pendingFrames:u32（在途帧数）           |
+| 0x15  | HelloAck       | A→W              | version:u32                                                 |
+| 0x16  | SetOptions     | A→W              | flags:u32（bit0 = 平板请求开启触摸回传）                       |
+| 0x17  | SessionList    | W→A              | current:u32（当前投屏的会话 id）, count:u32, 每项 { id:u32, kind:u8, userLen:u16, user:utf8 } |
+| 0x18  | SelectSession  | A→W              | sessionId:u32（平板请求切换到哪个 Windows 会话）                |
+| 0x19  | Status         | W→A              | flags:u32（见下表）                                            |
+| 0x1A  | KeyEvent       | A→W              | vkCode:i32, unicodeChar:i32, down:u8, modifiers:u8            |
+| 0x1B  | CtrlAltDel     | A→W              | 无（发送安全注意序列 SAS）                                      |
+| 0x1C  | RemoteLogon    | A→W              | userLen:u16, user:utf8, pwdLen:u16, pwd:utf8                 |
+| 0x1D  | DisplayList    | W→A              | count:u32, 每项 { index:u32, left:i32, top:i32, width:u32, height:u32, flags:u8(bit0=isPrimary), nameLen:u16, name:utf8 } |
+| 0x1E  | SelectDisplay  | A→W              | index:u32（平板选中的显示器；0xFFFFFFFF = 整个虚拟桌面）        |
+
+### DisplayList(0x1D) / SelectDisplay(0x1E)
+
+Windows 端把**可投屏的显示器列表**（主屏 / 副屏）告诉平板端，
+平板端据此显示"投屏源"选择器（顶栏的「副屏」按钮 + 设置面板里的下拉框）。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `index` | u32 | 显示器序号（`EnumDisplayDevices` 的 iDevNum），也是 `SelectDisplay` 里用的值 |
+| `left` / `top` | i32 | 该显示器在**虚拟桌面**上的位置（**有符号**，副屏可能在主屏左边/上边，是负数） |
+| `width` / `height` | u32 | 分辨率 |
+| `flags` | u8 | bit0 = 是否主显示器（Windows 的"主屏"，任务栏在它上面） |
+| `name` | utf8 | 设备名，如 `\\.\DISPLAY1` |
+
+`SelectDisplay` 的 `index`：
+
+* `0xFFFFFFFF` = 整个虚拟桌面（所有屏幕拼在一起，等于镜像模式）
+* 其它 = `DisplayList` 里的序号
+
+Windows 端收到后会**换采集目标**并重发 `StreamConfig`（`sourceKind` 变成
+`1 = Monitor`），平板端据此重建解码器。
+
+⚠️ 两端的编解码必须逐字节对齐 —— 这条链路跨进程跨语言，
+两端分开开发、编译时互相看不见。Android 端有
+`DisplayListCrossLangTest`，用 **C# 端真实输出的字节**做断言
+（用 `MfTest.exe displayhex` 导出）。
+
+### CtrlAltDel(0x1B)
+
+平板端请求在 Windows 上触发 `Ctrl+Alt+Del`。
+
+**不能靠 `SendInput` 拼按键** —— 这个序列被内核的 SAS 过滤器拦着，
+普通注入根本送不进去。必须走 `sas.dll!SendSAS`：
+
+| 调用方 | 参数 | 效果 |
+|---|---|---|
+| 代理（会话内） | `SendSAS(TRUE)` | SAS 送到**代理自己所在会话**的当前桌面（锁屏时是安全桌面 → 弹出安全选项界面） |
+| 服务（Session 0，SYSTEM） | `SendSAS(FALSE)` | SAS 送到**物理控制台会话** —— **只有 Session 0 的 SYSTEM 进程能这么用** |
+
+代理先试本会话；失败（例如控制台会话没有登录用户时返回
+`ERROR_NO_SUCH_LOGON_SESSION (1753)`）就写一个请求文件，
+由服务用 `SendSAS(FALSE)` 发到物理控制台会话。
+TigerVNC 的服务模式也是这个套路（`VNCServerService` 收到 CAD 请求后调 `SendSAS(FALSE)`）。
+
+> Windows 11 24H2 起有 `SoftwareSASGeneration` 策略，
+> 策略禁止时软件生成的 SAS 会被忽略（`SendSAS` 仍返回 true）。
+
+### Status(0x19) 标志位
+
+| 位 | 名称 | 含义 |
+|---|---|---|
+| bit0 (0x1) | `InputUnavailable` | 当前 Windows 会话断开/非活动，**触摸回传注入不了**（RDP 断开后输入桌面交给安全桌面，`SendInput` 被拒）。平板据此提示用户 |
+| bit1 (0x2) | `NoPicture` | Windows 端**采集不到画面**（控制台会话没人登录 → 该会话不渲染）。链路是通的但没有帧可发 |
+| bit2 (0x4) | `CtrlAltDelSent` | 刚刚发送了 Ctrl+Alt+Del（一次性提示，下一次状态同步就清掉） |
+| bit3 (0x8) | `CtrlAltDelFailed` | Ctrl+Alt+Del **没能送达**（目标会话没有登录用户，`SendSAS` 返回 1753） |
+| bit4 (0x10) | `SecureDesktop` | Windows 停在**登录界面**（安全桌面）。这时 Windows 禁止注入输入，平板上的点击/键盘都**不会生效** |
+
+> ⚠️ **触摸回传开关不是 Status 标志位** —— 它走 `SetOptions(0x16)` 的 `flags` bit0
+> （`OptionFlags.TouchReturn = 0x1`），以及 `Hello(0x01)` 的 `flags` bit0。
+> Status 里**没有** `TouchReturnOff` 这一位。
+
+> `SecureDesktop` 的判据是**输入桌面的名字**（`Default` = 正常桌面，`Winlogon` = 安全桌面），
+> 与调用线程在哪个桌面无关。早期版本用"前台窗口标题里有没有'登录'"来判，
+> 会被普通应用的登录框误伤，状态在"正常桌面/登录界面"之间反复乱翻。
+
+### RemoteLogon(0x1C)
+
+平板上输入 Windows 的账号密码，让 Windows **自己**完成登录。
+
+为什么需要它：物理控制台停在登录界面时，那是在 **Winlogon 的安全桌面**上，
+用户态的任何注入 API（`SendInput` / `keybd_event` / `PostMessage` / UIA）
+**都进不去** —— 内核只接受物理键盘和安全注意序列。
+
+所以走另一条路：Windows 端收到本消息后
+
+1. 把账号密码写进 `HKLM\...\Winlogon\AutoAdminLogon`（临时）；
+2. 注销当前控制台会话 → Windows 自己弹出登录界面并自动填入、自动登录；
+3. 登录成功后**立刻删掉**注册表里的明文密码。
+
+> ⚠️ 这是目前**唯一**能在安全桌面上完成登录的办法（不用内核驱动、不用签名）。
+> 代价是注册表里会短暂出现明文密码 —— 必须确保第 3 步一定执行到。
+
+### KeyEvent(0x1A)
+
+平板端把按键转成 Windows 虚拟键码后发过来：
+
+* `unicodeChar != 0` → **优先用字符通道**注入（`KEYEVENTF_UNICODE`），
+  不依赖键盘布局，中文/符号都能正确输入；
+* `unicodeChar == 0` → 用 `vkCode` 注入（功能键、方向键、退格等）。
+
+`modifiers` 位：`1=Ctrl 2=Alt 4=Shift 8=Win`。
+
+> **退格是个特例**：软键盘的退格**不产生按键事件**，
+> 它走 `InputConnection.deleteSurroundingText()`。
+> 所以平板端用自定义 `InputConnection`（`ConsoleInputView.kt`）把 IME 的删除动作
+> 转成 `VK_BACK(0x08)` 再发过来。
+>
+> Android 的 `KEYCODE_DEL`（67）本身就是退格，
+> **向前删除**是单独的 `KEYCODE_FORWARD_DEL` → 映射到 `VK_DELETE(0x2E)`。
+>
+> 字母/数字必须显式查表：Android 的 keycode 不是 ASCII
+> （`KEYCODE_A`=29，而 `'A'`=0x41；`KEYCODE_0`=7，而 `'0'`=0x30），
+> 直接相加会得到完全错误的虚拟键码。
+
+## 分辨率自适应
+
+平板端在 `Ready` 里报告自己的**原生分辨率**（screenW / screenH）。
+
+Windows 端据此调整推流尺寸，让平板的缩放系数接近 1（1:1 像素，不发虚）：
+平板按视频宽高比等比缩放显示（letterbox），所以
+
+* 视频比屏幕"更宽" → 平板按宽度铺满 → 视频**宽度**取平板宽度；
+* 视频比屏幕"更高" → 平板按高度铺满 → 视频**高度**取平板高度。
+
+最终尺寸还要受配置的 `MaxWidth` / `MaxHeight` 上限约束（见 `screenlink.json`）。
+
+## 会话选择（投屏哪个 Windows 会话）
+
+Windows 端可能同时存在多个交互式会话（物理控制台 + RDP）。
+服务（Session 0）是唯一能枚举全部会话的进程，它把会话列表写进共享文件，
+代理连上平板后通过 `SessionList`(0x17) 把列表转给平板端。
+
+平板端在设置浮层里点选某个会话 → 发送 `SelectSession`(0x18) →
+
+1. 代理收到后把请求写进共享文件并退出；
+2. 服务发现请求后杀掉当前代理，在目标会话里重新拉起代理；
+3. 新代理重新建链、重新握手、继续推流。
+
+`kind` 取值：`0` = 物理控制台会话，`1` = RDP / 网络会话。
+
+## 副屏选择（投 Windows 的哪块屏幕）
+
+Windows 端可能有多块显示器。代理连上平板后通过 `DisplayList`(0x1D)
+把「已连接的显示器」列表转给平板端，平板端在**顶栏的「副屏」按钮**
+或设置面板的「投屏源」下拉框里点选 → 发送 `SelectDisplay`(0x1E)。
+
+Windows 端收到后：
+
+1. 采集目标换成该显示器（`sourceKind` 变成 `1 = Monitor`，
+   采集区域是它在虚拟桌面上的 `left/top/width/height`）；
+2. 赋 `Target` 会置 `_targetChanged`，推流循环看到后**重建编码器并重发
+   `StreamConfig`** —— 分辨率变了，平板端必须重建解码器；
+3. 触摸坐标照旧按 `origin` 反算回桌面，所以点在副屏上就是点副屏。
+
+⚠️ **代理只能看到自己所在会话的显示器**。代理跑在物理控制台会话时，
+RDP 会话里插的显示器它看不见 —— 这时候要么把平板切到那个会话
+（见上面的「会话选择」），要么把显示器接到控制台会话。
+
+**没有副屏时**：Windows 只报一块显示器，平板端的「副屏」按钮置灰，
+点一下会提示"Windows 只有一块屏幕"。想立刻试副屏效果，
+接一个副显示器，或者用 **HDMI 欺骗器**（十几块钱的假 HDMI 头，
+Windows 会认为有第二块屏，分辨率由欺骗器决定）。
+
+## 触摸回传的双向控制
+
+触摸回传开关在 **两端都可控制**，以平板端（Android）为准：
+
+* 平板端切换开关时，发送 `SetOptions`(0x16) 通知 Windows 端；
+* Windows 端收到后更新自身的开关状态；
+* Windows 端在 `Hello` 的 flags bit0 中携带当前状态，平板端据此初始化开关。
+
+这样用户在平板上关掉回传，Windows 端也会立即停止注入鼠标事件。
+
+## Input 事件
+
+`kind` 取值：
+
+| 值 | 含义      | 说明                                                          |
+|----|-----------|---------------------------------------------------------------|
+| 0  | Down      | 手指按下                                                       |
+| 1  | Move      | 拖动中（pressure 可为 0）                                    |
+| 2  | Up        | 抬起                                                           |
+| 3  | Cancel    | 取消（系统手势打断）                                          |
+| 4  | Scroll    | 滚轮，`y` 字段承载滚动量（**滚轮格数**，正数向上，可以是小数）|
+
+> ⚠️ **Scroll 的 `y` 是"滚轮格数"（notch），不是"每秒多少屏"**。
+> 早期版本用的是"屏/秒"，Windows 侧用 `(int)` 截断 → 慢速滑动直接变成 0（滚不动），
+> 快速滑动又一下子跳好几屏。现在：
+>   * 平板端：一次甩动按惯性（0.25 秒）换算成格数，并**拆成 5 步、每步隔 40ms** 发出去
+>     → Windows 上是平滑滚动；
+>   * Windows 侧：把小数零头**累积**起来，攒够一整格才发 → 一格都不丢。
+> 一格滚轮 = `WHEEL_DELTA(120)`，与 Windows 物理滚轮一致。
+
+`x` / `y` 是 **归一化到 [0,1] 的视频内容坐标**（不是屏幕像素）。
+Android 端用 `StreamConfig` 里的 `regionW/regionH` 做比例，Windows 端再用
+`originX/originY` 把归一化坐标映射回桌面绝对坐标，再做鼠标注入。
+
+## 握手时序
+
+```
+Windows                                       Android
+  |--- TCP connect (via adb forward) ---------->|  accept()
+  |--- Hello ---------------------------------->|
+  |<-- HelloAck --------------------------------|
+  |<-- Ready (设备名 + 平板原生分辨率) ------------|
+  |--- StreamConfig ---------------------------->|
+  |--- VideoParams ----------------------------->|
+  |--- SessionList (可投屏的会话列表) ------------->|
+  |--- VideoFrame ... -------------------------->|  解码显示
+  |<-- Stats (每 1s) ---------------------------|
+  |<-- Input (触摸回传) -------------------------|
+  |<-- SelectSession (平板请求切换会话) -----------|
+```
+
+* Android 端 **必须** 在 `HelloAck` 之后才发送 `Input`。
+* Windows 端收到 `VideoFrame` 之外的消息时不得打断推流。
+
+## 拥塞控制（在途帧数）
+
+平板端每秒发一次 `Stats`，其中 `pendingFrames` 是**在途帧数**：
+已经喂给解码器、但还没显示出来的帧数。
+
+Windows 端据此调整发送节奏：
+
+* `pendingFrames > 2` → 说明我们发太快了 → **暂停**一小会儿让平板把队列消化掉；
+* `pendingFrames == 0` → 解码器饿着了 → 立刻恢复发送。
+
+**为什么用"在途帧数"而不是"延迟毫秒数"？**
+
+延迟（`decodeMs`）在解码器空闲时是**陈旧值**（不会更新），
+两端会互相等待：我们等延迟下降，它等我们发帧 → 死锁。
+在途帧数是实时的，没有这个问题。
+
+另外，**单纯降低发送速率并不能减少延迟** ——
+解码队列深度是固定的（MediaCodec 内部缓存十几帧），
+帧率越低，同样的队列深度换算成的时间越长。
+所以控制手段是"暂停"而不是"降速"。
+
+> ⚠️ `pendingFrames` 必须是**真实在途数**（喂进去 +1、输出 -1 的计数器）。
+> 早期版本用"入队时间戳队列的长度"来算，而那个队列被限制成最多 16 个元素 ——
+> 真的积压超过 16 帧时读数被**卡在 16**（Windows 端以为严重积压 → 一直放慢），
+> 解码器重建时队列被清零 → 读数瞬间归零（Windows 端以为你饿着了 → 猛发）。
+> 两头都不准，表现为帧率上不去（18 fps 而不是 30 fps）。
+
+## 平板端解码的看门狗
+
+| 看门狗 | 触发条件 | 动作 |
+|---|---|---|
+| 解码器无输出 | 喂了帧但 3 秒内一个输出都没有 | **重建 MediaCodec**（CSD 保留，等下一个 IDR） |
+| 解码线程卡死 | 解码线程 3 秒没有任何进展 | **整个重建解码器**（新实例 + 重新绑 Surface） |
+| 丢帧自愈 | 连续丢帧超过 10 帧 | 改为**照常显示**（宁可画面旧，也不能没有画面） |
+
+第二个看门狗针对的是这个坑：`releaseOutputBuffer(index, true)` 在 Surface 的
+BufferQueue 满了时会**阻塞**。平板息屏 / 应用退到后台时 SurfaceView 可能停止消费缓冲区，
+解码线程就永久卡在那里 —— 画面定格、fps 变 0，而 Windows 端看起来一切正常。
+
+卡住的线程没法自己恢复（它正阻塞在那个调用里），
+也不敢从别的线程去动它的 MediaCodec（非线程安全），
+所以只能**整个重建解码器**。
+
+## H.264 细节
+
+* **Annex-B**（`00 00 00 01` 起始码）格式，一个访问单元一包（不含长度前缀）。
+* **每个 IDR 帧前必须带 SPS + PPS**（NAL 类型 7 / 8），保证中途接入也能立即解码。
+* Android 端解码器初始化：
+  1. 从码流中扫出 SPS（type 7）与 PPS（type 8）；
+  2. `csd-0` = SPS（带 4 字节起始码），`csd-1` = PPS（带 4 字节起始码）；
+  3. 之后按 Annex-B 访问单元喂给 `MediaCodec`（`video/avc`）。
+* 分辨率必须与 `StreamConfig` 一致；变更分辨率时 Windows 端会重发 `StreamConfig`
+  并重置解码器（Android 端收到与当前不同的分辨率即重建 MediaCodec）。
+* 色彩：BT.601 limited range，NV12 输入 / 解码器输出为标准 YUV420。
+
+## 错误处理
+
+* Android 端 `accept()` 后若 **20 秒**内没有收到 `Hello`，主动断开并回到 `accept()`
+  （`HELLO_TIMEOUT_MS = 20_000`）。
+* Windows 端断线后自动重连（指数退避 0.5s → 5s），重连后重新发送
+  `Hello` / `StreamConfig` / `VideoParams`。
+* 视频流使用 TCP，**15 秒**未收到数据视为异常（`STREAM_TIMEOUT_MS = 15_000`）。
+  ⚠️ 原来写的是 5 秒 —— 太短了：Windows 端在"采集目标没有画面"时一帧都发不出来
+  （只能靠 2 秒一次的心跳保活），5 秒就会超时断开，变成"连上→断开→重连"的死循环。

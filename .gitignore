@@ -1,0 +1,90 @@
+# ══════════════════════════════════════════════════════════════
+#  ⚠️ 签名密钥 —— 绝对不能提交
+# ══════════════════════════════════════════════════════════════
+#  screenlink.jks + keystore.properties 一旦泄露，别人就能用你的 key
+#  签 APK，伪造"官方升级包"骗用户安装。丢了则再也发不了升级包
+#  （Android 只认签名一致，换 key 已装用户必须卸载重装）。
+#  备份到 U 盘 / 网盘 / 密码管理器，但不要进版本库。
+*.jks
+*.keystore
+*.p12
+*.pfx
+android/keystore.properties
+
+# ══════════════════════════════════════════════════════════════
+#  构建产物
+# ══════════════════════════════════════════════════════════════
+[Bb]in/
+[Oo]bj/
+build/
+UP/
+installer/staging/
+installer/output/
+*.apk
+*.aab
+*.exe
+*.dll
+*.pdb
+*.log
+test-output.h264
+# ⚠️ [Oo]bj/ 只管目录，管不到 probe0.obj 这种**文件** —— 单独列出来
+*.obj
+*.lib
+*.exp
+*.sys
+
+# ══════════════════════════════════════════════════════════════
+#  SDK / 工具链（体积大，用 tools/setup-android-sdk.ps1 装）
+# ══════════════════════════════════════════════════════════════
+tools/android-sdk/
+tools/gradle-8.9/
+tools/platform-tools/
+tools/tmp/
+android/local.properties
+android/.gradle/
+
+# ⚠️ SDK 安装包缓存 —— 150MB / 133MB，超过 GitHub 单文件 100MB 上限，
+#    推上去会被直接拒绝。这些都是可重新下载的第三方工具。
+*.zip
+*.7z
+*.rar
+*.tar.gz
+*.msi
+*.iso
+
+# ══════════════════════════════════════════════════════════════
+#  驱动编译产物（含测试签名证书）
+# ══════════════════════════════════════════════════════════════
+windows/ScreenLink.VirtualHid/out/
+windows/ScreenLink.VirtualHidUmdf/out/
+windows/ScreenLink.VirtualHid/compat/
+windows/ScreenLink.VirtualHid/minimal/
+
+# ══════════════════════════════════════════════════════════════
+#  IDE / 编辑器
+# ══════════════════════════════════════════════════════════════
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userprefs
+*.iml
+*.code-workspace
+
+# ══════════════════════════════════════════════════════════════
+#  操作系统
+# ══════════════════════════════════════════════════════════════
+Thumbs.db
+Desktop.ini
+.DS_Store
+$RECYCLE.BIN/
+
+# ══════════════════════════════════════════════════════════════
+#  例外：这些必须提交（被 .gitignore 的通配符误伤）
+# ══════════════════════════════════════════════════════════════
+#  收款码（关于窗口要用，已嵌进 Core.dll，但源文件也要留）
+!windows/ScreenLink.Windows.Core/Assets/receiveMark.jpg
+!receiveMark.jpg
+#  驱动安装脚本 / 文档里提到的示例 exe 不需要，图标要
+!windows/ScreenLink.Windows.Core/Assets/screenlink.ico

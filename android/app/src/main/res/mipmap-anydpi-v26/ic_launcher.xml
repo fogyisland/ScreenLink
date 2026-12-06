@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    自适应图标（Android 8.0+ / API 26+）。
+
+    图标被拆成两层：
+      * background —— 深海军蓝纯色（对应 logo 的外框色）
+      * foreground —— 屏幕 + 无线信号弧线
+
+    系统会按屏幕形状裁切（圆形/方形/圆角），
+    所以前景必须留在中间 72dp 的安全区里 —— 我们的 foreground.png 已经按这个画的。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

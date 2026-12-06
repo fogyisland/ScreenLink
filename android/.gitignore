@@ -1,0 +1,31 @@
+# Gradle / Android 构建产物与本机配置
+# ⚠️ local.properties 里有本机 SDK 的绝对路径，**不能进版本库**
+#    （换台机器 / 换个目录就编不了了）。生成方式：
+#      powershell -ExecutionPolicy Bypass -File ..\tools\setup-android-sdk.ps1
+#    或者设置环境变量 ANDROID_HOME / ANDROID_SDK_ROOT 后直接构建。
+local.properties
+
+.gradle/
+build/
+captures/
+.cxx/
+*.apk
+*.aab
+
+# ⚠️ 签名密钥：**绝不能进版本库**
+#    screenlink.jks 丢了就再也发不了升级包（Android 只认签名一致，
+#    换 key 已装用户只能卸载重装）。要备份，但不要提交。
+*.keystore
+*.jks
+keystore.properties
+# 例外：SDK 自动生成的那个是公开的、没有保密价值
+!debug.keystore
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Windows
+Thumbs.db
+Desktop.ini

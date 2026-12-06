@@ -1,0 +1,211 @@
+using System.Runtime.InteropServices;
+using ScreenLink.Windows.Core.Interop;
+
+namespace ScreenLink.Windows.Core.Media;
+
+/// <summary>
+/// Media Foundation 的 <c>ICodecAPI</c> 封装 —— 用来**真正调节编码器**。
+///
+/// 为什么需要它
+/// ------------
+/// 编码器的很多关键参数（码率控制方式、QP、关键帧间隔、Profile）
+/// 只能通过 <c>ICodecAPI</c> 设置：
+///
+/// | 属性 | 作用 |
+/// |---|---|
+/// | <c>CODECAPI_AVEncCommonRateControlMode</c> | 码率控制方式：CBR / VBR / **ICQ** |
+/// | <c>CODECAPI_AVEncCommonMeanBitRate</c> | 目标码率 |
+/// | <c>CODECAPI_AVEncVideoForceKeyFrame</c> | 强制下一帧为关键帧 |
+/// | <c>CODECAPI_AVEncVideoMaxKeyframeDistance</c> | GOP 长度（关键帧间隔） |
+/// | <c>CODECAPI_AVEncVideoProfile</c> | Profile（Baseline/Main/High） |
+///
+/// ⚠️ **微软自带的软件编码器（mfh264enc.dll）不实现 ICodecAPI**
+///    （实测 QueryInterface 返回 0x80004002 E_NOINTERFACE）——
+///    所以在它上面，码率只能通过媒体类型的 MF_MT_AVG_BITRATE 给个"目标值"，
+///    而实际码率是**内容驱动**的（24 Mbps 的设定只换来 4.5 Mbps 实测）。
+///
+///    硬件编码器（Intel QSV / NVIDIA NVENC / AMD AMF 的 H.264 MFT）
+///    **都实现 ICodecAPI** —— 换过去就能真正控制画质了。
+///
+/// 实现说明（⚠️ 这里曾经有一个致命的 bug，2026-12-04 修掉）
+/// --------------------------------------------------------
+/// 以前这里是**手搓 vtable**：<c>SetValue</c> 读 slot 3、<c>GetValue</c> 读 slot 4，
+/// 注释写着"IUnknown(3) + SetValue"。**这是错的** —— ICodecAPI 的方法顺序是
+/// <c>IsSupported / IsModifiable / GetParameterRange / GetParameterValues /
+/// GetDefaultValue / GetValue / SetValue / …</c>，加上 IUnknown 的 3 个之后：
+///
+/// | vtable slot | 实际方法 | 以前被当成 |
+/// |---|---|---|
+/// | 3 | <c>IsSupported</c> | <c>SetValue</c> ❌ |
+/// | 4 | <c>IsModifiable</c> | <c>GetValue</c> ❌ |
+/// | 8 | <c>GetValue</c> | — |
+/// | 9 | <c>SetValue</c> | — |
+///
+/// 后果：<c>SetValue</c> 实际调的是 <c>IsSupported(GUID)</c> —— 只要属性受支持就返回
+/// S_OK，于是**码率控制方式 / 码率 / QP / GOP 一个都没设进去，日志却一直报"成功"**。
+/// （<c>GetValue</c> 调的是 <c>IsModifiable</c>，参数个数刚好对得上，所以没崩，
+///   只是永远读不到值。）
+///
+/// 另外参数类型也不对：<c>SetValue</c> 的第二个参数是 <c>VARIANT*</c>，
+/// 以前直接传了一个 <c>uint</c> 当指针用 —— 就算槽位对了也会被编码器当成野指针。
+///
+/// 现在改用 <see cref="Interop.ICodecAPI"/>（那份声明取自官方 win32metadata，
+/// 方法顺序和 <c>[MarshalAs(LPStruct)] Guid</c> 都是对的），值用一个真 VARIANT 传。
+/// </summary>
+internal sealed class ICodecApi : IDisposable
+{
+    /// <summary>ICodecAPI 的 IID。</summary>
+    public static readonly Guid IID = new Guid("b4c70001-901d-31ce-a241-85dc8fa0bf41");
+
+    // ---- codecapi.h 里的属性 GUID ----
+
+    /// <summary>码率控制方式（0=CBR 1=Peak/VBR 2=Unconstrained/VBR 3=ICQ 4=Quality）。</summary>
+    public static readonly Guid RateControlMode = new Guid("1c0608e9-370c-4710-8a58-cb6181c42423");
+
+    /// <summary>目标码率（bit/s）。</summary>
+    public static readonly Guid MeanBitRate = new Guid("f7222374-2144-4815-b550-a37f8e12ee52");
+
+    /// <summary>强制下一帧为关键帧（写 1 生效，编码器会清零）。</summary>
+    public static readonly Guid ForceKeyFrame = new Guid("398c1b98-8353-475a-9ef2-8f265d260345");
+
+    /// <summary>GOP 长度（关键帧间隔，帧数）。</summary>
+    public static readonly Guid MaxKeyframeDistance = new Guid("2987123a-ba93-4704-b489-ec1e5f25292c");
+
+    /// <summary>Profile：66=Baseline 77=Main 100=High。</summary>
+    public static readonly Guid VideoProfile = new Guid("a809b66a-f416-44ec-9119-fd4c2684b85d");
+
+    /// <summary>码率控制的 QP 值（ICQ 模式下是 ICQ 质量值，越小越清晰）。</summary>
+    public static readonly Guid QP = new Guid("9c62ee2b-f1cd-4f70-9e2b-a32b2c8b3e2a");
+
+    // ---- VARIANT（VARTYPE 枚举值）----
+    private const short VT_I4 = 3;
+    private const short VT_UI4 = 19;
+    private const short VT_I8 = 20;
+    private const short VT_UI8 = 21;
+
+    /// <summary>
+    /// VARIANT 的字节数：<c>vt</c>(2) + 3 个保留的 ushort(6) + 8 字节联合体 = 16。
+    /// x86 和 x64 都是 16。
+    /// </summary>
+    private const int VariantSize = 16;
+
+    /// <summary>联合体在 VARIANT 里的偏移（8 字节对齐之后）。</summary>
+    private const int ValueOffset = 8;
+
+    [DllImport("oleaut32.dll")]
+    private static extern int VariantClear(IntPtr pv);
+
+    private readonly Interop.ICodecAPI _api;
+    private readonly object _rcw;
+    private bool _disposed;
+
+    private ICodecApi(Interop.ICodecAPI api, object rcw)
+    {
+        _api = api;
+        _rcw = rcw;
+    }
+
+    /// <summary>
+    /// 从一个 transform 上取 ICodecAPI。
+    /// </summary>
+    /// <returns>取不到返回 null（说明这个编码器不支持 ICodecAPI）。</returns>
+    public static ICodecApi? TryFrom(object transform)
+    {
+        IntPtr unk = IntPtr.Zero;
+        IntPtr pApi = IntPtr.Zero;
+        try
+        {
+            unk = Marshal.GetIUnknownForObject(transform);
+            Guid iid = IID;
+            int hr = Marshal.QueryInterface(unk, ref iid, out pApi);
+            if (hr != 0 || pApi == IntPtr.Zero) return null;
+
+            // RCW 自己会 AddRef 一次；finally 里把我们 QI 出来的那份引用还回去。
+            object rcw = Marshal.GetObjectForIUnknown(pApi);
+            if (rcw is not Interop.ICodecAPI api) return null;
+            return new ICodecApi(api, rcw);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (pApi != IntPtr.Zero) Marshal.Release(pApi);
+            if (unk != IntPtr.Zero) Marshal.Release(unk);
+        }
+    }
+
+    /// <summary>设置一个 uint 属性，返回 HRESULT（0 = 成功）。</summary>
+    public int SetValue(Guid id, uint value)
+    {
+        if (_disposed) return -1;
+
+        IntPtr p = Marshal.AllocHGlobal(VariantSize);
+        try
+        {
+            Zero(p);
+            Marshal.WriteInt16(p, 0, VT_UI4);
+            Marshal.WriteInt32(p, ValueOffset, unchecked((int)value));
+            return _api.SetValue(id, p);
+        }
+        catch
+        {
+            return -1;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    /// <summary>读取一个 uint 属性。</summary>
+    public int GetValue(Guid id, out uint value)
+    {
+        value = 0;
+        if (_disposed) return -1;
+
+        IntPtr p = Marshal.AllocHGlobal(VariantSize);
+        try
+        {
+            Zero(p);
+            int hr = _api.GetValue(id, p);
+            if (hr != 0) return hr;
+
+            short vt = Marshal.ReadInt16(p, 0);
+            value = vt switch
+            {
+                VT_UI4 => unchecked((uint)Marshal.ReadInt32(p, ValueOffset)),
+                VT_I4 => unchecked((uint)Marshal.ReadInt32(p, ValueOffset)),
+                VT_UI8 => unchecked((uint)Marshal.ReadInt64(p, ValueOffset)),
+                VT_I8 => unchecked((uint)Marshal.ReadInt64(p, ValueOffset)),
+                // 别的类型（BSTR / 数组等）这里不解析，但**必须** VariantClear，
+                // 否则编码器分配的那块内存就漏了。
+                _ => 0,
+            };
+            if (vt is not (VT_UI4 or VT_I4 or VT_UI8 or VT_I8)) VariantClear(p);
+            return hr;
+        }
+        catch
+        {
+            return -1;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { Marshal.FinalReleaseComObject(_rcw); } catch { }
+    }
+
+    /// <summary>把 VARIANT 清成全 0（等价于 VariantInit）。</summary>
+    private static void Zero(IntPtr p)
+    {
+        for (int i = 0; i < VariantSize; i++) Marshal.WriteByte(p, i, 0);
+    }
+}

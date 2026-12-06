@@ -1,0 +1,146 @@
+using System.Diagnostics;
+using System.Windows;
+
+namespace ScreenLink.Windows;
+
+/// <summary>应用程序入口。</summary>
+public partial class App : System.Windows.Application
+{
+    /// <summary>
+    /// 启动参数里带 <c>--tray</c> 时**只进托盘、不弹窗口**
+    /// （代理自动拉起时用这个 —— 免得每次开机都闪一个窗口出来）。
+    /// </summary>
+    public static bool StartInTray { get; private set; }
+
+    /// <summary>
+    /// 提权子进程模式：装服务时用 UAC 拉起自己，装完就退出，不建窗口。
+    /// </summary>
+    private const string InstallWorkerArg = "--install-service-worker";
+
+    /// <summary>
+    /// 单实例：已经有一个实例在跑时，通知它把窗口显示出来，然后自己退出。
+    ///
+    /// 为什么要单实例：代理会自动拉起这个界面程序（--tray）。
+    /// 用户要是已经手动开了一个，再拉一个就会有两个窗口、两个托盘图标，分不清谁是谁。
+    /// </summary>
+    private const string InstanceMutexName = @"Local\ScreenLink.Settings.Instance";
+    private const string ShowEventName = @"Local\ScreenLink.Settings.Show";
+
+    private Mutex? _instanceMutex;
+    private EventWaitHandle? _showEvent;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        foreach (string arg in e.Args)
+        {
+            if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                StartInTray = true;
+            }
+        }
+
+        // ---- 提权子进程（装服务）----
+        // ⚠️ 必须在单实例检查**之前**：那个互斥量是给"设置窗口"用的，
+        //    提权子进程要在没有界面的情况下跑完就退出，不能跟它抢锁。
+        if (e.Args.Any(a => string.Equals(a, InstallWorkerArg, StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.Exit(ServiceInstaller.RunWorker(e.Args));
+            return;
+        }
+
+        // ---- 单实例 ----
+        bool createdNew;
+        _instanceMutex = new Mutex(false, InstanceMutexName, out createdNew);
+
+        bool isOwner;
+        if (createdNew)
+        {
+            // 互斥量是新建的 —— 但**还得真的拿到所有权**，
+            // 否则第二个实例 WaitOne(0) 会成功，两个实例就都活下来了。
+            try { isOwner = _instanceMutex.WaitOne(0, false); }
+            catch (AbandonedMutexException) { isOwner = true; }
+        }
+        else
+        {
+            // 互斥量已经存在：试着立刻拿一下。
+            // 拿不到 → 确实有另一个实例在跑；
+            // 拿到了（上次是异常退出的，锁被"遗弃"）→ 我们就是主人。
+            try { isOwner = _instanceMutex.WaitOne(0, false); }
+            catch (AbandonedMutexException) { isOwner = true; }
+        }
+
+        if (!isOwner)
+        {
+            // 已经有一个实例 → 叫它把窗口显示出来，自己退出
+            try
+            {
+                using var ev = EventWaitHandle.OpenExisting(ShowEventName);
+                ev.Set();
+            }
+            catch
+            {
+                // 通知不到就算了（那个实例可能正在退出）
+            }
+
+            // ⚠️ 这里必须用 Environment.Exit，**不能**用 Application.Shutdown()：
+            //    此刻消息循环还没起来（base.OnStartup 都还没调），
+            //    Shutdown() 会被忽略 → 这个"多余的"实例会继续活着，
+            //    变成两个窗口、两个托盘图标。
+            Environment.Exit(0);
+            return;
+        }
+
+        // 第一个实例：建一个"请显示窗口"的事件，后台线程等它
+        try
+        {
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            var thread = new Thread(WaitForShowRequest)
+            {
+                IsBackground = true,
+                Name = "ScreenLink 显示窗口请求",
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("建立单实例通知机制失败: " + ex.Message);
+        }
+
+        base.OnStartup(e);
+    }
+
+    /// <summary>等"另一个实例让我显示窗口"的请求。</summary>
+    private void WaitForShowRequest()
+    {
+        while (true)
+        {
+            try
+            {
+                if (_showEvent is null) return;
+                if (!_showEvent.WaitOne()) return;
+            }
+            catch
+            {
+                return;
+            }
+
+            try
+            {
+                Dispatcher.Invoke(() => (MainWindow as MainWindow)?.ShowFromTray());
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("显示窗口失败: " + ex.Message);
+            }
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        try { _showEvent?.Dispose(); } catch { }
+        try { _instanceMutex?.ReleaseMutex(); } catch { }
+        try { _instanceMutex?.Dispose(); } catch { }
+        base.OnExit(e);
+    }
+}

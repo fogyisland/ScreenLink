@@ -1,0 +1,55 @@
+; probe probe0
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerString%
+DriverVer=01/01/2026,1.0.0.0
+CatalogFile=probe0.cat
+PnpLockdown=1
+
+[ControlFlags]
+ExcludeFromSelect=*
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskDesc%,,,
+
+[SourceDisksFiles]
+probe0.sys=1
+
+[Manufacturer]
+%ManufacturerString%=Standard,NTx86,ntamd64,ntarm64.10.0...22000
+
+[Standard.NTx86]
+%DeviceDesc%=Device,Root\probe0
+
+[Standard.NtAMD64]
+%DeviceDesc%=Device,Root\probe0
+
+[Standard.ntarm64.10.0...22000]
+%DeviceDesc%=Device,Root\probe0
+
+[Device.NT]
+CopyFiles=KMDriverCopy
+
+[Device.NT.Services]
+AddService=probe0,0x00000002,Service_Inst
+
+[Service_Inst]
+DisplayName=%SvcDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\probe0.sys
+
+[KMDriverCopy]
+probe0.sys
+
+[Strings]
+ManufacturerString="ScreenLink"
+DeviceDesc="ScreenLink Probe probe0"
+SvcDesc="ScreenLink Probe probe0"
+DiskDesc="ScreenLink Probe probe0 Install Disk"

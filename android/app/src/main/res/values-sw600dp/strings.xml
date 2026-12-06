@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    宽屏（平板）专用的资源。
+
+    限定符 sw600dp = smallestWidth（屏幕最短边）>= 600dp，
+    这是 Android 判定"平板"的社区惯例门槛：
+      平板 3048x2032 @400dpi → 最短边 2032px / 2.5 = 813dp  → 命中
+      手机 2400x1080 @450dpi → 最短边 1080px / 2.8125 = 384dp → 不命中
+
+    也就是说：**同一个 APK**，系统按设备自动挑名字，
+    不需要维护两个包名（Windows 端到处硬编码了 com.screenlink.android）。
+-->
+<resources>
+    <string name="app_name">ScreenLink 副屏 · 平板</string>
+</resources>

@@ -1,0 +1,194 @@
+<Window x:Class="ScreenLink.Windows.AboutWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="关于 ScreenLink"
+        Width="540" Height="880"
+        MinWidth="540" MinHeight="880"
+        MaxWidth="540" MaxHeight="880"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="#15171B"
+        Foreground="#E6E8EE"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+
+    <Window.Resources>
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="#1E2127"/>
+            <Setter Property="BorderBrush" Value="#2C313A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="Padding" Value="16,14"/>
+            <Setter Property="Margin" Value="0,0,0,12"/>
+        </Style>
+
+        <Style x:Key="KeyText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#79808E"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Width" Value="64"/>
+            <Setter Property="VerticalAlignment" Value="Top"/>
+        </Style>
+
+        <Style x:Key="ValText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="VerticalAlignment" Value="Top"/>
+        </Style>
+
+        <!-- 可点击的链接（邮箱 / 项目地址） -->
+        <Style x:Key="LinkText" TargetType="TextBlock" BasedOn="{StaticResource ValText}">
+            <Setter Property="Foreground" Value="#6AA8E8"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="TextDecorations" Value="Underline"/>
+        </Style>
+
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#2A2E36"/>
+            <Setter Property="Foreground" Value="#DCE0E8"/>
+            <Setter Property="Padding" Value="18,8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="BorderBrush" Value="#363B45"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#343945"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3C4250"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="22,20,22,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 标题区 -->
+        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,16">
+            <Border Width="40" Height="40" CornerRadius="9" Background="#20242B" VerticalAlignment="Center">
+                <Image x:Name="AppIcon" Width="30" Height="30" Stretch="Uniform"/>
+            </Border>
+            <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                <TextBlock Text="ScreenLink" FontSize="18" FontWeight="Bold" Foreground="#E9ECF3"/>
+                <TextBlock x:Name="VersionText" Text="版本 —" FontSize="11.5" Foreground="#79808E" Margin="0,2,0,0"/>
+            </StackPanel>
+        </StackPanel>
+
+        <!-- 内容 -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel>
+
+                <!-- 项目介绍 -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="项目介绍" FontSize="13.5" FontWeight="SemiBold"
+                                   Foreground="#DDE1EA" Margin="0,0,0,7"/>
+                        <TextBlock x:Name="IntroText" Style="{StaticResource ValText}"
+                                   Foreground="#B9C0CC" FontSize="12.5" LineHeight="20"
+                                   Text=""/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 作者 / 邮箱 / 项目地址 -->
+                <Border Style="{StaticResource Card}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="作者" Style="{StaticResource KeyText}" Margin="0,0,0,9"/>
+                        <TextBlock Grid.Row="0" Grid.Column="1" x:Name="AuthorText" Style="{StaticResource ValText}" Margin="0,0,0,9"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="邮箱" Style="{StaticResource KeyText}" Margin="0,0,0,9"/>
+                        <TextBlock Grid.Row="1" Grid.Column="1" x:Name="MailText" Style="{StaticResource LinkText}"
+                                   Margin="0,0,0,9" MouseLeftButtonUp="OnMailClick"
+                                   ToolTip="点击用邮件客户端发邮件"/>
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="项目地址" Style="{StaticResource KeyText}"/>
+                        <TextBlock Grid.Row="2" Grid.Column="1" x:Name="UrlText" Style="{StaticResource LinkText}"
+                                   MouseLeftButtonUp="OnUrlClick" ToolTip="点击在浏览器里打开"/>
+                    </Grid>
+                </Border>
+
+                <!-- 捐赠 -->
+                <Border Style="{StaticResource Card}" Margin="0">
+                    <StackPanel>
+                        <TextBlock Text="支持这个项目" FontSize="13.5" FontWeight="SemiBold"
+                                   Foreground="#DDE1EA" Margin="0,0,0,4"/>
+                        <TextBlock Text="如果它帮到了你，欢迎请作者喝杯咖啡 ☕" FontSize="11.5"
+                                   Foreground="#79808E" Margin="0,0,0,12"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- 微信收款码（嵌在程序集里，不依赖磁盘文件） -->
+                            <Border Grid.Column="0" Width="150" Height="204" CornerRadius="8"
+                                    Background="#FFFFFF" Padding="5" VerticalAlignment="Top">
+                                <Image x:Name="WechatQr" Stretch="Uniform"/>
+                            </Border>
+
+                            <StackPanel Grid.Column="1" Margin="16,2,0,0" VerticalAlignment="Top">
+                                <TextBlock Text="微信支付" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="#DDE1EA" Margin="0,0,0,5"/>
+                                <TextBlock Text="用微信扫左侧二维码即可。" FontSize="12"
+                                           Foreground="#9AA1AE" TextWrapping="Wrap" LineHeight="19"
+                                           Margin="0,0,0,16"/>
+
+                                <TextBlock Text="PayPal" FontSize="13" FontWeight="SemiBold"
+                                           Foreground="#DDE1EA" Margin="0,0,0,5"/>
+                                <TextBlock x:Name="PaypalText" Text="支持美元支付，即将开放" FontSize="12"
+                                           Foreground="#9AA1AE" TextWrapping="Wrap" LineHeight="19"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- 捐赠须知：金额上限必须写清楚，别让人扫码之后才发现不对 -->
+                        <Border Margin="0,14,0,0" CornerRadius="8" Padding="12,10"
+                                Background="#2A2118" BorderBrush="#5A4428" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock Text="捐赠须知" FontSize="12.5" FontWeight="SemiBold"
+                                           Foreground="#F0B27A" Margin="0,0,0,4"/>
+                                <TextBlock FontSize="12" Foreground="#D9B48C" TextWrapping="Wrap"
+                                           LineHeight="20"
+                                           Text="仅支持 100 元（含）以下的小额捐赠。&#10;大额捐赠请直接联系作者（邮箱见上方）。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- 按钮 -->
+        <Button Grid.Row="2" Content="关闭" HorizontalAlignment="Right" Margin="0,14,0,0"
+                Click="OnClose"/>
+    </Grid>
+</Window>

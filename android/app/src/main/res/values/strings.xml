@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        应用名。
+
+        ⚠️ 窄屏（手机）用这个默认名，宽屏（平板）用 values-sw600dp/strings.xml 里的
+        「ScreenLink 副屏 · 平板」。
+
+        为什么要在名字上区分：
+        平板和手机装的是**同一个 APK**（同一个包名 com.screenlink.android），
+        但它们的用法差很远 —— 平板是"第二块屏"，手机是"远程看机器"。
+        桌面上一眼分不清就容易装错、或者在错的设备上找图标。
+
+        为什么不拆成两个 APK：
+        Windows 端到处硬编码了包名（ServiceOptions.AndroidPackage、
+        AdbTunnel 的 quit.flag 路径、LaunchAndroidAppAsync 的默认参数），
+        拆两个包名就得让 Windows 端先探测装的是哪个 —— 多一套状态机，
+        而且用户得自己判断装哪个。
+        用资源限定符区分名字，一个包名两边都通。
+    -->
+    <string name="app_name">ScreenLink 副屏</string>
+</resources>

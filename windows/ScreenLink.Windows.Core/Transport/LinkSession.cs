@@ -1,0 +1,522 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using ScreenLink.Windows.Core.Protocol;
+
+namespace ScreenLink.Windows.Core.Transport;
+
+/// <summary>
+/// 与平板端的 TCP 链路。
+///
+/// 连接建立后负责：
+///   * 发送握手（Hello / StreamConfig / VideoParams）；
+///   * 发送视频帧（VideoFrame）；
+///   * 接收平板端消息（Input / Pong / Stats / Bye）。
+///
+/// 断线后自动重连（指数退避），重连成功后重新握手并重发 StreamConfig。
+/// </summary>
+public sealed class LinkSession : IAsyncDisposable
+{
+    private readonly CancellationTokenSource _cts = new();
+    private TcpClient? _client;
+    private NetworkStream? _stream;
+    private Task? _receiveLoop;
+
+    /// <summary>链路状态变化。</summary>
+    public event Action<LinkState>? StateChanged;
+
+    /// <summary>
+    /// 链路级诊断日志。
+    ///
+    /// ⚠️ 以前这些诊断全是 <c>Console.WriteLine</c> —— 而 Agent 是 WinExe、
+    ///    Service 是 Windows 服务，**两者都没有控制台**，于是这 12 条链路级诊断
+    ///    （"平板端请求切换到会话 N"、"解析 RemoteLogon 失败"…）在生产环境**全部丢失**。
+    ///    这就直接导致远程登录的解析错误无人知晓、会话切换链路无法排障。
+    ///    现在由调用方（<see cref="LinkSessionRunner"/>）转发到它自己的日志通道。
+    /// </summary>
+    public event Action<string>? Log;
+
+    /// <summary>写一条链路级诊断。没人订阅就什么都不做（绝不往控制台喷）。</summary>
+    private void Trace(string message)
+    {
+        try { Log?.Invoke(message); }
+        catch { /* 日志失败不能影响链路 */ }
+    }
+
+    /// <summary>收到平板端触摸事件。</summary>
+    public event Action<InputEvent>? InputReceived;
+
+    /// <summary>收到平板端统计信息（fps / 解码耗时）。</summary>
+    public event Action<int, float>? StatsReceived;
+
+    /// <summary>平板端更新了触摸回传开关。</summary>
+    public event Action<bool>? OptionsChanged;
+
+    /// <summary>链路断开（会触发自动重连）。</summary>
+    public event Action<string>? Disconnected;
+
+    /// <summary>平板端信息就绪（设备名 + 原生屏幕分辨率）。</summary>
+    public event Action<string, int, int>? DeviceInfoReceived;
+
+    /// <summary>平板端请求切换到某个 Windows 会话。</summary>
+    public event Action<int>? SelectSessionReceived;
+
+    /// <summary>
+    /// 平板端请求投**哪个显示器**（主屏 / 副屏）。
+    ///
+    /// 参数是显示器在列表里的序号；-1 表示"整个虚拟桌面"。
+    /// </summary>
+    public event Action<int>? SelectDisplayReceived;
+
+    /// <summary>平板端发来的键盘事件（vk, 字符码点, 按下/抬起, 修饰键）。</summary>
+    public event Action<int, int, bool, Protocol.KeyModifiers>? KeyEventReceived;
+
+    /// <summary>平板端请求发送 Ctrl+Alt+Del。</summary>
+    public event Action? CtrlAltDelReceived;
+
+    /// <summary>平板端发来远程登录的凭据（用户名、密码）。</summary>
+    public event Action<string, string>? RemoteLogonReceived;
+
+    /// <summary>测到往返延迟（毫秒）时触发。</summary>
+    public event Action<double>? RttMeasured;
+
+    /// <summary>平板端上报了在途帧数（已提交未显示）。</summary>
+    public event Action<int>? PendingFramesReceived;
+
+    /// <summary>最近一次测到的链路往返延迟（毫秒）。-1 = 还没测过。</summary>
+    public double RttMs { get; private set; } = -1;
+
+    /// <summary>在途的 Ping 请求（id → 发出时刻）。</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _pendingPings = new();
+
+    /// <summary>发送一个 Ping，用于测量链路往返延迟。</summary>
+    public async Task SendPingAsync(uint id, CancellationToken ct = default)
+    {
+        // 清理过期条目：断线时 Pong 不会回来，不清理的话字典会一直涨
+        if (_pendingPings.Count > 32)
+        {
+            long cutoff = Stopwatch.GetTimestamp() - 30 * Stopwatch.Frequency;
+            foreach (var kv in _pendingPings)
+                if (kv.Value < cutoff)
+                    _pendingPings.TryRemove(kv.Key, out _);
+        }
+
+        _pendingPings[id] = Stopwatch.GetTimestamp();
+        var payload = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload, id);
+        await SendMessageAsync(MessageType.Ping, payload, ct);
+    }
+
+    /// <summary>平板端设备名。</summary>
+    public string DeviceName { get; private set; } = "";
+
+    /// <summary>平板端原生屏幕宽度（像素）。0 = 未知。</summary>
+    public int DeviceScreenWidth { get; private set; }
+
+    /// <summary>平板端原生屏幕高度（像素）。0 = 未知。</summary>
+    public int DeviceScreenHeight { get; private set; }
+
+    public LinkState State { get; private set; } = LinkState.Disconnected;
+
+    /// <summary>当前使用的流参数，断线重连后需重发。</summary>
+    public Protocol.StreamParams? PendingStream { get; set; }
+
+    /// <summary>当前使用的编码参数，断线重连后需重发。</summary>
+    public Protocol.VideoParamSettings? PendingParams { get; set; }
+
+    /// <summary>是否请求平板回传触摸。</summary>
+    public bool TouchReturnEnabled { get; set; } = true;
+
+    /// <summary>已发送的帧数（用于统计）。</summary>
+    public long FramesSent { get; private set; }
+
+    /// <summary>已发送的字节数（视频负载，用于实测码率）。</summary>
+    public long BytesSent { get; private set; }
+
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+    /// <summary>连接到平板（经 ADB 隧道），失败会抛异常由调用方重试。</summary>
+    public Task ConnectAsync(int localPort, CancellationToken cancellationToken = default)
+        => ConnectAsync(IPAddress.Loopback, localPort, cancellationToken);
+
+    /// <summary>
+    /// 连接到指定的平板地址。
+    ///
+    /// USB 模式走 <see cref="IPAddress.Loopback"/>（adb forward 分出来的本地端口）；
+    /// WiFi 模式直接填平板的局域网 IP。
+    /// </summary>
+    public async Task ConnectAsync(IPAddress address, int port, CancellationToken cancellationToken = default)
+    {
+        SetState(LinkState.Connecting);
+
+        var client = new TcpClient();
+        client.NoDelay = true; // 实时投屏必须关闭 Nagle
+        await client.ConnectAsync(address, port, cancellationToken);
+
+        await AttachClientAsync(client, cancellationToken);
+    }
+
+    /// <summary>
+    /// 接上一条**已经建立**的连接（平板主动连进来的那条）。
+    ///
+    /// 平板端「手动连接」是平板当客户端、Windows 当服务端 ——
+    /// 这条路在路由器禁广播 / 平板不可被访问时最可靠（平板往外拨号，
+    /// 防火墙和 NAT 对出站远比入站宽松）。
+    /// 握手与推流跟主动拨号完全一样，所以这里只是把 socket 挂上来。
+    /// </summary>
+    public async Task AttachClientAsync(TcpClient client, CancellationToken cancellationToken = default)
+    {
+        client.NoDelay = true;
+
+        // ⚠️ 必须先作废上一条连接的接收循环。
+        //
+        // 旧循环读的是**字段** `_stream`，不是它自己那条流的副本 ——
+        // 新连接一把 `_stream` 换掉，旧循环就会去读新连接的字节，
+        // 解析出错后抛异常并把状态置成 Disconnected，
+        // 于是刚建立的连接被"上一条连接的尸体"掐掉。
+        // （2026-12-04 实测：平板手动连接后立刻掉线，就是这个原因。）
+        int epoch = Interlocked.Increment(ref _connectionEpoch);
+
+        _client = client;
+        _stream = client.GetStream();
+
+        SetState(LinkState.Connected);
+
+        // 握手
+        await SendHelloAsync(cancellationToken);
+        if (PendingStream is not null)
+            await SendStreamConfigAsync(PendingStream, cancellationToken);
+        if (PendingParams is not null)
+            await SendVideoParamsAsync(PendingParams, cancellationToken);
+
+        _receiveLoop = Task.Run(() => ReceiveLoopAsync(epoch, cancellationToken));
+    }
+
+    /// <summary>
+    /// 连接代数：每建立/断开一条连接就 +1。
+    /// 接收循环拿着自己那一代的编号，编号对不上就说明它已经过期，直接退出。
+    /// </summary>
+    private int _connectionEpoch;
+
+    private async Task ReceiveLoopAsync(int epoch, CancellationToken cancellationToken)
+    {
+        byte[] header = new byte[ProtocolCodec.HeaderSize];
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested && _stream is not null)
+            {
+                // 已被新连接取代 → 一字节都不要读（否则会抢新连接的数据）
+                if (Volatile.Read(ref _connectionEpoch) != epoch) return;
+
+                // 读取帧头
+                if (!await ReadExactlyAsync(_stream, header, cancellationToken))
+                    throw new IOException("连接已关闭");
+
+                MessageType type = (MessageType)header[0];
+                int length = (int)BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(1));
+
+                if (length < 0 || length > 64 * 1024 * 1024)
+                    throw new IOException($"帧长度非法: {length}");
+
+                byte[] payload = length > 0 ? new byte[length] : Array.Empty<byte>();
+                if (length > 0 && !await ReadExactlyAsync(_stream, payload, cancellationToken))
+                    throw new IOException("负载读取中断");
+
+                HandleMessage(type, payload);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常取消
+        }
+        catch (Exception ex)
+        {
+            // 过期连接的异常不能影响当前连接 ——
+            // 否则"上一条连接断了"会把刚建立的新连接也标成断开。
+            if (Volatile.Read(ref _connectionEpoch) != epoch) return;
+
+            // 连接断开（拔线 / 平板端退出 / 网络异常）：
+            // 必须把状态置为 Disconnected，否则界面会一直显示"已连接"。
+            SetState(LinkState.Disconnected);
+            Disconnected?.Invoke(ex.Message);
+        }
+    }
+
+    private void HandleMessage(MessageType type, byte[] payload)
+    {
+        switch (type)
+        {
+            case MessageType.Input:
+                try
+                {
+                    InputEvent ev = ProtocolCodec.ParseInput(payload);
+                    InputReceived?.Invoke(ev);
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 Input 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.Stats:
+                if (payload.Length >= 8)
+                {
+                    int fps = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload);
+                    float decodeMs = BinaryPrimitives.ReadSingleLittleEndian(payload.AsSpan(4));
+
+                    // 追加字段：在途帧数（已喂给解码器但还没显示的帧数）
+                    int pending = payload.Length >= 12
+                        ? (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(8))
+                        : -1;
+
+                    StatsReceived?.Invoke(fps, decodeMs);
+                    if (pending >= 0) PendingFramesReceived?.Invoke(pending);
+                }
+                break;
+
+            case MessageType.Pong:
+                // 回显延迟：用来测量 USB 隧道 + TCP 的往返时间
+                if (payload.Length >= 4)
+                {
+                    uint id = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+                    if (_pendingPings.TryRemove(id, out long sentTicks))
+                    {
+                        double rtt = (Stopwatch.GetTimestamp() - sentTicks) * 1000.0 / Stopwatch.Frequency;
+                        RttMs = rtt;
+                        RttMeasured?.Invoke(rtt);
+                    }
+                }
+                break;
+
+            case MessageType.Ready:
+                try
+                {
+                    // Ready: version:u32, nameLen:u16, name:utf8, screenW:u32, screenH:u32
+                    if (payload.Length >= 6)
+                    {
+                        int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.AsSpan(4));
+                        int nameStart = 6;
+                        int nameEnd = nameStart + nameLen;
+                        if (nameEnd <= payload.Length)
+                        {
+                            DeviceName = Encoding.UTF8.GetString(payload, nameStart, nameLen);
+
+                            if (payload.Length >= nameEnd + 8)
+                            {
+                                DeviceScreenWidth = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(nameEnd));
+                                DeviceScreenHeight = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(nameEnd + 4));
+                            }
+                        }
+                    }
+
+                    DeviceInfoReceived?.Invoke(DeviceName, DeviceScreenWidth, DeviceScreenHeight);
+                    Trace($"[链路] 平板端就绪: {DeviceName} " +
+                                      $"{DeviceScreenWidth}x{DeviceScreenHeight}");
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 Ready 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.HelloAck:
+                Trace("[链路] 平板端已确认握手");
+                break;
+
+            case MessageType.SetOptions:
+                try
+                {
+                    OptionFlags opts = ProtocolCodec.ParseOptions(payload);
+                    TouchReturnEnabled = (opts & OptionFlags.TouchReturn) != 0;
+                    OptionsChanged?.Invoke(TouchReturnEnabled);
+                    Trace($"[链路] 平板端更新选项: 触摸回传={TouchReturnEnabled}");
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 SetOptions 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.Bye:
+                Disconnected?.Invoke("平板端主动断开");
+                break;
+
+            case MessageType.SelectSession:
+                try
+                {
+                    int sessionId = ProtocolCodec.ParseSelectSession(payload);
+                    SelectSessionReceived?.Invoke(sessionId);
+                    Trace($"[链路] 平板端请求切换到会话 {sessionId}");
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 SelectSession 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.SelectDisplay:
+                try
+                {
+                    int displayIndex = ProtocolCodec.ParseSelectDisplay(payload);
+                    SelectDisplayReceived?.Invoke(displayIndex);
+                    Trace($"[链路] 平板端请求切换到显示器 {displayIndex}");
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 SelectDisplay 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.KeyEvent:
+                try
+                {
+                    var (vk, ch, down, mods) = ProtocolCodec.ParseKeyEvent(payload);
+                    KeyEventReceived?.Invoke(vk, ch, down, mods);
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 KeyEvent 失败: {ex.Message}");
+                }
+                break;
+
+            case MessageType.CtrlAltDel:
+                CtrlAltDelReceived?.Invoke();
+                break;
+
+            case MessageType.RemoteLogon:
+                try
+                {
+                    var (u, p) = ProtocolCodec.ParseRemoteLogon(payload);
+                    RemoteLogonReceived?.Invoke(u, p);
+                }
+                catch (Exception ex)
+                {
+                    Trace($"[链路] 解析 RemoteLogon 失败: {ex.Message}");
+                }
+                break;
+        }
+    }
+
+    /// <summary>发送可投屏的会话列表给平板端。</summary>
+    public Task SendSessionListAsync(int currentSessionId, IReadOnlyList<Protocol.SessionInfo> sessions,
+                                      CancellationToken ct = default)
+        => SendMessageAsync(MessageType.SessionList, ProtocolCodec.BuildSessionList(currentSessionId, sessions), ct);
+
+    /// <summary>发送可投屏的**显示器列表**给平板端（主屏 / 副屏选择器用）。</summary>
+    public Task SendDisplayListAsync(IReadOnlyList<Protocol.DisplayEntry> displays, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.DisplayList, ProtocolCodec.BuildDisplayList(displays), ct);
+
+    /// <summary>发送运行状态（如"会话已断开，无法注入输入"）。</summary>
+    public Task SendStatusAsync(Protocol.StatusFlags flags, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.Status, ProtocolCodec.BuildStatus(flags), ct);
+
+    private static async Task<bool> ReadExactlyAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(offset), ct);
+            if (n == 0) return false;
+            offset += n;
+        }
+        return true;
+    }
+
+    /// <summary>发送握手。</summary>
+    public Task SendHelloAsync(CancellationToken ct = default)
+    {
+        uint flags = TouchReturnEnabled ? ProtocolCodec.FlagTouchReturn : 0u;
+        return SendMessageAsync(MessageType.Hello, ProtocolCodec.BuildHello(flags), ct);
+    }
+
+    /// <summary>发送流参数。</summary>
+    public Task SendStreamConfigAsync(Protocol.StreamParams p, CancellationToken ct = default)
+    {
+        byte[] payload = ProtocolCodec.BuildStreamConfig(
+            p.Width, p.Height, p.Fps, p.SourceKind,
+            p.OriginX, p.OriginY, p.RegionWidth, p.RegionHeight, p.Title);
+        return SendMessageAsync(MessageType.StreamConfig, payload, ct);
+    }
+
+    /// <summary>发送编码参数。</summary>
+    public Task SendVideoParamsAsync(Protocol.VideoParamSettings p, CancellationToken ct = default)
+    {
+        byte[] payload = ProtocolCodec.BuildVideoParams(p.Bitrate, p.Fps, p.GopSeconds);
+        return SendMessageAsync(MessageType.VideoParams, payload, ct);
+    }
+
+    /// <summary>发送一个 H.264 访问单元。</summary>
+    public async Task SendVideoFrameAsync(byte[] annexB, CancellationToken ct = default)
+    {
+        await SendMessageAsync(MessageType.VideoFrame, annexB, ct);
+        FramesSent++;
+        BytesSent += annexB.Length;
+    }
+
+    /// <summary>发送一条消息（帧头 + 负载）。</summary>
+    private async Task SendMessageAsync(MessageType type, byte[] payload, CancellationToken ct)
+    {
+        Stream? stream = _stream;
+        if (stream is null) throw new IOException("链路未连接");
+
+        byte[] header = ProtocolCodec.BuildHeader(type, payload.Length);
+
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            await stream.WriteAsync(header, ct);
+            if (payload.Length > 0)
+                await stream.WriteAsync(payload, ct);
+            await stream.FlushAsync(ct);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void SetState(LinkState state)
+    {
+        if (State == state) return;
+        State = state;
+        StateChanged?.Invoke(state);
+    }
+
+    /// <summary>主动断开。</summary>
+    public void Disconnect()
+    {
+        // 让在途的接收循环作废：它随后读到的异常不该再改状态
+        Interlocked.Increment(ref _connectionEpoch);
+
+        try { _stream?.Dispose(); } catch { }
+        try { _client?.Dispose(); } catch { }
+        _stream = null;
+        _client = null;
+
+        // 平板信息随连接失效，重连后由新的 Ready 覆盖
+        DeviceName = "";
+        DeviceScreenWidth = 0;
+        DeviceScreenHeight = 0;
+
+        SetState(LinkState.Disconnected);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _cts.Cancel();
+        Disconnect();
+        try { if (_receiveLoop is not null) await _receiveLoop; } catch { }
+        _cts.Dispose();
+        _writeLock.Dispose();
+    }
+}
+
+/// <summary>链路状态。</summary>
+public enum LinkState
+{
+    Disconnected,
+    Connecting,
+    Connected,
+}

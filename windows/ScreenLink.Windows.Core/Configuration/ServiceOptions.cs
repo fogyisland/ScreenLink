@@ -1,0 +1,388 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace ScreenLink.Windows.Core.Configuration;
+
+/// <summary>
+/// 服务 / 代理的共享配置文件（%ProgramData%\ScreenLink\screenlink.json）。
+/// </summary>
+public sealed class ServiceOptions
+{
+    /// <summary>配置文件名。</summary>
+    public const string FileName = "screenlink.json";
+
+    /// <summary>是否启用投屏。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// 采集源：
+    ///   session0  = **Session 0（服务会话）的桌面** —— 默认
+    ///   screen    = 当前交互式会话的整个桌面（跨会话代理模式）
+    ///   window    = 指定窗口
+    ///   region    = 自定义区域
+    ///
+    /// 默认 session0 的原因：
+    ///   目标程序本身就以服务运行在 Session 0，
+    ///   服务进程天然就在 Session 0，不需要跨会话，
+    ///   直接把采集线程绑到 WinSta0\Default 就能抓到画面。
+    ///
+    /// 注意：Session 0 没有物理显示器输出（无 DWM），
+    ///   - DXGI Desktop Duplication 在这里不可用，只能用 GDI 采集；
+    ///   - 虚拟桌面分辨率被限制为 1024×768（没有真实显示器）；
+    ///   - 目标程序必须**自己**切到 WinSta0\Default（见 DemoWindow 的做法），
+    ///     否则它的窗口在 Service-0x0-xxx$ 窗口站上，这里看不到。
+    ///
+    /// 想投"用户正在用的桌面"（而不是服务界面）时，把 Source 改成 screen，
+    /// 此时会由服务在交互式会话里拉起代理进程去采集。
+    /// </summary>
+    public string Source { get; set; } = "session0";
+
+
+    /// <summary>
+    /// session0 模式下要抓的窗口标题（子串匹配，留空 = 抓整个 Session 0 桌面）。
+    /// </summary>
+    public string Session0WindowTitle { get; set; } = "";
+
+    /// <summary>
+    /// 采集代理（Agent）跑在哪个会话：
+    ///
+    ///   console = **物理控制台会话**（默认，TigerVNC / RealVNC 服务模式的行为）
+    ///             显示的是物理显示器上正在显示的内容，
+    ///             **不显示 RDP 远程桌面的内容**。
+    ///             典型场景：人不在工位、远程连上这台机器时，
+    ///             平板上看到的是工位上那台机器的屏幕，而不是远程桌面。
+    ///
+    ///   auto    = 当前活动的交互式会话（人正在用的那个）。
+    ///             远程连入时通常就是 RDP 会话 → 平板上会看到远程桌面本身。
+    ///
+    /// 说明：服务在 Session 0 打开 "WinSta0" 拿到的是 **Session 0 自己的**
+    /// WinSta0（虚拟屏 1024×768），并不是控制台会话的那个
+    /// （控制台会话的窗口站也叫 "WinSta0"，但在别的会话里）。
+    /// 要抓到控制台会话的桌面，只能把采集进程放进那个会话里跑 ——
+    /// 这正是 TigerVNC 的做法（服务拉起一个进程到控制台会话里采集）。
+    /// </summary>
+    public string AgentSession { get; set; } = "console";
+
+    /// <summary>
+    /// 锁定采集会话，**绝不切到远程桌面**。
+    ///
+    /// 配合 `AgentSession: "console"` 一起用，语义就是：
+    /// **平板上永远是物理控制台的画面，绝不会变成 RDP 远程桌面的内容。**
+    ///
+    /// 开了之后：
+    ///   * 平板端的"切换会话"请求被忽略（画面永远停在控制台会话）；
+    ///   * 控制台会话采不到画面时**不会**自动退回交互式会话
+    ///     （否则画面会悄悄跑到 RDP 会话上去 —— 那正是要避免的）；
+    ///   * 投给平板的会话列表里只有控制台这一个会话（平板不再显示切换入口）。
+    /// </summary>
+    public bool LockSession { get; set; } = true;
+
+    /// <summary>
+    /// 控制台会话**没有画面**时，自动发一次 Ctrl+Alt+Del 把登录界面唤出来。
+    ///
+    /// 场景：工位机器没人登录 → 控制台会话不渲染任何东西 → 采集不到画面，
+    /// 平板上就是一片黑。发一次 CAD 之后，控制台会切到登录界面
+    /// （有画面了），平板上就能看到并操作 —— 插上 USB 就有东西看。
+    ///
+    /// 注意：只在**物理控制台会话**里生效（别的会话不打扰）。
+    /// </summary>
+    public bool AutoWakeConsole { get; set; } = true;
+
+    /// <summary>
+    /// Agent 采集时附着到哪个桌面：
+    ///
+    ///   input   = **输入桌面**（物理屏幕当前正在显示的内容；
+    ///             控制台被锁定时就是 Winlogon 锁屏）
+    ///   default = 会话默认桌面 WinSta0\Default
+    ///             （控制台被锁定时是用户桌面**最后一帧画面**）
+    ///
+    /// 默认 input —— 和 TigerVNC 一致：投"屏幕上现在是什么"。
+    /// </summary>
+    public string CaptureDesktop { get; set; } = "input";
+
+
+    /// <summary>目标窗口标题（子串匹配，大小写不敏感）。</summary>
+    public string WindowTitle { get; set; } = "";
+
+    /// <summary>
+    /// 采集源 = "display" 时要采集哪块显示器。
+    ///
+    /// 序号（EnumDisplayDevices 的序号）：0 起。
+    /// 留空 = 自动选"已连接的第一块"（再优先主显示器）。
+    /// </summary>
+    public int DisplayIndex { get; set; } = -1;
+
+    /// <summary>
+    /// 按名字指定显示器（子串匹配，忽略大小写）。
+    /// 可以是设备名（"\\.\DISPLAY1"）或友好名（"Generic PnP Monitor"）。
+    /// 装了虚拟显示器驱动之后，用它就能锁定那块虚拟屏。
+    /// </summary>
+    public string DisplayName { get; set; } = "";
+
+    /// <summary>采集区域（source = region 时使用）。</summary>
+    public RegionOptions Region { get; set; } = new();
+
+    /// <summary>推流帧率。</summary>
+    public int Fps { get; set; } = 30;
+
+    /// <summary>
+    /// 目标码率（bps）。
+    ///
+    /// ⚠️ 这是**设定值**，不是保证值 —— 微软软件 H.264 编码器不实现 ICodecAPI，
+    /// 码率只能通过媒体类型属性 `MF_MT_AVG_BITRATE` 表达，
+    /// 而它默认是**变码率**：画面简单（静态桌面）时实际码率远低于设定值，
+    /// 画面剧烈变化（滚动、视频）时才接近设定值。
+    ///
+    /// 所以判断画质要看日志里的「实测码率」，不要看配置值。
+    /// 走 USB（adb forward）带宽足够，20~30 Mbps 没有压力。
+    /// </summary>
+    public int Bitrate { get; set; } = 24_000_000;
+
+    /// <summary>
+    /// 预锐化强度（0 = 关闭，建议 0.4 ~ 0.8）。
+    ///
+    /// 画面"不精细"的**主因不是码率**，而是平板端把 1920×1072 的画面
+    /// 放大到 3048 宽（1.6×）时做的插值 —— 插值本身就是一次模糊，
+    /// 文字边缘被抹平了。加多少码率都救不回来。
+    ///
+    /// 所以在**编码之前**先锐化一次（unsharp mask），把边缘提前"顶回来"，
+    /// 抵消平板端那次插值带来的模糊。这是缩放的标准做法。
+    ///
+    /// 只锐化亮度平面，色度不动（色度锐化只会放大色块噪点）。
+    /// </summary>
+    public double Sharpen { get; set; } = 0.6;
+
+    /// <summary>
+    /// 最大推流宽度（0 = 不限）。
+    ///
+    /// 默认 2560：够覆盖 2K 工位机（2560×1440），也不会把 4K 屏
+    /// 整块硬塞进软件编码器（编码耗时随像素数线性涨）。
+    ///
+    /// ⚠️ 注意：**分辨率上限不是"清晰度"的关键**。
+    /// 上限只决定"最多推多少像素"，真正推多少取决于**源桌面本身的分辨率**
+    /// —— 源是 1920×1080，推 2560 也不会多出一个像素的细节（采集端不放大）。
+    /// 想要更清晰只有两条路：换更高分辨率的源，或者在平板上用「1:1」显示。
+    /// </summary>
+    public int MaxWidth { get; set; } = 2560;
+
+    /// <summary>最大推流高度（0 = 不限）。默认 1440（覆盖 2K 竖屏）。</summary>
+    public int MaxHeight { get; set; } = 1440;
+
+    /// <summary>
+    /// 强制把**控制台会话（物理屏）**切到这个显示模式，格式 <c>宽x高@Hz</c>（如 <c>2560x1440@30</c>）。
+    /// 留空 = 不接管，保持系统当前模式。
+    ///
+    /// 为什么需要
+    /// ----------
+    /// 「原始分辨率」的上限就是 **Windows 桌面有多少像素**。
+    /// 平板是 3048×2032，物理屏只有 1920×1080 时，1:1 模式只能显示 1920×1072（占屏宽 63%）。
+    ///
+    /// ⚠️ 只能由**跑在控制台会话里的代理**来切：
+    ///   * 我们自己的 RDP 会话里切的是"远程显示适配器"，跟物理屏无关；
+    ///   * 服务在 Session 0 里没有桌面，也切不了。
+    ///
+    /// ⚠️ 可选模式由**显示器 EDID** 决定 —— EDID 里没有的模式，
+    ///    这里填了也切不过去（会报"模式不在可用列表里"）。
+    ///    要加模式得先改 EDID（见 tools/add-custom-resolution.ps1）。
+    /// </summary>
+    public string DisplayMode { get; set; } = "";
+
+    /// <summary>是否回传触摸到 Windows。</summary>
+    public bool TouchReturn { get; set; } = true;
+
+    /// <summary>
+    /// 用哪个 H.264 编码器：
+    ///
+    /// | 值 | 含义 |
+    /// |---|---|
+    /// | `software`（默认） | 微软软件编码器 —— 实测最稳，但**不实现 ICodecAPI**，码率/QP/GOP 调不了 |
+    /// | `hardware` | 优先硬件编码器（Intel QSV / NVIDIA NVENC / AMD AMF）—— 它们都实现 ICodecAPI，画质和可控性都好得多；没有就退回软件 |
+    /// | `auto` | 软件优先，失败再试硬件（= software 的行为，留着做兼容） |
+    ///
+    /// ⚠️ 实测（Intel N150 工位机）：系统里有 8 个"硬件编码器"MFT，
+    ///    但**没有一个支持 H.264** —— 能用的只有微软软件编码器。
+    ///    所以这台机器上「硬件编码器」是选不上的。
+    ///    换一台带核显/独显的桌面机就能用上，画质会明显更好。
+    /// </summary>
+    public string Encoder { get; set; } = "software";
+
+    /// <summary>
+    /// 码率控制方式（**只有编码器支持 ICodecAPI 时才生效**）：
+    /// `icq`（质量优先，默认）/ `cbr`（恒定码率）/ `vbr`。
+    /// </summary>
+    public string RateControl { get; set; } = "icq";
+
+    /// <summary>ICQ 质量值（1~51，越小越清晰）。只在 ICodecAPI 可用时生效。</summary>
+    public int EncoderQuality { get; set; } = 22;
+
+    /// <summary>GOP 长度（关键帧间隔，帧数）。只在 ICodecAPI 可用时生效。</summary>
+    public int GopLength { get; set; } = 60;
+
+    /// <summary>
+    /// 采集线程数（1~4）。
+    ///
+    /// 读屏（BitBlt）是整个链路上最贵的一步（1920×1080 要 33 ms），
+    /// 实测**两个线程并行**能把读屏摊薄（每帧摊到 17 ms），
+    /// 于是用多个线程**错开时间**各读各的，就能把帧率提上去。
+    ///
+    /// 实测（Intel N150，控制台停在登录界面，1920×1080）：
+    ///
+    /// | 线程数 | 实测帧率 |
+    /// |---|---|
+    /// | 1 | 20~24 fps |
+    /// | **2** | **24~26 fps**（默认） |
+    /// | 3 | 23~24 fps（反而略降 —— 三个线程抢内存带宽） |
+    ///
+    /// ⚠️ 帧率还取决于**画面是不是静止的**：读屏耗时在 32~92 ms 之间波动，
+    ///    这是"闪"的根源。
+    /// </summary>
+    public int CaptureThreads { get; set; } = 2;
+
+    /// <summary>
+    /// 输入注入方式。
+    ///
+    /// * <c>auto</c>（默认）—— 装了虚拟 HID 驱动就用驱动（能打进安全桌面），
+    ///   没装就用 SendInput。**没装驱动完全不影响正常使用。**
+    /// * <c>sendinput</c> —— 强制只用 SendInput（现有方式，不需要任何驱动）。
+    /// * <c>virtualhid</c> —— 强制只用虚拟 HID 驱动（驱动不可用时降级并记日志）。
+    /// </summary>
+    public string InputMethod { get; set; } = "auto";
+
+    /// <summary>
+    /// 用什么链路连平板：
+    ///
+    /// | 值 | 含义 |
+    /// |---|---|
+    /// | `auto`（默认） | 插着 USB 就走 adb 隧道，没插就走 WiFi —— 拔线自动切，不用改设置 |
+    /// | `usb` | 只用 USB（adb forward），没插线就等着 |
+    /// | `wifi` | 只用网络（WiFi / 有线），完全不碰 adb |
+    ///
+    /// 两种模式的**协议完全一样**：都是平板在 5000 端口 listen、
+    /// Windows 作为 TCP 客户端连过去。区别只在"连哪个地址"：
+    ///   * usb  → 127.0.0.1:&lt;adb 分配的本地端口&gt;
+    ///   * wifi → 平板在局域网里的 IP:5000
+    ///
+    /// 所以 WiFi 模式下平板端**不需要** adb、不需要 USB 调试，
+    /// 只要和 Windows 在同一个局域网里就行。
+    /// </summary>
+    public string LinkMode { get; set; } = "auto";
+
+    /// <summary>
+    /// WiFi 模式下平板的地址（IP 或主机名）。留空 = 自动发现。
+    ///
+    /// 自动发现走 UDP 广播（见 <see cref="DiscoveryPort"/>）：
+    /// Windows 广播一个探测包，平板收到后回自己的名字和端口。
+    /// 路由器开了"客户端隔离"或者跨网段时广播收不到，
+    /// 这时在这里手填平板的 IP（平板上「设置 → 关于」里能看到）。
+    /// </summary>
+    public string WifiHost { get; set; } = "";
+
+    /// <summary>WiFi 模式下平板监听的端口（默认 5000，与 USB 模式一致）。</summary>
+    public int WifiPort { get; set; } = 5000;
+
+    /// <summary>
+    /// 局域网自动发现用的 UDP 端口（默认 5001）。
+    ///
+    /// 平板在这个端口上监听探测包并回包；Windows 广播过去收回应。
+    /// 改这个值的话两边必须一致（一般不需要改）。
+    /// </summary>
+    public int DiscoveryPort { get; set; } = 5001;
+
+    /// <summary>
+    /// WiFi 模式下最多等多久找平板（毫秒，默认 3000）。
+    ///
+    /// 太短会在平板休眠刚醒时找不到；太长会让"没开机"的情况下
+    /// 每轮重试都卡住这么久。
+    /// </summary>
+    public int DiscoveryTimeoutMs { get; set; } = 3000;
+
+    /// <summary>是否由服务自动在交互式会话中拉起代理。</summary>
+    public bool AutoLaunchAgent { get; set; } = true;
+
+    /// <summary>代理可执行文件路径（留空则用同目录的 ScreenLink.Agent.exe）。</summary>
+    public string AgentPath { get; set; } = "";
+
+    /// <summary>
+    /// 「设置 + 日志」窗口（ScreenLink.Windows.exe）的路径。
+    /// 留空则用代理同目录下的 ScreenLink.Windows.exe。
+    /// </summary>
+    public string ControlPanelPath { get; set; } = "";
+
+    /// <summary>日志目录（留空则用 %ProgramData%\ScreenLink\logs）。</summary>
+    public string LogDirectory { get; set; } = "";
+
+    /// <summary>
+    /// 是否在 Session 0 的 WinSta0\\Default 上创建一个演示窗口。
+    /// 用来验证 Session 0 采集链路（目标程序也必须这样切桌面才抓得到）。
+    /// </summary>
+    public bool ShowDemoWindow { get; set; } = false;
+
+    /// <summary>Android 端包名。</summary>
+    public string AndroidPackage { get; set; } = "com.screenlink.android";
+
+    /// <summary>Android 端主 Activity。</summary>
+    public string AndroidActivity { get; set; } = "com.screenlink.android.MainActivity";
+}
+
+/// <summary>采集区域配置。</summary>
+public sealed class RegionOptions
+{
+    public int X { get; set; }
+    public int Y { get; set; }
+    public int Width { get; set; } = 1280;
+    public int Height { get; set; } = 720;
+}
+
+/// <summary>配置读写。服务与代理共用同一个文件。</summary>
+public static class OptionsStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    /// <summary>配置目录：%ProgramData%\Screenlink（可用 SCREENLINK_CONFIG_DIR 覆盖）。</summary>
+    public static string ConfigDirectory =>
+        Environment.GetEnvironmentVariable("SCREENLINK_CONFIG_DIR")
+        ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "ScreenLink");
+
+    /// <summary>配置文件完整路径。</summary>
+    public static string ConfigPath => Path.Combine(ConfigDirectory, ServiceOptions.FileName);
+
+    /// <summary>读取配置；文件不存在时返回默认配置并落盘。</summary>
+    public static ServiceOptions Load()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath))
+            {
+                string json = File.ReadAllText(ConfigPath);
+                return JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions) ?? new ServiceOptions();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"读取配置失败，使用默认值: {ex.Message}");
+        }
+
+        var def = new ServiceOptions();
+        TrySave(def);
+        return def;
+    }
+
+    /// <summary>保存配置。</summary>
+    public static void TrySave(ServiceOptions options)
+    {
+        try
+        {
+            Directory.CreateDirectory(ConfigDirectory);
+            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(options, JsonOptions));
+        }
+        catch { /* 配置目录不可写时忽略 */ }
+    }
+}

@@ -1,0 +1,115 @@
+;
+; ScreenLinkVhfUmdf.inf —— 虚拟 HID 键盘（UMDF 2.0 + VHF）
+;
+; 结构按微软自己的 UMDF2 INF（ehstorpwddrv.inf 等）来写，注意几个和网上抄来的
+; 写法不一样的地方（踩过坑）：
+;
+;   1) 段名是 **.hw / .Services / .CoInstallers / .Wdf**（不带 .NT 中缀）；
+;      写成 .NT.HW / .NT.Services / .NT.Wdf 的话，UMDF 的 coinstaller 不会被挂上，
+;      结果是：设备显示"状态 OK"，但里面根本没有驱动在跑。
+;   2) 必须有 [模型.CoInstallers] 段注册 WUDFCoInstaller.dll —— 它负责创建
+;      UMDF 服务键（没有服务键，WUDFHost 就找不到我们的 DLL）。
+;   3) [Manufacturer] 的平台列表**不能带版本号**（带 .10.0.26300 那种形式，
+;      在部分新版本 Windows 上匹配不到模型，setupapi 报
+;      "No matching drivers found in single INF"）。
+;   4) UmdfLibraryVersion 要写死版本号（inf2cat 的 $UMDFVERSION$ 占位符没人替换时
+;      coinstaller 会报 Error 87）。这里要和编译时用的 WDF 头文件版本一致。
+;   5) catalog 里 INF 的哈希要用**全小写**的名字再写一份
+;      （Windows 往驱动库里发布时会把 INF 存成全小写，只写驼峰会报
+;       "Driver package INF file hash is not present in catalog file" 0xE000024B）。
+;
+; 设备是 root 枚举的（Root\ScreenLinkVhf），用 devcon 建：
+;   devcon.exe install ScreenLinkVhfUmdf.inf Root\ScreenLinkVhf
+;
+[Version]
+Signature   = "$Windows NT$"
+Class       = SysTem
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = ScreenLinkVhfUmdf.cat
+DriverVer   = 01/05/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard, NTx86, ntamd64, ntarm64.10.0...22000
+
+[Standard.NTx86]
+%DeviceName% = ScreenLinkVhf_Install, Root\ScreenLinkVhf
+
+[Standard.ntamd64]
+%DeviceName% = ScreenLinkVhf_Install, Root\ScreenLinkVhf
+
+[Standard.ntarm64.10.0...22000]
+%DeviceName% = ScreenLinkVhf_Install, Root\ScreenLinkVhf
+
+[SourceDisksFiles]
+ScreenLinkVhfUmdf.dll = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+;
+; ---- 安装：我们的 UMDF DLL + 引用 VHF 服务（vhf.sys 当内核函数驱动）----
+;
+[ScreenLinkVhf_Install]
+CopyFiles = UMDriverCopy
+Include   = hidvhf.inf
+Needs     = vhfservice.NT
+
+[ScreenLinkVhf_Install.hw]
+Include   = hidvhf.inf
+Needs     = vhfservice.NT.HW
+AddReg    = ScreenLinkVhf_AddReg
+
+;
+; ---- 服务：WUDFRd（用户态宿主）+ vhf（内核函数驱动）----
+;
+[ScreenLinkVhf_Install.Services]
+Include    = hidvhf.inf
+Needs      = vhfservice.NT.Services
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+;
+; ---- UMDF co-installer：它负责创建我们的 UMDF 服务键 ----
+;
+[ScreenLinkVhf_Install.CoInstallers]
+AddReg = ScreenLinkVhf_CoInstallers_AddReg
+
+[ScreenLinkVhf_CoInstallers_AddReg]
+HKR,,CoInstallers32,0x00010000,"WUDFCoInstaller.dll"
+
+;
+; ---- UMDF 驱动声明 ----
+;
+[ScreenLinkVhf_Install.Wdf]
+UmdfService            = ScreenLinkVhfUmdf, ScreenLinkVhf_UmdfInstall
+UmdfServiceOrder       = ScreenLinkVhfUmdf
+UmdfImpersonationLevel = Impersonation
+
+[ScreenLinkVhf_UmdfInstall]
+UmdfLibraryVersion = 2.23.0
+ServiceBinary      = %13%\ScreenLinkVhfUmdf.dll
+
+;
+; 只允许管理员 / SYSTEM / 交互用户访问本设备对象，
+; 否则被模拟的 HID 设备可能被用来绕过 UIPI。
+;
+[ScreenLinkVhf_AddReg]
+HKR,,Security,"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)"
+
+[UMDriverCopy]
+ScreenLinkVhfUmdf.dll
+
+[Strings]
+ManufacturerName = "ScreenLink"
+DiskName         = "ScreenLink VHF Driver Installation Disk"
+DeviceName       = "ScreenLink Virtual HID Keyboard"

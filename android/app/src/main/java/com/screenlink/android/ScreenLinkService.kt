@@ -1,0 +1,1444 @@
+package com.screenlink.android
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import com.screenlink.android.codec.H264Decoder
+import com.screenlink.android.protocol.FrameReader
+import com.screenlink.android.protocol.MsgType
+import com.screenlink.android.protocol.PROTOCOL_VERSION
+import com.screenlink.android.protocol.PayloadReader
+import com.screenlink.android.protocol.PayloadWriter
+import com.screenlink.android.protocol.SessionEntry
+import com.screenlink.android.protocol.DisplayEntry
+import com.screenlink.android.protocol.buildFrame
+import com.screenlink.android.protocol.buildKeyEvent
+import com.screenlink.android.protocol.buildSelectDisplay
+import com.screenlink.android.protocol.buildRemoteLogonPayload
+import com.screenlink.android.protocol.parseDisplayList
+import com.screenlink.android.protocol.parsePingId
+import com.screenlink.android.protocol.parseSessionList
+import com.screenlink.android.ui.LinkState
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * ScreenLink 前台服务：
+ * - 持有 TCP **服务端**（0.0.0.0:5000），Windows 端通过 adb forward 连进来；
+ * - 持有 H.264 解码器（MediaCodec），把码流解码后渲染到 Surface；
+ * - 通过回调把状态（分辨率、FPS、延迟等）通知给 Activity。
+ *
+ * 线程模型：
+ * - accept 线程：accept -> 读协议帧 -> 分发处理
+ * - writer 线程：把 A->W 的消息排队写出（避免多线程交叉写坏帧）；
+ * - decoder 线程：MediaCodec 的所有调用都在这里完成。
+ */
+class ScreenLinkService : Service() {
+
+    interface Listener {
+        /** 状态变化（主线程回调） */
+        fun onLinkState(state: LinkState)
+
+        /** 可投屏的 Windows 会话列表变化（主线程回调） */
+        fun onSessionsChanged(sessions: List<SessionEntry>) {}
+
+        /** 可投屏的**显示器列表**变化（主屏 / 副屏，主线程回调） */
+        fun onDisplaysChanged(displays: List<DisplayEntry>) {}
+    }
+
+    inner class LocalBinder : Binder() {
+        val service: ScreenLinkService get() = this@ScreenLinkService
+    }
+
+    private val binder = LocalBinder()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var listener: Listener? = null
+
+    // ---------------- 服务端 ----------------
+    @Volatile
+    private var serverRunning = false
+
+    /** 统计线程是否在跑（跟服务生命周期走，与是否监听"无关）。 */
+    @Volatile
+    private var statsRunning = false
+    private var serverSocket: ServerSocket? = null
+    private var acceptThread: Thread? = null
+
+    /** 局域网自动发现（UDP 5001）。WiFi 模式下 Windows 靠它找到平板。 */
+    private val discovery = com.screenlink.android.net.LanDiscoveryResponder(
+        PORT,
+        { deviceName },
+        // Wi-Fi 驱动默认丢弃广播包，必须持有 MulticastLock 才收得到探测。
+        // MIUI/部分 ROM 上 createMulticastLock 可能返回不支持 ->
+        // 用 runCatching 兜住，实在拿不到就退化成"Wi-Fi 自动发现不可用，
+        // 需要在 Windows 端手填 IP"（USB 模式完全不受影响）。
+        runCatching {
+            (applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager)
+                ?.createMulticastLock("screenlink-discovery")
+                ?.also { it.setReferenceCounted(false) }
+        }.getOrNull()
+    )
+
+    @Volatile
+    private var session: LinkSession? = null
+
+    // ---------------- 解码器 ----------------
+    private lateinit var decoder: H264Decoder
+    @Volatile
+    private var currentSurface: Surface? = null
+
+    // ---------------- 状态 ----------------
+    private var deviceName: String = "Android"
+    private var streamWidth = 0
+    private var streamHeight = 0
+    private var videoBitrate = 0
+    private var videoGop = 0
+    private var sourceTitle = ""
+    private var regionW = 0
+    private var regionH = 0
+
+    /**
+     * 当前连进来的 Windows 端地址（如 "192.168.31.193:54321"；空 = 没人连）。
+     *
+     * `@Volatile` + 只读暴露：读发生在 UI 线程，写发生在 accept 线程。
+     * 设置面板打开时要能看到最新的值。
+     */
+    @Volatile
+    var remoteAddress: String = ""
+        private set
+
+    private var fpsEstimate = 0
+    private var lastStatFrames = 0L
+
+    /** Windows 端可投屏的会话列表（由 SessionList 消息更新）。 */
+    @Volatile
+    var availableSessions: List<SessionEntry> = emptyList()
+        private set
+
+    /** Windows 端可投屏的显示器列表（由 DisplayList 消息更新，主屏 / 副屏）。 */
+    @Volatile
+    var availableDisplays: List<DisplayEntry> = emptyList()
+        private set
+
+    /** 当前选中的显示器序号（-1 = 整个虚拟桌面）。 */
+    @Volatile
+    var selectedDisplayIndex: Int = -1
+        private set
+
+    /** 当前正在投屏的 Windows 会话 id（0 = 未知）。 */
+    @Volatile
+    var currentSessionId: Int = 0
+        private set
+
+    /**
+     * Windows 端当前无法注入输入（RDP 会话断开等）。
+     * 这时平板上的点击不会有任何反应，界面要明确告诉用户。
+     */
+    @Volatile
+    var inputUnavailable: Boolean = false
+        private set
+
+    /**
+     * Windows 端**采集不到画面**（物理控制台会话没人登录时就是这个状态）。
+     *
+     * 这时链路是通的，但没有帧可发 —— 界面要明确告诉用户，
+     * 否则用户只能对着黑屏猜是不是程序坏了。
+     */
+    @Volatile
+    var noPictureState: Boolean = false
+        private set
+
+    /** 最近一次收到「已发送 Ctrl+Alt+Del」通知的时间戳（0 = 没有）。 */
+    @Volatile
+    var cadEvent: Long = 0
+        private set
+
+    /** 最近一次 CAD 是否发送失败（目标会话没有登录用户）。 */
+    @Volatile
+    var cadFailedState: Boolean = false
+        private set
+
+    /**
+     * Windows 端停在登录界面（安全桌面）。
+     *
+     * 这时 Windows 禁止注入输入，平板上的点击按键都不会生效。
+     */
+    @Volatile
+    var secureDesktopState: Boolean = false
+        private set
+
+    /**
+     * 请求切换到某一个 Windows 会话。
+     *
+     * Windows 端收到后会重新在目标会话里拉起采集代理，
+     * 因此这个请求是异步生效的，界面会短暂断开。
+     */
+    fun requestSession(sessionId: Int): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法切换会话")
+            return false
+        }
+        Log.i(TAG, "请求切换到会话 $sessionId")
+        s.sendFrame(MsgType.SELECT_SESSION, PayloadWriter(4).u32(sessionId.toLong()).toByteArray())
+        return true
+    }
+
+    /**
+     * 请求切换投**哪个显示器**（主屏 / 副屏）。
+     *
+     * @param index 显示器在 [availableDisplays] 里的序号，-1 表示整个虚拟桌面。
+     *
+     * Windows 端会换采集目标并重发流参数（分辨率可能变），
+     * 平板端据此重建解码器。
+     */
+    fun requestDisplay(index: Int): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法切换显示器")
+            return false
+        }
+        selectedDisplayIndex = index
+        Log.i(TAG, "请求切换到显示器 $index")
+        s.sendFrame(MsgType.SELECT_DISPLAY, buildSelectDisplay(index))
+        return true
+    }
+    override fun onCreate() {
+        super.onCreate()
+        deviceName = buildDeviceName()
+
+        // 读回上次选的连接方式（默认 USB —— 插线即用，也更安全）
+        try {
+            networkMode = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_NETWORK_MODE, false)
+        } catch (e: Exception) {
+            networkMode = false
+        }
+        Log.i(TAG, "连接方式: ${if (networkMode) "网络（WiFi）" else "USB 线"}")
+
+        decoder = H264Decoder(DecoderListener())
+        decoder.start()
+        startServer()
+
+        // 局域网自动发现只在网络模式下开；
+        // USB 模式下局域网根本连不进来，开着只会白耗电。
+        if (networkMode) {
+            try { discovery.start(DISCOVERY_PORT) }
+            catch (e: Exception) { Log.w(TAG, "启动局域网发现失败: ${e.message}") }
+        }
+
+        startStatsTimer()
+        publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 通知栏点了「退出」→ 直接关掉，别再把服务拉起来
+        if (intent?.action == ACTION_EXIT) {
+            Log.i(TAG, "通知栏退出指令")
+            shutdown()
+            return START_NOT_STICKY
+        }
+
+        // 立刻进入前台，避免 5 秒内有 startForeground 被系统杀掉
+        startForegroundCompat()
+        if (!serverRunning) startServer()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        serverRunning = false
+        statsRunning = false
+        try {
+            discovery.stop()
+        } catch (ignored: Exception) {
+        }
+        try {
+            serverSocket?.close()
+        } catch (ignored: Exception) {
+        }
+        session?.close()
+        try {
+            decoder.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "停止解码器异常", e)
+        }
+        super.onDestroy()
+    }
+
+    /**
+     * 彻底关闭（平板上点「退出程序」时调用）。
+     *
+     * 除了停服务，还要**撤掉前台通知** ——
+     * 否则通知栏里一直挂着一个"正在监听"的常驻通知，
+     * 用户会以为程序还在跑。
+     */
+    fun shutdown() {
+        Log.i(TAG, "收到退出指令，停止服务")
+        serverRunning = false
+        statsRunning = false
+        try {
+            discovery.stop()
+        } catch (ignored: Exception) {
+        }
+        try {
+            serverSocket?.close()
+        } catch (ignored: Exception) {
+        }
+        session?.close()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "撤下前台通知失败", e)
+        }
+        stopSelf()
+    }
+
+    // ------------------------------------------------------------------
+    // 对外接口（Activity 调用）
+    // ------------------------------------------------------------------
+
+    fun setListener(l: Listener?) {
+        listener = l
+        lastState?.let { st -> mainHandler.post { listener?.onLinkState(st) } }
+    }
+
+    /**
+     * 当前状态（供 Activity 主动拉取）。
+     *
+     * 为什么需要：MIUI 的小窗"模式会重建 Activity，
+     * 旧实例的 onDestroy 会把 listener 清空，
+     * 如果新实例的回调没接上，界面就会一直停在初始状态。
+     * Activity 定期拉一次当前状态，界面就能自愈。
+     */
+    fun currentState(): LinkState =
+        lastState ?: LinkState(phase = currentPhase(), deviceName = deviceName)
+
+    /** Activity 的 Surface 创建后调用。 */
+    fun attachSurface(surface: Surface) {
+        currentSurface = surface
+        decoder.setSurface(surface)
+    }
+
+    /** Activity 的 Surface 销毁后调用（等待新的 Surface）。 */
+    fun detachSurface(surface: Surface) {
+        if (currentSurface === surface) {
+            currentSurface = null
+            decoder.setSurface(null)
+        }
+    }
+
+    /**
+     * 发送键盘事件到 Windows（协议 0x1A KeyEvent）。
+     *
+     * @param vkCode Windows 虚拟键码（0 表示没有）
+     * @param unicodeChar 字符码点（0 表示没有）
+     * @param down true = 按下
+     */
+    /**
+     * 发一个按键事件。
+     *
+     * @param modifiers 修饰键位掩码（MOD_CTRL / MOD_ALT / MOD_SHIFT / MOD_WIN 的按位或）。
+     *   平板软键盘上的「Ctrl」「Alt」是**粘滞**的：点一下 → 下一个按键带上这个修饰键 →
+     *   自动清空（和 Windows 上按住 Ctrl 再按一下的效果一致，只是更省事）。
+     */
+    fun sendKey(vkCode: Int, unicodeChar: Int, down: Boolean, modifiers: Int = 0) {
+        val s = session ?: return
+        if (!s.helloAckSent) return
+        if (!touchReturnEnabled) return
+
+        // **去重**：软键盘的 `commitText` 和按键事件是**两条独立路径**，
+        // 很多输入法两条都会发 → 同一个字符被发两遍（屏幕上出现"aabb"）。
+        //
+        // 注意：按下和抬起是*同一个字符*的两个事件，所以不能只按字符去重 ——
+        // 否则抬起事件会被吃掉，字符就卡住不动了。
+        // 正确做法：按下去重时，同时把随后的抬起也标记为要丢弃。
+        if (unicodeChar > 0 && down) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (unicodeChar == lastChar && now - lastCharAt < 150) {
+                Log.i(TAG, "跳过重复字符: $unicodeChar")
+                suppressNextUp = true
+                return
+            }
+            lastChar = unicodeChar
+            lastCharAt = now
+        }
+
+        if (!down && suppressNextUp) {
+            suppressNextUp = false
+            return
+        }
+
+        val payload = buildKeyEvent(vkCode, unicodeChar, down, modifiers)
+        s.sendFrame(MsgType.KEY_EVENT, payload)
+    }
+
+    /** 上一个发出去的字符（用于去重）。 */
+    private var lastChar: Int = 0
+
+    /** 上一个字符发出的时刻（用于去重）。 */
+    private var lastCharAt: Long = 0
+
+    /** 下一个抬起事件要丢弃（去重时标记）。 */
+    private var suppressNextUp: Boolean = false
+
+    /**
+     * 发送一段文本（逐字符作为键盘事件）。
+     * Windows 端用 KEYEVENTF_UNICODE 注入，不依赖键盘布局。
+     */
+    fun sendText(text: String) {
+        Log.i(TAG, "sendText: ${text.length} 个字符")
+        for (ch in text) {
+            val code = ch.code
+            when {
+                ch == '\n' || ch == '\r' -> {
+                    sendKey(0x0D, 0, true)
+                    sendKey(0x0D, 0, false)
+                }
+                ch == '\t' -> {
+                    sendKey(0x09, 0, true)
+                    sendKey(0x09, 0, false)
+                }
+                code in 0x20..0xFFFD -> {
+                    sendKey(0, code, true)
+                    sendKey(0, code, false)
+                }
+            }
+        }
+    }
+
+    /**
+     * 发送 Ctrl+Alt+Del 到 Windows（协议 0x1B）。
+     *
+     * Windows 端走 `sas.dll!SendSAS`：
+     *   * 代理先在自己所在的会话里发（SendSAS(TRUE)）；
+     *   * 发不出去就交给 Session 0 的服务用 SendSAS(FALSE) 发到物理控制台会话
+     *     （只有 Session 0 的 SYSTEM 进程能这么用）。
+     */
+    fun sendCtrlAltDel() {
+        val s = session ?: return
+        if (!s.helloAckSent) return
+        s.sendFrame(MsgType.CTRL_ALT_DEL, ByteArray(0))
+    }
+
+    /**
+     * 远程登录：把平板上输入的用户名 / 密码发给 Windows 端。
+     *
+     * Windows 端会写自动登录配置 + 注销会话，让 Windows 自己完成登录
+     * （安全桌面上没法注入输入，登录界面是 XAML 的也点不动）。
+     */
+    fun remoteLogon(user: String, password: String): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法远程登录")
+            return false
+        }
+        if (!s.helloAckSent) {
+            Log.w(TAG, "握手未完成，无法远程登录")
+            return false
+        }
+        // payload 布局统一走 Protocol 里的函数（和 C# 端逐字节对齐，
+        // 有跨语言断言守着；别在这里手写一份）
+        val payload = buildRemoteLogonPayload(user, password)
+
+        s.sendFrame(MsgType.REMOTE_LOGON, payload)
+        Log.i(TAG, "已发送远程登录请求")
+        return true
+    }
+
+    /**
+     * 回传触摸事件（协议 0x12 Input）。
+     * 坐标必须是相对"视频内容区域"归一化后的 [0,1]。
+     */
+    fun sendInput(kind: Int, x: Float, y: Float, pressure: Float) {
+        val s = session ?: return
+        if (!s.helloAckSent) return  // 协议要求：必须在 HelloAck 之后才发送 Input
+        if (!touchReturnEnabled) return // 用户已在平板端关闭触摸回传
+        val payload = PayloadWriter(13)
+            .u8(kind)
+            .f32(x)
+            .f32(y)
+            .f32(pressure)
+            .toByteArray()
+        s.sendFrame(MsgType.INPUT, payload)
+    }
+
+    // ------------------------------------------------------------------
+    // 选项（触摸回传开关）
+    // ------------------------------------------------------------------
+
+    /** 当前是否回传触摸。切换时会通知 Windows 端。 */
+    @Volatile
+    var touchReturnEnabled: Boolean = true
+        private set
+
+    /**
+     * 设置触摸回传开关，并通知 Windows 端（协议 0x16 SetOptions）。
+     * 未连接时只记录状态，下次握手时通过 Hello flags 同步。
+     */
+    fun setTouchReturn(enabled: Boolean) {
+        if (touchReturnEnabled == enabled) return
+        touchReturnEnabled = enabled
+        Log.i(TAG, "触摸回传开关: $enabled")
+
+        val s = session
+        if (s != null && s.helloAckSent) {
+            val flags = if (enabled) MsgType.OPTION_TOUCH_RETURN.toLong() else 0L
+            s.sendFrame(MsgType.SET_OPTIONS, PayloadWriter(4).u32(flags).toByteArray())
+        }
+        publishState(phase = currentPhase())
+    }
+
+    // ------------------------------------------------------------------
+    // 连接方式：USB（默认）/ 网络
+    // ------------------------------------------------------------------
+
+    /**
+     * 是否处于**网络模式**（false = USB 模式，默认）。
+     *
+     * 两个模式唯一的区别是**服务端 bind 在哪**：
+     *   * USB 模式（默认）→ `127.0.0.1:5000`
+     *       局域网里**没有任何设备能连进来**，只有 adb forward 能进。
+     *       这是默认项，因为把一个能远程操控 Windows 的端口暴露在
+     *       公共 WiFi 上是实打实的安全隐患（咖啡厅/酒店 WiFi 尤其）。
+     *   * 网络模式 → `0.0.0.0:5000` + 开启 UDP 自动发现
+     *       Windows 可以直接从 WiFi 连过来，不用插线。
+     *
+     * 协议本身完全一样，所以切换模式不需要重新握手，也不会丢配置。
+     */
+    @Volatile
+    var networkMode: Boolean = false
+        private set
+
+    /** 切换连接方式（设置面板里的开关）。 */
+    fun setNetworkMode(enabled: Boolean) {
+        if (networkMode == enabled) return
+        networkMode = enabled
+
+        // 记住选择：重启 App / 平板重启后还是这个模式。
+        //
+        // ⚠️ 必须用 commit() 而不是 apply()：apply() 是异步落盘，
+        //    服务进程要是紧接着被系统重建（切模式时会关 socket，容易触发），
+        //    那次写入就丢了 —— 重启后读回旧值，模式会莫名其妙跳回去。
+        try {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_NETWORK_MODE, enabled).commit()
+        } catch (e: Exception) {
+            Log.w(TAG, "保存连接方式失败: ${e.message}")
+        }
+
+        Log.i(TAG, "连接方式: ${if (enabled) "网络（WiFi）" else "USB 线"}")
+
+        // 两种模式的 bind 地址不同 → 必须让 accept 循环重新 bind。
+        //
+        // ⚠️ 只 close(serverSocket) 不够：accept() 早就返回了，
+        //    线程正卡在 handleSession 里读码流，close 的是**监听 socket**，
+        //    对已建立的连接没有任何影响。
+        //    所以必须把当前会话也掐掉 —— handleSession 返回后
+        //    while 循环才会走到下一轮，按新模式重新 bind。
+        rebindRequested = true
+        try {
+            serverSocket?.close()
+        } catch (ignored: Exception) {
+        }
+        try {
+            session?.close()
+        } catch (ignored: Exception) {
+        }
+
+        // 自动发现只在网络模式下有意义（USB 模式下局域网里根本连不进来，
+        // 开着只会白白耗电 —— MulticastLock 会让 WiFi 保持高功耗收广播）。
+        if (enabled) {
+            try { discovery.start(DISCOVERY_PORT) } catch (e: Exception) {
+                Log.w(TAG, "启动局域网发现失败: ${e.message}")
+            }
+        } else {
+            try { discovery.stop() } catch (ignored: Exception) {
+            }
+        }
+
+        publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+    }
+
+    /** 是否要求过重新 bind（切换连接方式时置位，accept 循环消费）。 */
+    @Volatile
+    private var rebindRequested = false
+
+    // ------------------------------------------------------------------
+    // 手动连接：平板主动连 Windows（平板当客户端）
+    // ------------------------------------------------------------------
+
+    /**
+     * 主动连接 Windows。
+     *
+     * 正常情况下是 Windows 主动连平板（平板在 5000 端口 listen），
+     * 但有些网络里这条路走不通：路由器开了「客户端隔离」、平板在 NAT 后面，
+     * 或者广播被拦 —— 这时**平板往外拨**几乎总是能通，
+     * 因为出站连接比入站宽松得多。
+     *
+     * 所以这里提供反向通道：Windows 在同端口 listen，
+     * 平板填 Windows 的 IP 后直接连过去。协议完全一样。
+     *
+     * @return true = 已开始连接；false = 当前已有连接（先断开再连）
+     */
+    fun connectToWindows(host: String, port: Int = PORT): Boolean {
+        val h = host.trim()
+        if (h.isEmpty()) return false
+
+        synchronized(sessionLock) {
+            if (session != null) return false
+        }
+
+        Log.i(TAG, "手动连接 Windows: $h:$port")
+        publishState(phase = LinkState.Phase.CONNECTING, message = "正在连接 $h:$port …")
+
+        Thread({
+            var socket: Socket? = null
+            try {
+                socket = Socket()
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(h, port), CONNECT_TIMEOUT_MS)
+                handleSession(socket)
+            } catch (e: Exception) {
+                Log.e(TAG, "手动连接失败: ${e.message}")
+                publishState(
+                    phase = LinkState.Phase.ERROR,
+                    message = "连不上 $h:$port —— 确认 Windows 端正在运行、" +
+                            "IP 没填错，且 Windows 防火墙放行了该端口"
+                )
+                try { socket?.close() } catch (ignored: Exception) {}
+            }
+        }, "screenlink-manual-connect").apply { isDaemon = true }.start()
+
+        return true
+    }
+
+    /**
+     * 断开当前连接，并**暂停接受新连接**。
+     *
+     * 为什么要暂停：Windows 端发现连不上会自动重连（比 1~5 秒一次）。
+     * 只关 socket 的话，一两秒后画面又回来了 —— 用户点「断开」等于没点。
+     * 所以断开后把监听 socket 也收掉，直到用户点「恢复等待」。
+     *
+     * 暂停期间**手动连接仍然可用**（它是平板主动往外拨号，不依赖监听）。
+     *
+     * @return true = 原本有连接；false = 本来就没有（但同样会暂停接受连接）
+     */
+    fun disconnectSession(): Boolean {
+        val s = synchronized(sessionLock) { session }
+
+        Log.i(TAG, "用户手动断开连接，暂停接受新连接")
+        serverRunning = false
+        // 暂停是用户明确意图，别让残留的"重绑请求"把监听又拉起来
+        rebindRequested = false
+        try {
+            serverSocket?.close()   // 让阻塞在 accept() 的线程立刻返回
+        } catch (ignored: Exception) {
+        }
+
+        if (s != null) {
+            try {
+                s.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "断开失败: ${e.message}")
+            }
+        }
+
+        // 立刻清掉显示用的来源地址，别让界面停在旧值上
+        // （handleSession 的 finally 稍后才会跑到）
+        remoteAddress = ""
+
+        publishState(phase = LinkState.Phase.IDLE, message = "已暂停接受连接（点「恢复等待」继续）")
+        return s != null
+    }
+
+    /** 恢复接受新连接（监听 socket 重新起来）。 */
+    fun resumeListening() {
+        if (serverRunning) return
+        Log.i(TAG, "已恢复等待连接")
+        // ⚠️ 不要在这里先置 serverRunning = true ——
+        //    startServer() 靠这个标志判断"要不要起线程"，先置了它就直接 return，
+        //    结果监听根本没起来（2026-12-04 实测：点「恢复等待」后连不上）。
+        startServer()
+        publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+    }
+
+    /** 是否已暂停接受连接。 */
+    val isPaused: Boolean
+        get() = !serverRunning
+
+    /** 当前是否已连上 Windows。 */
+    val isConnected: Boolean
+        get() = synchronized(sessionLock) { session != null }
+
+    /** 保护 session 的读写：accept 线程与手动连接线程都可能碰它。 */
+    private val sessionLock = Any()
+
+    /** 等 Windows 连进来时显示的提示（随连接方式变化）。 */
+    private fun waitingMessage(): String =
+        if (networkMode) {
+            val addr = com.screenlink.android.net.LanAddress.current(this)
+            if (addr != null) "网络模式：等待 Windows 连接（${addr.ip}:$PORT）"
+            else "网络模式：未检测到局域网地址，检查 WiFi 是否已连接"
+        } else {
+            "USB 模式：用数据线把平板连到 Windows（插上即自动投屏）"
+        }
+
+    // ------------------------------------------------------------------
+    // TCP 服务端
+    // ------------------------------------------------------------------
+
+    private fun startServer() {
+        // 用代数"让旧线程自己退出"：
+        // 「断开 → 恢复等待」时旧线程可能还卡在 sleep/finally 里，
+        // 新旧两个线程同时 bind 会互相踩（一个报端口占用，
+        // 还会把对方的 serverSocket 引用抹掉）。
+        val gen = ++acceptGeneration
+        serverRunning = true
+        acceptThread = Thread({ acceptLoop(gen) }, "screenlink-accept").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** accept 线程代数：每次 startServer +1，旧线程看到代数变了就退出。 */
+    @Volatile
+    private var acceptGeneration = 0
+
+    private fun acceptLoop(gen: Int) {
+        while (serverRunning && gen == acceptGeneration) {
+            var server: ServerSocket? = null
+            try {
+                server = ServerSocket()
+                server.reuseAddress = true
+
+                // 关键区别：
+                //   USB 模式  → 127.0.0.1（adb forward 走的就是设备本机回环，
+                //               局域网里的设备**连不进来**）
+                //   网络模式  → 0.0.0.0（Windows 可以从 WiFi 直连）
+                val bindHost = if (networkMode) "0.0.0.0" else "127.0.0.1"
+                server.bind(InetSocketAddress(bindHost, PORT))
+                serverSocket = server
+                rebindRequested = false
+                Log.i(TAG, "TCP 服务端已就绪: $bindHost:$PORT")
+                publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+
+                val socket = server.accept()
+                handleSession(socket)
+            } catch (e: Exception) {
+                if (serverRunning && !rebindRequested) {
+                    Log.e(TAG, "accept 循环异常: ${e.message}")
+                    publishState(phase = LinkState.Phase.ERROR, message = "服务异常: ${e.message}")
+                }
+                sleepQuietly(if (rebindRequested) 150 else 1000)
+            } finally {
+                try {
+                    server?.close()
+                } catch (ignored: Exception) {
+                }
+                // ⚠️ 只能关**自己**那个 socket：
+                //    「断开 → 恢复等待」时旧线程可能还没退出，新线程已经 bind 好了，
+                //    旧线程无条件置 null 会把对方 socket 的引用抹掉，
+                //    之后 close() 就关不到它（监听会一直留着）。
+                if (serverSocket === server) serverSocket = null
+            }
+        }
+        publishState(phase = LinkState.Phase.IDLE)
+    }
+
+    /**
+     * 处理一条 TCP 连接：发送 Ready -> 读协议帧 -> 分发。
+     * 连接断开后回到 accept 状态，等待 Windows 重连。
+     *
+     * ⚠️ 这个方法会被**两个线程**调用：accept 线程（Windows 主动连进来）
+     * 和手动连接线程（平板主动连出去）。所以会话占位必须加锁，
+     * 否则两条连接会互相覆盖 `session`，一条断开时把另一条也清掉。
+     */
+    private fun handleSession(socket: Socket) {
+        val s = LinkSession(socket)
+
+        // 占位：已经有连接了就拒绝这一条（同一时间只投一路画面）
+        val claimed = synchronized(sessionLock) {
+            if (session != null) {
+                false
+            } else {
+                session = s
+                true
+            }
+        }
+        if (!claimed) {
+            Log.w(TAG, "已有活动连接，忽略新连接: ${socket.remoteSocketAddress}")
+            try { socket.close() } catch (ignored: Exception) {}
+            return
+        }
+
+        try {
+            socket.tcpNoDelay = true
+            socket.receiveBufferSize = 1 shl 20
+            socket.sendBufferSize = 1 shl 16
+        } catch (ignored: Exception) {
+        }
+
+        val remote = try {
+            socket.remoteSocketAddress?.toString() ?: "-"
+        } catch (e: Exception) {
+            "-"
+        }
+        remoteAddress = remote
+        Log.i(TAG, "Windows 端已连接: $remote")
+        publishState(phase = LinkState.Phase.CONNECTED, message = "已连接，等待握手")
+
+        // 服务端连接建立后主动发送 Ready
+        s.sendReady(deviceName)
+
+        var helloReceived = false
+        var streaming = false
+        try {
+            val reader = FrameReader(socket.getInputStream())
+
+            // ⚠️ 这里**不能**用 serverRunning 当条件！
+            //
+            // serverRunning 表示"还在不在监听新连接"，用户点「断开」会把它置 false，
+            // 但手动连接是**已经建立**的会话 —— 暂停监听不应该把正在进行的
+            // 投屏掐掉（否则用户"断开 → 手动连接"永远连不上）：
+            // 一连上读循环就因为 serverRunning=false 立刻退出并关掉 socket。
+            // 会话的结束由 socket 关闭 / 主动 close() 决定。
+            while (!socket.isClosed) {
+                // 协议要求：
+                //  - accept 后 10 秒内没收到 Hello -> 主动断开
+                //  - 视频流阶段 5 秒没有任何数据视为异常
+                socket.soTimeout = when {
+                    !helloReceived -> HELLO_TIMEOUT_MS
+                    streaming -> STREAM_TIMEOUT_MS
+                    else -> STREAM_TIMEOUT_MS * 2
+                }
+                val frame = reader.readFrame() ?: break
+                when (frame.type) {
+                    MsgType.HELLO -> {
+                        val r = PayloadReader(frame.payload)
+                        val version = r.u32()
+                        val flags = r.u32()
+                        helloReceived = true
+                        Log.i(TAG, "收到 Hello: version=$version flags=$flags")
+                        // 回 HelloAck（version = 1）
+                        s.sendFrame(
+                            MsgType.HELLO_ACK,
+                            PayloadWriter(4).u32(PROTOCOL_VERSION.toLong()).toByteArray()
+                        )
+                        s.helloAckSent = true
+                        // Windows 端在 Hello.flags bit0 中告知它当前的触摸回传状态，
+                        // 平板端据此同步开关（以平板端为准，收到后仅在 Windows
+                        // 开启而平板关闭时保持平板的设置）。
+                        val winTouch = (flags.toInt() and MsgType.OPTION_TOUCH_RETURN) != 0
+                        if (winTouch && !touchReturnEnabled) {
+                            // Windows 想开、平板想关：保持平板的选择，并回一条 SetOptions 告知
+                            s.sendFrame(
+                                MsgType.SET_OPTIONS,
+                                PayloadWriter(4)
+                                    .u32(if (touchReturnEnabled) MsgType.OPTION_TOUCH_RETURN.toLong() else 0L)
+                                    .toByteArray()
+                            )
+                        }
+                        publishState(phase = LinkState.Phase.CONNECTED, message = "握手完成，等待码流")
+                    }
+
+                    MsgType.STREAM_CONFIG -> {
+                        handleStreamConfig(frame.payload)
+                        streaming = false
+                    }
+
+                    MsgType.VIDEO_PARAMS -> {
+                        val r = PayloadReader(frame.payload)
+                        videoBitrate = r.u32().toInt()
+                        val cfgFps = r.u32().toInt()
+                        val gop = r.u32().toInt()
+                        videoGop = gop
+                        Log.i(TAG, "VideoParams: bitrate=$videoBitrate fps=$cfgFps gop=$gop")
+                        publishState(phase = currentPhase())
+                    }
+
+                    MsgType.VIDEO_FRAME -> {
+                        // Annex-B 访问单元整包送入解码器
+                        decoder.submitFrame(frame.payload)
+                        streaming = true
+                    }
+
+                    MsgType.PING -> {
+                        // ⚠️ 协议没约定 Ping 的 payload 长度（只写了 id:u32）。
+                        //    payload 不足 4 字节时**绝不能抛** ——
+                        //    PayloadReader.need() 抛的 IOException 会被下面的兜底
+                        //    catch (e: Exception) 捕获 → 整个会话直接断开。
+                        //    所以走 parsePingId（长度不够就回 id=0 的 Pong）。
+                        if (frame.payload.size < 4) {
+                            Log.w(
+                                TAG,
+                                "Ping 的 payload 只有 ${frame.payload.size} 字节（协议未约定长度），" +
+                                        "回 id=0 的 Pong"
+                            )
+                        }
+                        val id = parsePingId(frame.payload)
+                        // 回显 id
+                        s.sendFrame(MsgType.PONG, PayloadWriter(4).u32(id).toByteArray())
+                    }
+
+                    MsgType.BYE -> {
+                        Log.i(TAG, "收到 Bye，关闭连接")
+                        break
+                    }
+
+                    MsgType.SESSION_LIST -> {
+                        val (current, list) = parseSessionList(frame.payload)
+                        Log.i(TAG, "收到会话列表: current=$current ${list.joinToString { it.display() }}")
+                        availableSessions = list
+                        currentSessionId = current
+                        mainHandler.post { listener?.onSessionsChanged(list) }
+                    }
+
+                    MsgType.DISPLAY_LIST -> {
+                        // Windows 的显示器列表（主屏 / 副屏）——
+                        // 平板端据此显示"投主屏还是副屏"的选择器
+                        val list = parseDisplayList(frame.payload)
+                        Log.i(TAG, "收到显示器列表: ${list.joinToString { it.display() }}")
+                        availableDisplays = list
+                        mainHandler.post { listener?.onDisplaysChanged(list) }
+                    }
+
+                    MsgType.STATUS -> {
+                        // Windows 端告诉我当前能不能注入输入
+                        // （RDP 会话断开时 Windows 会拒绝 SendInput）
+                        val flags = if (frame.payload.size >= 4) {
+                            PayloadReader(frame.payload).u32().toInt()
+                        } else 0
+                        val unavailable = (flags and MsgType.STATUS_INPUT_UNAVAILABLE) != 0
+                        val noPicture = (flags and MsgType.STATUS_NO_PICTURE) != 0
+                        val cadSent = (flags and MsgType.STATUS_CTRL_ALT_DEL) != 0
+                        val cadFailed = (flags and MsgType.STATUS_CTRL_ALT_DEL_FAILED) != 0
+                        val secure = (flags and MsgType.STATUS_SECURE_DESKTOP) != 0
+
+                        if (unavailable != inputUnavailable) {
+                            inputUnavailable = unavailable
+                            Log.i(TAG, "Windows 端状态: 触摸回传${if (unavailable) "不可用" else "可用"}")
+                        }
+                        if (noPicture != noPictureState) {
+                            noPictureState = noPicture
+                            Log.i(TAG, "Windows 端状态: ${if (noPicture) "采集不到画面" else "采集正常"}")
+                            publishState(phase = currentPhase())
+                        }
+                        if (cadSent || cadFailed) {
+                            Log.i(TAG, if (cadFailed) "Windows 端发送 Ctrl+Alt+Del 失败" else "Windows 端已发送 Ctrl+Alt+Del")
+                            cadEvent = System.currentTimeMillis()
+                            cadFailedState = cadFailed
+                            publishState(phase = currentPhase())
+                        }
+                        if (secure != secureDesktopState) {
+                            secureDesktopState = secure
+                            Log.i(TAG, "Windows 端状态: " +
+                                    if (secure) "停在登录界面（安全桌面，输入注入会被系统拒绝）" else "正常桌面")
+                            publishState(phase = currentPhase())
+                        }
+                    }
+
+                    else -> {
+                        Log.w(TAG, "忽略未知消息类型: ${MsgType.name(frame.type)}")
+                    }
+                }
+            }
+        } catch (e: SocketTimeoutException) {
+            Log.w(TAG, "接收超时，断开连接")
+            publishState(phase = currentPhase(), message = "接收超时，已断开")
+        } catch (e: IOException) {
+            Log.i(TAG, "连接断开: ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "会话异常", e)
+        } finally {
+            s.close()
+            // 加锁清位：手动连接线程可能刚好占上了新会话，
+            // 不能把它误清掉
+            synchronized(sessionLock) {
+                if (session === s) session = null
+            }
+            // 断开后解码器重置，等待下一次握手带来的 SPS/PPS
+            decoder.reset()
+            remoteAddress = ""
+            publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+        }
+    }
+
+    private fun handleStreamConfig(payload: ByteArray) {
+        try {
+            val r = PayloadReader(payload)
+            val width = r.u32().toInt()
+            val height = r.u32().toInt()
+            val fps = r.u32().toInt()
+            val sourceKind = r.u8()
+            val originX = r.i32()
+            val originY = r.i32()
+            regionW = r.u32().toInt()
+            regionH = r.u32().toInt()
+            val titleLen = r.u16()
+            val title = r.utf8(titleLen)
+
+            Log.i(
+                TAG,
+                "StreamConfig: ${width}x$height@$fps sourceKind=$sourceKind " +
+                        "origin=($originX,$originY) region=${regionW}x$regionH title=$title"
+            )
+
+            streamWidth = width
+            streamHeight = height
+            sourceTitle = title
+            // 通知解码器：分辨率变化时重建 MediaCodec
+            decoder.updateConfig(width, height, if (fps > 0) fps else 30)
+            publishState(phase = currentPhase())
+        } catch (e: Exception) {
+            Log.e(TAG, "解析 StreamConfig 失败", e)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 统计（每 1 秒发一次 Stats，并刷新界面状态）
+    // ------------------------------------------------------------------
+
+    private fun startStatsTimer() {
+        // ⚠️ 统计线程的生命周期跟"服务"走，不能跟 serverRunning 绑 ——
+        // 用户点「断开」会把 serverRunning 置 false，统计线程就退出了，
+        // 之后点「恢复等待」也没人重启它，界面上的帧率/延迟就永远不刷新。
+        statsRunning = true
+        val timer = Thread(Runnable {
+            while (statsRunning) {
+                try {
+                    Thread.sleep(1000)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+                try {
+                    val total = decoder.decodedFrames.get()
+                    fpsEstimate = (total - lastStatFrames).toInt().coerceAtLeast(0)
+                    lastStatFrames = total
+
+                    val s = session
+                    if (s != null && s.helloAckSent) {
+                        // fps, decodeMs, pendingFrames
+                        //
+                        // pendingFrames = 已经喂给解码器但还没输出的帧数（= 在途帧数）。
+                        // Windows 端靠它判断我们是不是发太快了，
+                        // 用它比用"延迟毫秒数"可靠得多 —— 后者在解码器空闲时是陈旧值，
+                        // 会让两端互相等待。
+                        val payload = PayloadWriter(12)
+                            .u32(fpsEstimate.toLong())
+                            .f32(decoder.lastDecodeMs)
+                            .u32(decoder.pendingFrames.toLong())
+                            .toByteArray()
+                        s.sendFrame(MsgType.STATS, payload)
+                    }
+                    publishState(phase = currentPhase())
+                } catch (e: Exception) {
+                    Log.w(TAG, "发送 Stats 失败", e)
+                }
+            }
+        }, "screenlink-stats")
+        timer.isDaemon = true
+        timer.start()
+    }
+
+    // ------------------------------------------------------------------
+    // 内部工具
+    // ------------------------------------------------------------------
+
+    private fun currentPhase(): LinkState.Phase {
+        val s = session
+        return when {
+            s == null -> LinkState.Phase.LISTENING
+            s.helloAckSent -> LinkState.Phase.STREAMING
+            else -> LinkState.Phase.CONNECTED
+        }
+    }
+
+    private fun currentMessage(): String {
+        val s = session
+        return when {
+            s == null -> waitingMessage()
+            s.helloAckSent -> "接收中"
+            else -> "已连接，等待握手"
+        }
+    }
+
+    @Volatile
+    private var lastState: LinkState? = null
+
+    private fun publishState(
+        phase: LinkState.Phase,
+        message: String? = null,
+        remote: String? = null,
+        width: Int? = null,
+        height: Int? = null
+    ) {
+        val state = LinkState(
+            phase = phase,
+            deviceName = deviceName,
+            remote = remote ?: remoteAddress,
+            width = width ?: streamWidth,
+            height = height ?: streamHeight,
+            fps = fpsEstimate,
+            latencyMs = decoder.lastDecodeMs,
+            decodeMs = decoder.lastDecodeMs,
+            bitrate = videoBitrate,
+            gopSeconds = videoGop,
+            title = sourceTitle,
+            message = message ?: currentMessage(),
+            inputUnavailable = inputUnavailable,
+            noPicture = noPictureState,
+            secureDesktop = secureDesktopState,
+            upscale = currentUpscale()
+        )
+        lastState = state
+        mainHandler.post { listener?.onLinkState(state) }
+    }
+
+    /**
+     * 视频被放大的倍数。
+     *
+     * 源分辨率小于屏幕时（比如 1280×720 的桌面投到 3048 宽的平板），
+     * 画面会被拉伸放大而发虚 —— 这个倍数就是清晰度的直接指标。
+     */
+    private fun currentUpscale(): Float {
+        val w = streamWidth
+        val h = streamHeight
+        if (w <= 0 || h <= 0) return 1f
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        if (screenW <= 0 || screenH <= 0) return 1f
+        val scale = maxOf(screenW.toFloat() / w, screenH.toFloat() / h)
+        return if (scale > 0f) scale else 1f
+    }
+
+    /**
+     * 平板的名字（Windows 端会显示它，方便确认连的是哪台）。
+     *
+     * 优先级：
+     * 1. 系统里的**设备名称**（设置 → 关于本机 → 设备名称）——
+     *    用户自己起的名，最有意义（"工位机平板"、"会议室平板"…）
+     * 2. 出厂商品名（ro.product.marketname），如 "Xiaomi Pad 6S Pro 12.4"
+     * 3. Build.MODEL + 厂商，如 "24018RPACC Xiaomi"
+     *
+     * ⚠️ 别只用 Build.MODEL —— 小米上它是型号代码（"24018RPACC"），
+     *    用户根本认不出来。
+     */
+    private fun buildDeviceName(): String {
+        // 1. 用户设置的设备名称
+        try {
+            val userName = android.provider.Settings.Global.getString(
+                contentResolver, android.provider.Settings.Global.DEVICE_NAME
+            )
+            if (!userName.isNullOrBlank() && !userName.equals("null", ignoreCase = true)) {
+                return userName.trim()
+            }
+        } catch (e: Exception) { /* 取不到就往下走 */ }
+
+        // 2. 出厂商品名
+        try {
+            val market = runCatching {
+                ProcessBuilder("getprop", "ro.product.marketname").redirectErrorStream(true).start()
+                    .inputStream.bufferedReader().readText().trim()
+            }.getOrDefault("")
+            if (market.isNotEmpty() && !market.equals("null", ignoreCase = true)) return market
+        } catch (e: Exception) { /* 取不到就往下走 */ }
+
+        // 3. 型号 + 厂商
+        val model = Build.MODEL ?: "Android"
+        val manufacturer = Build.MANUFACTURER
+        return if (!manufacturer.isNullOrEmpty() && !model.startsWith(manufacturer, ignoreCase = true)) {
+            "$model $manufacturer"
+        } else {
+            model
+        }
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun startForegroundCompat() {
+        val notification = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Android 10+ 需要显式指定前台服务类型（dataSync）
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground 失败", e)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "投屏服务",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "ScreenLink 副屏投屏服务运行状态"
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // 通知栏里的「退出」按钮 —— 不用打开 App 就能彻底关掉。
+        val exitIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ScreenLinkService::class.java).setAction(ACTION_EXIT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        builder.setContentTitle("ScreenLink 副屏投屏")
+            .setContentText("正在等待 Windows 连接（USB 或同一 WiFi）")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            builder.addAction(
+                Notification.Action.Builder(null as android.graphics.drawable.Icon?, "退出", exitIntent).build()
+            )
+        }
+
+        return builder.build()
+    }
+
+    // ------------------------------------------------------------------
+    // 连接对象
+    // ------------------------------------------------------------------
+
+    /**
+     * 一条 TCP 连接：负责写线程与发送队列。
+     */
+    private inner class LinkSession(val socket: Socket) {
+        private val outQ = LinkedBlockingQueue<ByteArray>(256)
+
+        /** 是否已经回过 HelloAck（协议：之后才允许发送 Input）。 */
+        @Volatile
+        var helloAckSent = false
+
+        @Volatile
+        private var closed = false
+
+        private val writerThread = Thread({
+            try {
+                val out = socket.getOutputStream()
+                while (!closed) {
+                    val msg = outQ.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    out.write(msg)
+                    out.flush()
+                }
+            } catch (e: Exception) {
+                Log.i(TAG, "写线程结束: ${e.message}")
+            }
+        }, "screenlink-writer").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun sendFrame(type: Int, payload: ByteArray) {
+            if (closed) return
+            val frame = buildFrame(type, payload)
+            if (!outQ.offer(frame)) {
+                // 队列满：丢弃最旧的一条，保证最新的状态能发出去
+                outQ.poll()
+                outQ.offer(frame)
+            }
+        }
+
+        /** Ready(0x11): version + nameLen + name + screenW + screenH */
+        fun sendReady(name: String) {
+            // 报告平板的原生分辨率，Windows 端据此把视频调到 1:1 像素，避免拉伸发虚
+            val metrics = this@ScreenLinkService.resources.displayMetrics
+            val payload = PayloadWriter(32)
+                .u32(PROTOCOL_VERSION.toLong())
+                .utf8(name)
+                .u32(metrics.widthPixels.toLong())
+                .u32(metrics.heightPixels.toLong())
+                .toByteArray()
+            sendFrame(MsgType.READY, payload)
+        }
+
+        fun close() {
+            closed = true
+            try {
+                writerThread.interrupt()
+            } catch (ignored: Exception) {
+            }
+            try {
+                socket.close()
+            } catch (ignored: Exception) {
+            }
+            outQ.clear()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 解码器回调
+    // ------------------------------------------------------------------
+
+    private inner class DecoderListener : H264Decoder.Listener {
+        override fun onDecoderCreated(width: Int, height: Int) {
+            Log.i(TAG, "解码器就绪 ${width}x$height")
+            if (streamWidth == 0) {
+                streamWidth = width
+                streamHeight = height
+            }
+            publishState(phase = currentPhase())
+        }
+
+        override fun onOutputFormatChanged(width: Int, height: Int) {
+            // 以解码器实际输出尺寸为准（画面就是这样显示的）
+            if (width > 0 && height > 0) {
+                streamWidth = width
+                streamHeight = height
+            }
+            publishState(phase = currentPhase())
+        }
+
+        override fun onDecodedFrame(totalFrames: Long, latencyMs: Float) {
+            // 实时刷新延迟显示（每秒最多更新若干次，由 publishState 节流）
+            lastState = lastState?.copy(latencyMs = latencyMs, decodeMs = latencyMs)
+        }
+
+        override fun onDecoderError(message: String) {
+            Log.e(TAG, "解码器错误: $message")
+            publishState(phase = currentPhase(), message = "解码错误: $message")
+        }
+
+        /**
+         * 解码线程卡死。
+         *
+         * 卡死的解码线程没法自己恢复（它正阻塞在 `releaseOutputBuffer` 里），
+         * 而且它还占着 MediaCodec —— 从别的线程去 release 它会崩。
+         *
+         * 所以只能*整个重建**：换一个新的解码器实例，
+         * 把 Surface 交给它，等 Windows 端下一个 IDR 到来就能恢复画面。
+         */
+        override fun onDecoderStalled(message: String) {
+            Log.e(TAG, "解码器卡死: $message，开始重建")
+            publishState(phase = currentPhase(), message = "解码器卡住，正在重建…")
+            rebuildDecoder()
+        }
+    }
+
+    /**
+     * 重建解码器（解码线程卡死时的兜底）。
+     *
+     * 旧解码器如果正阻塞在 `releaseOutputBuffer` 里，`stop()` 是等不出来的
+     * （join 超时），但它是个守护线程，泄漏掉也比整个 App 卡死强。
+     */
+    private fun rebuildDecoder() {
+        val old = decoder
+        val surf = currentSurface
+        try {
+            old.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "停止旧解码器异常", e)
+        }
+        try {
+            decoder = H264Decoder(DecoderListener())
+            decoder.start()
+            decoder.setSurface(surf)
+        } catch (e: Exception) {
+            Log.e(TAG, "重建解码器失败", e)
+            publishState(phase = currentPhase(), message = "解码器重建失败: ${e.message}")
+        }
+    }
+
+    companion object {
+        private const val TAG = "ScreenLinkService"
+
+        /** 协议约定的服务端端口 */
+        const val PORT = 5000
+
+        /**
+         * 局域网自动发现的 UDP 端口（Windows 广播探测，平板回应）。
+         *
+         * 必须和 Windows 端 ScreenLink.Windows.Core 里
+         * ServiceOptions.DiscoveryPort 的默认值一致。
+         */
+        const val DISCOVERY_PORT = 5001
+
+        /** accept 后 20 秒内没收到 Hello 就断开 */
+        private const val HELLO_TIMEOUT_MS = 20_000
+
+        /** 手动连接 Windows 的超时（局域网内 5 秒足够）。 */
+        private const val CONNECT_TIMEOUT_MS = 5_000
+
+        /**
+         * 视频流阶段多久没收到数据算异常。
+         *
+         * 原来是 5 秒 —— 太短了：Windows 端在"采集目标没有画面"时
+         * 连一帧都发不出来（只能靠 2 秒一次的心跳保活），
+         * 5 秒就会超时断开，变成连上→断开→重连的死循环。
+         *
+         * 心跳是 2 秒一次，这里给 15 秒余量足够宽裕，
+         * 又不会让真正掉线的连接挂太久。
+         */
+        private const val STREAM_TIMEOUT_MS = 15_000
+
+        private const val CHANNEL_ID = "screenlink_service"
+
+        /** 存设置用的 SharedPreferences 名（与 MainActivity 共用）。 */
+        const val PREFS = "screenlink"
+
+        /** 「连接方式」是否网络模式的键（false = USB，默认）。 */
+        const val KEY_NETWORK_MODE = "network_mode"
+
+        /** 通知栏「退出」按钮用的 action。 */
+        private const val ACTION_EXIT = "com.screenlink.android.action.EXIT"
+        private const val NOTIFICATION_ID = 0x5C1EE
+
+        private const val MSG_WAITING = "等待 Windows 连接（USB 或同一 WiFi）"
+
+        /** 网络模式下手持锁时的 MulticastLock 标签。 */
+        private const val MULTICAST_LOCK_TAG = "screenlink-discovery"
+    }
+}

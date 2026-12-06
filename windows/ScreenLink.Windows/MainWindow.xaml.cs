@@ -1,0 +1,2718 @@
+﻿using System.ComponentModel;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using ScreenLink.Windows.Core;
+using ScreenLink.Windows.Core.Media;
+using ScreenLink.Windows.Core.Capture;
+using ScreenLink.Windows.Core.Protocol;
+using ScreenLink.Windows.Core.Transport;
+using ScreenLink.Windows.Core.Input;
+
+namespace ScreenLink.Windows;
+
+/// <summary>窗口列表项（带显示名与句柄）。</summary>
+public sealed class WindowItem
+{
+    public required WindowInfo Info { get; init; }
+    public string Display => $"{Info.Title}  —  {Info.ProcessName} ({Info.Width}×{Info.Height})";
+    public override string ToString() => Display;
+}
+
+/// <summary>
+/// 主窗口。
+///
+/// 职责：让用户选择采集源与画质，通过 ADB 隧道把画面推到安卓平板，
+/// 并把平板上的触摸回注到 Windows。
+/// </summary>
+public partial class MainWindow : Window
+{
+    private readonly AdbTunnel? _adb;
+    private LinkSessionRunner? _runner;
+    private readonly List<string> _log = new();
+    private TrayIcon? _tray;
+    private bool _reallyExit;
+    private bool _quitting;
+
+    /// <summary>
+    /// 磁盘上原来的采集源值，以及用户有没有动过采集源那组单选框。
+    /// 见 <see cref="SaveOptionsToDisk"/>：界面上没有选项的模式（<c>session0</c>）
+    /// 不能因为"用户只是调了个画质"就被悄悄改写成 <c>screen</c>。
+    /// </summary>
+    private string _loadedSource = "";
+    private bool _sourceTouched;
+
+    // ------------------------------------------------------------------
+    // 快捷键命令
+    //
+    // ⚠️ 命令对象本身定义在 MainWindow.xaml 的 Window.Resources 里
+    //    （RoutedUICommand），这里只提供 Executed / CanExecute 回调。
+    //
+    //    以前试过在窗口上挂 ICommand 属性 + `Command="RefreshDevicesCommand"`，
+    //    **行不通**：XAML 会把那个字符串喂给 CommandConverter，而它只认
+    //    ApplicationCommands / NavigationCommands 这类内置命令名，认不出来就抛
+    //    NotSupportedException → BAML 解析失败 → 进程一启动就崩。
+    // ------------------------------------------------------------------
+
+    /// <summary>F5 = 重新扫描设备。</summary>
+    private async void OnRefreshDevicesExecuted(object sender, ExecutedRoutedEventArgs e)
+    {
+        // 枚举 adb 设备要起子进程，别让连续按 F5 叠一堆。
+        if (_refreshingDevices) return;
+        _refreshingDevices = true;
+        try
+        {
+            await RefreshDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            // async void 的异常没人接 → WPF 未处理异常 → 进程崩。这里兜住。
+            AppendLog("扫描设备失败: " + ex.Message);
+        }
+        finally
+        {
+            _refreshingDevices = false;
+        }
+    }
+
+    private bool _refreshingDevices;
+
+    /// <summary>Ctrl+L = 展开 / 折叠日志区。</summary>
+    private void OnToggleLogExecuted(object sender, ExecutedRoutedEventArgs e)
+        => OnToggleLog(this, new RoutedEventArgs());
+
+    /// <summary>快捷键命令永远可用（不注册 CanExecute 的话 WPF 会一直当它不可用）。</summary>
+    private void OnCommandAlwaysCanExecute(object sender, CanExecuteRoutedEventArgs e) => e.CanExecute = true;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        // 编码器的诊断信息（如协商失败原因）直接显示到日志区
+        H264Encoder.Diagnostic += AppendLog;
+
+        try
+        {
+            _adb = new AdbTunnel();
+            _adb.Log += AppendLog;
+            AppendLog($"已找到 adb: {_adb.AdbPath}");
+        }
+        catch (Exception ex)
+        {
+            _adb = null;
+            AppendLog("错误: " + ex.Message);
+        }
+
+        Loaded += OnLoaded;
+        Closed += OnClosed;
+
+        // 保存去抖：用户手停了 400ms 才真正写一次配置文件
+        _saveDebounce.Tick += OnSaveDebounceTick;
+    }
+
+    // ------------------------------------------------------------------
+    // 托盘图标
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 建托盘图标：常驻任务栏，双击拉出「设置 + 日志」。
+    ///
+    /// 窗口关掉/最小化 = 缩到这个图标里（不退出），所以托盘图标**必须**一直有。
+    /// </summary>
+    private void SetupTray()
+    {
+        if (_tray is not null) return;
+
+        _tray = new TrayIcon();
+        _tray.ShowRequested += ShowFromTray;
+        _tray.OpenLogFolderRequested += OpenLogFolder;
+        _tray.ToggleServiceRequested += ToggleService;
+        // 托盘里点「安装服务…」→ 同样弹确认窗口
+        _tray.InstallServiceRequested += () =>
+        {
+            if (ShowServiceSetup())
+            {
+                AppendLog("服务已安装并启动");
+                RefreshServiceDependentUi();
+            }
+        };
+        _tray.ExitRequested += () =>
+        {
+            _reallyExit = true;
+            _quitting = true;
+            System.Windows.Application.Current.Shutdown();
+        };
+
+        _tray.SetStatus(ServiceRunning() ? "服务运行中（由代理推流）" : "未启动");
+        _tray.SetServiceRunning(ServiceRunning());
+
+        AppendLog("托盘图标已启动：关窗口/最小化都会缩到通知区，双击图标可打开本窗口");
+    }
+
+    /// <summary>从托盘拉出主窗口。</summary>
+    public void ShowFromTray()
+    {
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+
+        // 每次打开都**重新读**磁盘上的数据 ——
+        // 界面只是文件的一个视图，不是数据的第二份副本。
+        // （别人改了配置、或代理更新了状态，这里看到的都是最新的）
+        ReloadOptionsFromDisk();
+        LoadServiceLogs();
+        _ = RefreshDevicesAsync();
+    }
+
+    /// <summary>用资源管理器打开日志目录（界面按钮 + 托盘菜单都调它）。</summary>
+    private void OpenLogFolder()
+    {
+        try
+        {
+            string dir = LogDirectory();
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "\"" + dir + "\"",
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog("打开日志目录失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>界面上的「打开日志目录」按钮。</summary>
+    private void OnOpenLogFolder(object sender, RoutedEventArgs e) => OpenLogFolder();
+
+    /// <summary>
+    /// 启动/停止 ScreenLink 服务（托盘菜单）。
+    ///
+    /// ⚠️ 旧实现直接把 sc 的返回码丢掉、无条件写「已启动」，
+    ///    服务没装或者被拒绝访问时用户看到的还是"成功"。现在看返回码。
+    /// ⚠️ 服务未安装时不能只报错 —— 应该引导去装（弹安装窗口）。
+    /// </summary>
+    private void ToggleService(bool start)
+    {
+        try
+        {
+            if (start)
+            {
+                if (!ServiceInstaller.IsInstalled())
+                {
+                    AppendLog("服务还没安装，先安装服务");
+                    ShowServiceSetup();
+                    return;
+                }
+
+                var r = ServiceInstaller.StartService();
+                if (r.Success)
+                    AppendLog("已启动 ScreenLink 服务");
+                else if (r.NeedElevation)
+                    AppendLog("启动服务需要管理员权限：" + r.Message);
+                else
+                    AppendLog("启动服务失败：" + r.Message);
+            }
+            else
+            {
+                var (code, output) = RunScVerbose("stop " + ServiceInstaller.ServiceName);
+                AppendLog(code == 0
+                    ? "已停止 ScreenLink 服务"
+                    : $"停止服务失败（退出码 {code}）：{output}");
+            }
+
+            _tray?.SetServiceRunning(ServiceRunning());
+            RefreshServiceDependentUi();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("操作服务失败: " + ex.Message);
+        }
+    }
+
+    private static void RunSc(string args) => RunScVerbose(args);
+
+    /// <summary>执行 sc 命令并返回退出码 + 输出（用于判断成功/失败）。</summary>
+    private static (int ExitCode, string Output) RunScVerbose(string args)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            if (p is null) return (-1, "sc.exe 启动失败");
+
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(15000);
+            return (p.ExitCode, (stdout + " " + stderr).Trim());
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
+    }
+
+    /// <summary>ScreenLink 服务是否在跑。</summary>
+    private static bool ServiceRunning() => ServiceInstaller.IsRunning();
+
+    /// <summary>
+    /// 日志目录（与服务端一致）。
+    ///
+    /// 直接读配置文件，不走 ServiceOptions（那边在这个工程里同名有二义）。
+    /// </summary>
+    private static string LogDirectory()
+    {
+        string def = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "ScreenLink", "logs");
+        try
+        {
+            string cfg = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "ScreenLink", "screenlink.json");
+            if (File.Exists(cfg))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfg));
+                if (doc.RootElement.TryGetProperty("LogDirectory", out var v) &&
+                    v.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    string s = v.GetString() ?? "";
+                    if (s.Length > 0) return s;
+                }
+            }
+        }
+        catch { }
+        return def;
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+
+        // 窗口图标也用 android.png（和任务栏托盘图标同一张图）
+        TryApplyIconFromPng();
+
+        // 开机自启（--tray）：只留托盘图标，窗口不弹出来
+        if (App.StartInTray)
+        {
+            ShowInTaskbar = false;
+            WindowState = WindowState.Minimized;
+        }
+    }
+
+    /// <summary>
+    /// 设置窗口图标 + 顶栏的小图标。
+    ///
+    /// 图标来自 <c>ScreenLink.Windows.Core</c> 里嵌入的 <c>screenlink.png</c>，
+    /// 不再依赖"在磁盘上找 android.png"—— 换发布目录就找不到的问题已经没有了。
+    /// </summary>
+    private void TryApplyIconFromPng()
+    {
+        try
+        {
+            var img = WindowIconSource.Load();
+            if (img is null) return;
+
+            Icon = img;
+
+            if (AppIcon is not null) AppIcon.Source = img;
+        }
+        catch (Exception ex)
+        {
+            AppendLog("设置窗口图标失败: " + ex.Message);
+        }
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        _uiReady = true;
+
+        SetupTray();
+
+        // 分辨率上限下拉框（要在 _uiReady 之后填，否则会误触发一次 OnMaxResChanged）
+        _uiReady = false;
+        InitMaxResCombo();
+        InitEncoderCombos();
+        InitLinkModeCombo();
+        _uiReady = true;
+
+        // 设置以**磁盘上的配置文件**为准（服务和代理读的是同一个文件）
+        ReloadOptionsFromDisk();
+
+        _ = RefreshDevicesAsync();
+        _ = RefreshWindowsAsync();
+        UpdateFpsText();
+        UpdateBitrateText();
+        UpdateSourceHint();
+
+        // 画质预设下拉框（要放在滑块套用完之后，否则会被初始值覆盖）
+        InitPresetCombo();
+        UpdatePresetSelection();
+
+        // 显示器下拉框（主屏 / 副屏）—— 必须在套用配置**之前**填好，
+        // 否则 ApplyOptionsToUi 找不到对应项。
+        InitDisplayCombo();
+
+        // 日志区默认折叠（标题栏上显示最后一条日志）
+        ApplyLogCollapsed();
+
+        // 书：页签 + 每页的旋转；默认停在第 1 页（当前配置总览）
+        InitBook();
+        ShowBookPageImmediate(0);
+
+        // 虚拟 HID 驱动在不在（用户最常问的就是这个）
+        UpdateVirtualHidUi();
+
+        // ─────────────────────────────────────────────────────────────
+        // 服务判定 —— 这是整个程序的启动主流程
+        //
+        // 服务是**必需**的：只有它在 Session 0 常驻，才能在用户登录后
+        // 自动把 Agent 拉到交互式会话里推流、并支持开机自启。
+        // 没有服务时界面自己推流只是「救急」，关掉窗口就断，不能当正常用法。
+        //
+        // 所以：
+        //   未安装 → 弹安装确认窗口（列出服务名/路径/日志目录），装完再继续
+        //   已安装未运行 → 提示并引导启动
+        //   运行中 → 本窗口只当控制面板
+        // ─────────────────────────────────────────────────────────────
+        if (!ServiceInstaller.IsInstalled())
+        {
+            AppendLog("ScreenLink 服务未安装 —— 需要先安装服务才能投屏");
+            SetStatusPill("需要安装服务", StatusKind.Busy);
+            ToggleButton.IsEnabled = false;
+            ToggleButton.Content = "请先安装服务";
+
+            // 装完之后重新跑一遍启动流程（装好了就别再问）
+            bool installed = ShowServiceSetup();
+            if (!installed)
+            {
+                AppendLog("未安装服务。可以从托盘菜单「安装服务」重试。");
+                if (App.StartInTray) Hide();
+                StartStatusPolling();
+                return;
+            }
+        }
+
+        if (ServiceRunning())
+        {
+            AppendLog("ScreenLink 服务已在运行，本窗口作为控制面板（不再重复推流）");
+            StatusText.Text = "服务运行中";
+            ToggleButton.Content = "推流由服务接管";
+            ToggleButton.IsEnabled = false;
+            // 禁用的主按钮还是蓝色的，看着像能点 —— 换成中性样式，
+            // 并且说清楚"要改设置得去服务那边"。
+            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            ToggleButton.ToolTip = "投屏由后台服务负责，本窗口只当控制面板。\n" +
+                                    "要改连接方式/画质，去托盘图标 → 显示主界面。";
+
+            // 顶栏状态胶囊也要跟着变（不然胶囊写着"未连接"、下面写着"服务运行中"）
+            SetStatusPill("服务运行中 · 本窗口仅控制", StatusKind.Service);
+
+            // 把代理/服务的日志读进来 —— 双击托盘图标进来就是为了看这个
+            LoadServiceLogs();
+        }
+        else
+        {
+            // 服务装了但没跑（被手动停了 / 启动失败）→ 引导用户启动，
+            // ⚠️ 不能让界面自己抢着推流：那会出现两个推流进程抢同一台设备。
+            AppendLog("ScreenLink 服务已安装但未运行，请从托盘菜单启动服务");
+            StatusText.Text = "服务未运行";
+            ToggleButton.Content = "请启动服务";
+            ToggleButton.IsEnabled = false;
+            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            ToggleButton.ToolTip = "投屏由后台服务负责。\n托盘图标右键 → 「启动服务」。";
+            SetStatusPill("服务未运行", StatusKind.Busy);
+        }
+
+        if (App.StartInTray) Hide();
+
+        StartStatusPolling();
+    }
+
+    /// <summary>
+    /// 弹出「安装服务」确认窗口，返回是否装好了。
+    ///
+    /// 为什么弹窗口而不是直接装：装服务要写系统、要管理员权限，
+    /// 用户有权先看清楚装的是什么（服务名、装到哪、日志写哪）。
+    /// </summary>
+    private bool ShowServiceSetup()
+    {
+        var win = new ServiceSetupWindow { Owner = App.StartInTray ? null : this };
+        bool ok = win.ShowDialog() == true;
+        if (ok)
+        {
+            AppendLog("服务已安装并启动");
+            RefreshServiceDependentUi();
+        }
+        return ok;
+    }
+
+    /// <summary>服务状态变了之后，把主按钮/胶囊/托盘同步一遍。</summary>
+    private void RefreshServiceDependentUi()
+    {
+        bool running = ServiceRunning();
+        _tray?.SetServiceRunning(running);
+
+        if (!ServiceInstaller.IsInstalled())
+        {
+            ToggleButton.Content = "请先安装服务";
+            ToggleButton.IsEnabled = false;
+            SetStatusPill("需要安装服务", StatusKind.Busy);
+            return;
+        }
+
+        if (running)
+        {
+            ToggleButton.Content = "推流由服务接管";
+            ToggleButton.IsEnabled = false;
+            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            StatusText.Text = "服务运行中";
+            SetStatusPill("服务运行中 · 本窗口仅控制", StatusKind.Service);
+        }
+        else
+        {
+            ToggleButton.Content = "请启动服务";
+            ToggleButton.IsEnabled = false;
+            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            StatusText.Text = "服务未运行";
+            SetStatusPill("服务未运行", StatusKind.Busy);
+        }
+    }
+
+    /// <summary>
+    /// 定时刷新"运行状态"里的实时数据。
+    ///
+    /// 为什么要轮询：推流通常是**代理**（服务拉起的那个进程）在做，
+    /// 本窗口自己的 runner 是空的 —— 不轮询的话右边一排都是"—"，
+    /// 用户根本看不出投屏有没有在跑。
+    ///
+    /// 代理每 10 秒把统计写进 health 文件（SessionCatalog.WriteHealth），
+    /// 这里每 2 秒读一次（比代理的写入频率高，读到旧值也无所谓）。
+    /// </summary>
+    private void StartStatusPolling()
+    {
+        var timer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(2),
+        };
+        timer.Tick += (_, _) => RefreshRemoteStatus();
+        timer.Start();
+
+        // 虚拟 HID 的状态单独慢一点刷新 —— 探测一次要枚举 HID 设备，
+        // 2 秒一次太频繁了。驱动装上后 10 秒内就能看到状态变化。
+        var hidTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(10),
+        };
+        hidTimer.Tick += (_, _) => UpdateVirtualHidUi();
+        hidTimer.Start();
+    }
+
+    /// <summary>从代理写的 health 文件里取实时状态。</summary>
+    private void RefreshRemoteStatus()
+    {
+        // 本窗口自己也在推流 → 用自己的数据（更准）。
+        // 但「链路」这一行得自己填 —— 否则用户在本窗口推流时永远看不到走的是 USB 还是 WiFi。
+        if (_runner is not null)
+        {
+            if (TransportText is not null)
+            {
+                SetText(TransportText, _runner.ActiveTransport switch
+                {
+                    "usb" => "USB 线",
+                    "wifi" => "WiFi / 局域网",
+                    _ => "—",
+                });
+            }
+            SetText(TouchReturnText, _runner.TouchReturn ? "开" : "关");
+            return;
+        }
+
+        // 本窗口没在推流（服务在推）时，触摸回传开关的状态要从**配置**里读 ——
+        // 否则这一栏永远是"—"，用户以为功能没开。
+        try
+        {
+            var cfg = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+            SetText(TouchReturnText, cfg.TouchReturn ? "开" : "关");
+        }
+        catch { /* 读配置失败就算了，状态栏不是关键路径 */ }
+
+        try
+        {
+            var health = ScreenLink.Windows.Core.Configuration.SessionCatalog.ReadHealth(15_000);
+            if (health is null)
+            {
+                if (!healthStale)
+                {
+                    healthStale = true;
+                    SetText(ResolutionText, "—");
+                    SetText(EncoderText, "—");
+                    SetText(SessionText, "—");
+                    SetText(PeerText, "—");
+                    SetText(PeerNameText, "—");
+                    SetText(TransportText, "—");
+                    SetText(TouchReturnText, "—");
+                    if (DisplayModeText is not null) SetText(DisplayModeText, "—");
+                }
+                return;
+            }
+
+            healthStale = false;
+
+            RefreshDisplayModeUi(health);
+
+            // ─────────────────────────────────────────────────────────────
+            // 「停在登录界面，点不动」警告
+            //
+            // ⚠️ 判断依据必须是**实测注入结果**，不能只看"是不是安全桌面"：
+            //    旧实现是 `OnSecureDesktop && !HidAvailable`，
+            //    但 2026-12-06 实测这台机器在登录界面上 SendInput 照样生效
+            //    （光标跟到请求位置，偏差 1px；回车键也注进去了），
+            //    旧逻辑会把"其实能点"误报成"点不动"，把用户带偏去装驱动。
+            //
+            // 现在分三种情况：
+            //   注入实测生效 → 不警告（不管是不是安全桌面）
+            //   试过但注不进去 → 警告（这才是真的点不动）
+            //   一次都没试过 → 不警告（没数据就别下结论）
+            // ─────────────────────────────────────────────────────────────
+            if (SecureWarnBox is not null)
+            {
+                bool warn = health.OnSecureDesktop
+                            && !health.HidAvailable
+                            && health.InjectionTried
+                            && !health.InjectionWorks;
+
+                SecureWarnBox.Visibility = warn ? Visibility.Visible : Visibility.Collapsed;
+                if (warn && SecureWarnText is not null)
+                {
+                    SecureWarnText.Text =
+                        "检测到输入注入失败：平板上的点击没有传到 Windows（鼠标能移动但点不动）。\n"
+                        + "这通常发生在 Windows 登录界面 / UAC 安全桌面上，SAS 过滤器会丢掉注入的按键。\n"
+                        + "要能点登录界面，需要安装虚拟 HID 驱动（Windows 端 → ScreenLink\\虚拟 HID 驱动）。";
+                }
+            }
+
+            if (health.Width > 0)
+                SetText(ResolutionText, $"{health.Width} × {health.Height}");
+            if (!string.IsNullOrEmpty(health.Encoder))
+                SetText(EncoderText, FormatEncoderName(health.Encoder, health.EncoderHardware));
+
+            // 编码器提示要跟着"实际用的编码器"走（选了硬件却退回软件时要提示）
+            UpdateEncoderHint();
+
+            // 选了硬件编码、实际却用软件 → 在「运行状态」卡里明说
+            if (EncoderWarnBox is not null && EncoderWarnText is not null)
+            {
+                bool wantHardware = (EncoderCombo.SelectedItem as ComboItem)?.Value == "hardware";
+                bool fallback = wantHardware && !health.EncoderHardware
+                               && !string.IsNullOrEmpty(health.Encoder);
+                EncoderWarnBox.Visibility = fallback ? Visibility.Visible : Visibility.Collapsed;
+                if (fallback)
+                {
+                    EncoderWarnText.Text =
+                        $"⚠ 你选了硬件编码，但本机硬件编码器用不了，实际用的是软件编码器（{health.Encoder}）。" +
+                        "硬件编码的码率控制 / QP / GOP 只有硬件编码器真正生效时才有意义。";
+                }
+            }
+            SetText(SessionText, health.SessionId > 0 ? $"#{health.SessionId}" : "—");
+            SetText(PeerText, health.Fps > 0 ? $"{health.Fps:F0} fps" : "—");
+
+            if (TransportText is not null)
+            {
+                SetText(TransportText, health.Transport switch
+                {
+                    "usb" => "USB 线",
+                    "wifi" => "WiFi / 局域网",
+                    _ => "—",
+                });
+            }
+
+            // 平板名字单独一行（"小米平板 6S Pro"），别和帧率混在一起
+            if (!string.IsNullOrEmpty(health.DeviceName))
+            {
+                SetText(PeerNameText, health.DeviceName);
+                if (!health.DeviceName.Equals(DeviceText.Text, StringComparison.Ordinal))
+                {
+                    DeviceText.Text = health.DeviceName;
+                }
+            }
+        }
+        catch { /* 忽略：状态刷新失败不影响别的功能 */ }
+    }
+
+    private bool healthStale;
+
+    /// <summary>
+    /// 只在**值真的变了**的时候才写 TextBlock。
+    ///
+    /// 给 TextBlock 赋同一个字符串也会触发一次文本格式化和一次布局，
+    /// 状态面板一次要刷 8 个控件，2 秒一轮，攒下来就是白白的 CPU 和卡顿。
+    /// </summary>
+    private static void SetText(System.Windows.Controls.TextBlock? tb, string value)
+    {
+        if (tb is null) return;
+        if (!string.Equals(tb.Text, value, StringComparison.Ordinal)) tb.Text = value;
+    }
+
+    // ---------- 显示分辨率（物理屏模式） ----------
+
+    /// <summary>上次填进下拉框的模式列表签名（避免每次刷新都把用户刚选好的项刷掉）。</summary>
+    private string _displayModesKey = "";
+
+    /// <summary>
+    /// 用代理上报的「物理屏当前模式 + 可用模式列表」刷新界面。
+    ///
+    /// ⚠️ 列表必须由**控制台会话里的代理**枚举：本窗口如果跑在 RDP 会话里，
+    ///    自己枚举到的是远程显示适配器，跟物理屏无关。
+    /// </summary>
+    private void RefreshDisplayModeUi(ScreenLink.Windows.Core.Configuration.SessionCatalog.Health health)
+    {
+        if (DisplayModeText is null || DisplayModeCombo is null) return;
+
+        DisplayModeText.Text = string.IsNullOrEmpty(health.DisplayMode) ? "—" : health.DisplayMode;
+
+        var modes = health.DisplayModes ?? new List<string>();
+        string key = string.Join("|", modes);
+        if (key == _displayModesKey) return;      // 列表没变，别重建（会丢选择）
+        _displayModesKey = key;
+
+        string previous = DisplayModeCombo.SelectedItem as string ?? "";
+
+        DisplayModeCombo.Items.Clear();
+        DisplayModeCombo.Items.Add(NoDisplayModeLabel);
+        foreach (var m in modes) DisplayModeCombo.Items.Add(m);
+
+        int idx = string.IsNullOrEmpty(previous) ? 0 : DisplayModeCombo.Items.IndexOf(previous);
+        DisplayModeCombo.SelectedIndex = idx >= 0 ? idx : 0;
+
+        bool usable = modes.Count > 0;
+        DisplayModeCombo.IsEnabled = usable;
+        if (DisplayModeApply is not null) DisplayModeApply.IsEnabled = usable;
+
+        if (DisplayModeHint is not null)
+        {
+            DisplayModeHint.Text = usable
+                ? "可选模式由显示器 EDID 决定。列表里没有的分辨率要先加进 EDID"
+                  + "（tools\\add-custom-resolution.ps1），或者显示器的像素时钟上限不够 ——"
+                  + "超规格的模式物理屏可能黑屏（平板照样有画面，用远程桌面切回即可）。"
+                : "代理没有上报可用模式（服务/代理没在跑，或者它不在控制台会话里）。";
+        }
+
+        UpdateOverviewUi();
+    }
+
+    private const string NoDisplayModeLabel = "（不接管，保持系统当前）";
+
+    /// <summary>把选中的模式写回配置文件 —— 代理每 10 秒读一次并执行。</summary>
+    private void OnApplyDisplayMode(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string sel = DisplayModeCombo.SelectedItem as string ?? "";
+            string mode = sel == NoDisplayModeLabel ? "" : sel;
+
+            var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+            o.DisplayMode = mode;
+            ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
+
+            AppendLog(string.IsNullOrEmpty(mode)
+                ? "显示分辨率：已设为「不接管」（保持系统当前模式）"
+                : $"显示分辨率：已请求切换到 {mode}，代理会在 10 秒内执行");
+
+            if (DisplayModeHint is not null)
+            {
+                DisplayModeHint.Text = string.IsNullOrEmpty(mode)
+                    ? "已设为不接管：以后系统怎么变都不干预。"
+                    : $"已请求 {mode}。代理每 10 秒读一次配置，执行后上面的「当前模式」会更新。"
+                      + "万一物理屏黑屏，用远程桌面（RDP）打开本窗口切回 1920x1080 即可。";
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("保存显示分辨率失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 窗口真的关了（不是缩到托盘）→ 清理资源。
+    ///
+    /// ⚠️ 这里**不能**在 UI 线程上 <c>.Wait(2000)</c> 那个 <c>DisposeAsync</c>：
+    ///    <c>DisposeAsync</c> 内部 <c>await StopAsync()</c> 会捕获当前 SynchronizationContext
+    ///    （也就是 WPF 的 Dispatcher），而 <c>.Wait()</c> 正在把 UI 线程堵死 → Dispatcher
+    ///    没法泵消息 → await 的续体永远等不到执行 → **每次关窗口必卡 2 秒，而且清理永远跑不完**。
+    ///    以前这段还被 <c>catch { }</c> 吞掉，表现为"偶尔关不掉、残留进程"。
+    ///
+    ///    现在的做法：清理丢到后台线程去跑，UI 线程不阻塞；再用 <c>Task.Run</c> 保证
+    ///    续体不在 UI 线程上排队。
+    /// </summary>
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        var runner = _runner;
+        _runner = null;
+        _tray?.Dispose();
+        _tray = null;
+
+        if (runner is null) return;
+
+        // 后台线程里同步等：ConfigureAwait(false) + Task.Run 保证不会回到 Dispatcher。
+        _ = Task.Run(async () =>
+        {
+            try { await runner.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                // 这里已经没有窗口可以写了，只能落盘到调试输出
+                System.Diagnostics.Debug.WriteLine("[ScreenLink] 退出清理失败: " + ex.Message);
+            }
+        });
+    }
+
+    /// <summary>
+    /// 关窗口 / 最小化 = **缩到通知区（托盘）**，不是退出。
+    ///
+    /// ⚠️ 必须拦在 <see cref="Window.Closing"/> 上，不能用 Closed：
+    ///    Closed 触发时窗口已经被销毁，StartupUri 模式下整个进程会跟着退出，
+    ///    这时候再 Hide() 已经没有意义了（之前就是这么写的 —— 一点 X 程序就没了）。
+    /// </summary>
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        if (!_reallyExit && !_quitting)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnClosing(e);
+    }
+
+    /// <summary>最小化 = 缩到通知区（托盘），不是缩到任务栏。</summary>
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        if (WindowState == WindowState.Minimized && !_reallyExit && !_quitting)
+        {
+            // 缩到托盘：先恢复成正常大小再隐藏，否则下次从托盘拉出来会是个小窗口
+            WindowState = WindowState.Normal;
+            Hide();
+        }
+    }
+
+    /// <summary>
+    /// 把主窗口叫回前台（托盘图标双击 / 任务栏图标共用）。
+    ///
+    /// ⚠️ 这里**没有**快捷键：窗口 Hide() 之后进程没有键盘焦点，
+    ///    按什么键都到不了它，绑了也是白绑。
+    /// </summary>
+    private void ShowMainWindow()
+    {
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    // ---------- 配置文件（唯一数据源） ----------
+    //
+    // 原则：**所有数据都在目录里的文件里，界面只是它的一个视图**。
+    //
+    //   %ProgramData%\ScreenLink\screenlink.json   ← 设置（服务/代理/界面共用）
+    //   %ProgramData%\ScreenLink\agent-health.txt  ← 代理的实时状态
+    //   %ProgramData%\ScreenLink\logs\*.log        ← 日志
+    //
+    // 所以：
+    //   * 界面每次打开都**重新读**一遍文件 → 显示的一定是磁盘上的最新状态；
+    //   * 界面上改了就**写回**同一个文件 → 服务/代理下次读到的就是新值；
+    //   * 不在界面里保存第二份副本（那样迟早会和文件对不上）。
+
+    /// <summary>从磁盘读设置并刷新界面。</summary>
+    private void ReloadOptionsFromDisk()
+    {
+        try
+        {
+            var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+            ApplyOptionsToUi(o);
+        }
+        catch (Exception ex)
+        {
+            AppendLog("读取配置失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>把配置文件里的设置套到界面控件上。</summary>
+    private void ApplyOptionsToUi(ScreenLink.Windows.Core.Configuration.ServiceOptions o)
+    {
+        // 套用时先关掉事件，免得一边套一边触发保存（把刚读出来的值又写回去）
+        bool prev = _uiReady;
+        _uiReady = false;
+        try
+        {
+            FpsSlider.Value = Math.Clamp(o.Fps, (int)FpsSlider.Minimum, (int)FpsSlider.Maximum);
+            BitrateSlider.Value = Math.Clamp(o.Bitrate / 1_000_000, (int)BitrateSlider.Minimum, (int)BitrateSlider.Maximum);
+            TouchCheck.IsChecked = o.TouchReturn;
+
+            // 分辨率上限：先按已知档位匹配，匹配不上就临时加一条"自定义"
+            int comboIndex = -1;
+            for (int i = 0; i < _maxResItems.Count; i++)
+            {
+                if (_maxResItems[i].W == o.MaxWidth && _maxResItems[i].H == o.MaxHeight)
+                {
+                    comboIndex = i;
+                    break;
+                }
+            }
+            if (comboIndex < 0)
+            {
+                // 加一条自定义项（注意：_maxResItems 和下拉框必须同步，否则取值会错位）
+                string label = o.MaxWidth <= 0
+                    ? "不限制（按源分辨率）"
+                    : $"{o.MaxWidth} × {o.MaxHeight}（自定义）";
+                MaxResCombo.Items.Add(label);
+                _maxResItems.Add((label, o.MaxWidth, o.MaxHeight));
+                comboIndex = _maxResItems.Count - 1;
+            }
+            MaxResCombo.SelectedIndex = comboIndex;
+
+            // 采集源
+            string src = (o.Source ?? "screen").ToLowerInvariant();
+
+            // ⚠️ 记下"磁盘上原来的值"和"用户有没有动过单选框"。
+            //    `session0` 这种模式界面上没有对应选项（它落到"整个桌面"那一档），
+            //    以前一保存就被改写成 `screen` —— 用户只是调了个画质，
+            //    运行形态就从"服务抓 Session 0"悄悄变成"代理抓交互式桌面"了。
+            _loadedSource = o.Source ?? "screen";
+            _sourceTouched = false;
+
+            if (src == "window") RbWindow.IsChecked = true;
+            else if (src == "region")
+            {
+                RbRegion.IsChecked = true;
+                RegionX.Text = o.Region.X.ToString();
+                RegionY.Text = o.Region.Y.ToString();
+                RegionW.Text = o.Region.Width.ToString();
+                RegionH.Text = o.Region.Height.ToString();
+            }
+            else if (src == "display")
+            {
+                RbDisplay.IsChecked = true;
+                // 选中配置里记的那块显示器（按序号优先，其次按设备名）
+                int pick = -1;
+                if (o.DisplayIndex >= 0)
+                    pick = _displayItems.FindIndex(d => d.Index == o.DisplayIndex);
+                if (pick < 0 && !string.IsNullOrEmpty(o.DisplayName))
+                    pick = _displayItems.FindIndex(d =>
+                        d.DeviceName.Contains(o.DisplayName, StringComparison.OrdinalIgnoreCase));
+                if (pick >= 0 && DisplayCombo is not null) DisplayCombo.SelectedIndex = pick;
+            }
+            else RbWholeScreen.IsChecked = true;
+
+            // 编码器
+            var encItem = EncoderOptions.FirstOrDefault(
+                i => i.Value.Equals(o.Encoder ?? "", StringComparison.OrdinalIgnoreCase));
+            EncoderCombo.SelectedItem = encItem ?? EncoderOptions[0];
+
+            var rcItem = RateControlOptions.FirstOrDefault(
+                i => i.Value.Equals(o.RateControl ?? "", StringComparison.OrdinalIgnoreCase));
+            RateControlCombo.SelectedItem = rcItem ?? RateControlOptions[0];
+
+            UpdateFpsText();
+            UpdateBitrateText();
+            UpdateMaxResHint();
+            UpdateEncoderHint();      // ← 少了这行，提示文字会跟下拉框对不上
+            UpdateSourceHint();
+
+            // 链路模式（USB / WiFi / 自动）
+            var linkItem = LinkModeOptions.FirstOrDefault(
+                i => i.Value.Equals(o.LinkMode ?? "", StringComparison.OrdinalIgnoreCase));
+            LinkModeCombo.SelectedItem = linkItem ?? LinkModeOptions[0];
+            WifiHostBox.Text = o.WifiHost ?? "";
+            UpdateLinkModeUi();
+        }
+        finally
+        {
+            _uiReady = prev;
+        }
+
+        UpdateOverviewUi();
+    }
+
+    /// <summary>
+    /// 把界面上的设置写回配置文件（服务/代理共用同一个文件）。
+    ///
+    /// ⚠️ 这一步是**读 + 写**磁盘。滑块每动一格就会触发一次 ValueChanged ——
+    ///    拖一次滑块就是几十次磁盘读写，配置文件还是和代理抢的那个。
+    ///    所以界面上的连续操作一律走 <see cref="ScheduleSave"/>（去抖），
+    ///    这里只留给"明确的一次性操作"。
+    /// </summary>
+    private void SaveOptionsToDisk(string what, bool announce = true)
+    {
+        try
+        {
+            var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+            o.Fps = (int)Math.Round(FpsSlider.Value);
+            o.Bitrate = (int)Math.Round(BitrateSlider.Value) * 1_000_000;
+            o.TouchReturn = TouchCheck.IsChecked == true;
+            o.MaxWidth = SelectedMaxWidth();
+            o.MaxHeight = SelectedMaxHeight();
+
+            // 编码器
+            o.Encoder = (EncoderCombo.SelectedItem as ComboItem)?.Value ?? "software";
+            o.RateControl = (RateControlCombo.SelectedItem as ComboItem)?.Value ?? "icq";
+
+            // 链路模式（USB / WiFi / 自动）
+            o.LinkMode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
+            o.WifiHost = (WifiHostBox.Text ?? "").Trim();
+
+            if (RbWindow.IsChecked == true) o.Source = "window";
+            else if (RbRegion.IsChecked == true)
+            {
+                o.Source = "region";
+                o.Region = new ScreenLink.Windows.Core.Configuration.RegionOptions
+                {
+                    X = int.TryParse(RegionX.Text, out int rx) ? rx : 0,
+                    Y = int.TryParse(RegionY.Text, out int ry) ? ry : 0,
+                    Width = int.TryParse(RegionW.Text, out int rw) ? rw : 1280,
+                    Height = int.TryParse(RegionH.Text, out int rh) ? rh : 720,
+                };
+            }
+            else if (RbDisplay.IsChecked == true)
+            {
+                // 某块显示器（主屏 / 副屏）
+                o.Source = "display";
+                var sel = DisplayCombo?.SelectedItem as DisplayChoice;
+                o.DisplayIndex = sel?.Index ?? -1;
+                o.DisplayName = sel?.DeviceName ?? "";
+            }
+            else if (!_sourceTouched && _loadedSource.Length > 0)
+            {
+                // 用户没动过采集源 → 原样写回，别把界面上没有选项的模式（session0）改掉
+                o.Source = _loadedSource;
+            }
+            else o.Source = "screen";
+
+            ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
+            if (announce)
+            {
+                AppendLog($"已保存设置到 {ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigPath}（{what}）");
+            }
+
+            // 总览页显示的就是当前配置 → 存完顺手刷新一下
+            UpdateOverviewUi();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("保存设置失败: " + ex.Message);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 保存去抖
+    // ------------------------------------------------------------------
+    //
+    // 拖动滑块 / 连续改输入框时，ValueChanged 会连着触发几十次。
+    // 每次都读+写一遍配置文件（还要和代理抢同一个文件）纯属浪费，
+    // 而且每次都会往日志区刷一条，日志区跟着疯狂重排。
+    //
+    // 做法：记下"要保存"，等用户手停了 400ms 再真正写一次。
+    //
+    private readonly System.Windows.Threading.DispatcherTimer _saveDebounce = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(400),
+    };
+
+    private string _pendingSaveWhat = "";
+
+    private void ScheduleSave(string what)
+    {
+        _pendingSaveWhat = what;
+        if (!_saveDebounce.IsEnabled) _saveDebounce.Start();
+    }
+
+    private void OnSaveDebounceTick(object? sender, EventArgs e)
+    {
+        _saveDebounce.Stop();
+        if (_pendingSaveWhat.Length == 0) return;
+        string what = _pendingSaveWhat;
+        _pendingSaveWhat = "";
+        SaveOptionsToDisk(what, announce: false);
+    }
+
+    // ---------- 设备 ----------
+
+    private async void OnRefreshDevices(object sender, RoutedEventArgs e) => await RefreshDevicesAsync();
+
+    private async Task RefreshDevicesAsync()
+    {
+        if (_adb is null)
+        {
+            DeviceText.Text = "未找到 adb.exe";
+            AdbText.Text = "把 platform-tools 放到程序目录的 tools\\platform-tools 下，或安装 Android SDK。";
+            return;
+        }
+
+        try
+        {
+            List<AdbTunnel.AdbDeviceInfo> devices = await _adb.ListDevicesWithNamesAsync();
+            if (devices.Count == 0)
+            {
+                DeviceText.Text = "未检测到平板";
+                AdbText.Text = "请插好 USB，并在平板上允许「USB 调试」";
+                DeviceCombo.Items.Clear();
+                return;
+            }
+
+            // 设备下拉框：多台平板时能选是哪一台；只有一台时不用显示（名字已经在上面了）
+            DeviceCombo.Items.Clear();
+            foreach (var d in devices) DeviceCombo.Items.Add(d);
+            if (DeviceCombo.Items.Count > 0) DeviceCombo.SelectedIndex = 0;
+            DeviceCombo.Visibility = devices.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+
+            // 标题用**名字**（"小米平板 6S Pro"），序列号放副标题里备查。
+            // 只显示 "30481af8" 的话，多台设备时根本分不清是哪台。
+            var first = devices[0];
+            DeviceText.Text = first.DisplayName;
+            AdbText.Text = devices.Count == 1
+                ? first.Detail
+                : $"{devices.Count} 台设备已连接，请在下面选择要投屏的那台";
+
+            AppendLog($"检测到设备: {string.Join(", ", devices.Select(d => d.DisplayName))}");
+        }
+        catch (Exception ex)
+        {
+            DeviceText.Text = "检测失败";
+            AdbText.Text = ex.Message;
+        }
+    }
+
+    /// <summary>当前选中的平板（没有就取第一台）。</summary>
+    private AdbTunnel.AdbDeviceInfo? SelectedDevice =>
+        DeviceCombo.SelectedItem as AdbTunnel.AdbDeviceInfo
+        ?? DeviceCombo.Items.OfType<AdbTunnel.AdbDeviceInfo>().FirstOrDefault();
+
+    // ---------- 窗口列表 ----------
+
+    private void OnWindowSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady) return;
+        if (WindowList.SelectedItem is not WindowItem item) return;
+
+        RegionX.Text = item.Info.Left.ToString();
+        RegionY.Text = item.Info.Top.ToString();
+        RegionW.Text = item.Info.Width.ToString();
+        RegionH.Text = item.Info.Height.ToString();
+
+        UpdateOverviewUi();
+        ApplyTargetToRunner();
+    }
+
+    /// <summary>
+    /// 刷新"投哪个窗口"的下拉列表。
+    ///
+    /// ⚠️ <see cref="ScreenCapture.ListWindows"/> 要枚举所有顶层窗口
+    ///    （EnumWindows + 逐个取标题），**几百个窗口就是几百次跨进程调用**，
+    ///    在 UI 线程上做会让窗口一打开就卡住。
+    ///    所以放到后台线程去，拿到结果再回 UI 线程赋值。
+    /// </summary>
+    /// <summary>
+    /// 重新枚举窗口列表。
+    ///
+    /// ⚠️ 这是**被 <c>OnLoaded</c> 调用的普通方法**，不是事件处理器，
+    ///    所以不能是 <c>async void</c> —— <c>async void</c> 的异常没法被调用方 await 捕获，
+    ///    会变成 WPF 未处理异常（进程直接崩）。这里改成返回 <see cref="Task"/>，
+    ///    由调用方决定怎么等。
+    /// </summary>
+    private async Task RefreshWindowsAsync()
+    {
+        try
+        {
+            var items = await Task.Run(() =>
+                ScreenCapture.ListWindows()
+                    .OrderBy(w => w.ProcessName)
+                    .ThenBy(w => w.Title)
+                    .Select(w => new WindowItem { Info = w })
+                    .ToList());
+
+            if (!IsLoaded) return;
+
+            WindowList.ItemsSource = items;
+            if (items.Count > 0) WindowList.SelectedIndex = 0;
+        }
+        catch (Exception ex)
+        {
+            AppendLog("枚举窗口失败: " + ex.Message);
+        }
+    }
+
+    // ---------- 虚拟 HID 状态 ----------
+
+    /// <summary>
+    /// 刷新"虚拟 HID"那一行。
+    ///
+    /// 驱动没装时用 SendInput 注入 —— 普通桌面完全够用，
+    /// 只有 Windows 登录界面 / UAC 弹窗才需要虚拟 HID。
+    /// 界面上把这件事说清楚，用户就不会以为程序坏了。
+    /// </summary>
+    private void UpdateVirtualHidUi()
+    {
+        if (VirtualHidText is null) return;
+
+        bool available;
+        try
+        {
+            using var probe = new VirtualHidInjector();
+            available = probe.IsAvailable;
+        }
+        catch
+        {
+            available = false;
+        }
+
+        SetText(VirtualHidText, available ? "已启用（可在登录界面打字）" : "未安装（用 SendInput）");
+        SetText(VirtualHidHint, available
+            ? "虚拟 HID 驱动已就绪，Windows 登录界面和 UAC 弹窗里也能打字。"
+            // ⚠️ 别把「需要虚拟 HID」说死：实测（2026-12-06）SendInput 在这台机器的
+            //    登录界面上照样生效（光标跟到请求位置，偏差 1px）。
+            //    所以写成条件式 —— 真点不动了才需要驱动。
+            : "没装驱动时用 SendInput 注入，普通桌面完全够用。\n"
+              + "登录界面 / UAC 弹窗上如果点不动或打不了字，再装虚拟 HID 驱动。");
+    }
+
+// ---------- 显示器（主屏 / 副屏） ----------
+
+    /// <summary>下拉框里的一项：整个虚拟桌面，或某一块显示器。</summary>
+    private sealed class DisplayChoice
+    {
+        /// <summary>显示器序号（-1 = 整个虚拟桌面）。</summary>
+        public int Index { get; init; } = -1;
+
+        /// <summary>设备名（写回配置用）。</summary>
+        public string DeviceName { get; init; } = "";
+
+        /// <summary>下拉框显示的文字。</summary>
+        public string Display { get; init; } = "";
+
+        /// <summary>副说明（分辨率）。</summary>
+        public string Detail { get; init; } = "";
+
+        /// <summary>
+        /// 下拉框里显示什么。
+        ///
+        /// ⚠️ 用 ToString() 而不是 DisplayMemberPath ——
+        ///    DisplayMemberPath 对**私有嵌套类**不生效（会显示成
+        ///    "ScreenLink.Windows.MainWindow+DisplayChoice"）。
+        /// </summary>
+        public override string ToString() => Display;
+    }
+
+    private readonly List<DisplayChoice> _displayItems = new();
+
+    /// <summary>
+    /// 填显示器的下拉框。
+    ///
+    /// 只有**真的连着**的显示器才算数 —— 没插显示器的输出口
+    /// 分辨率是 0×0，选了也是黑屏。
+    /// </summary>
+    private void InitDisplayCombo()
+    {
+        if (DisplayCombo is null) return;
+
+        var items = new List<DisplayChoice>
+        {
+            new() { Index = -1, Display = "整个桌面（所有屏幕拼在一起）", Detail = "" },
+        };
+
+        try
+        {
+            foreach (var d in ScreenCapture.ListDisplays()
+                         .Where(d => d.IsAttached && d.Width > 0 && d.Height > 0)
+                         .OrderByDescending(d => d.IsPrimary))
+            {
+                string kind = d.IsPrimary ? "主屏" : "副屏";
+                items.Add(new DisplayChoice
+                {
+                    Index = d.Index,
+                    DeviceName = d.DeviceName,
+                    Display = $"{kind} · {d.DeviceString}",
+                    Detail = $"{d.Width}×{d.Height}",
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("枚举显示器失败: " + ex.Message);
+        }
+
+        _displayItems.Clear();
+        _displayItems.AddRange(items);
+
+        DisplayCombo.ItemsSource = items;
+        // 显示文字走 DisplayChoice.ToString()（见那里的注释）
+
+        // 默认选第一块已连接的显示器（没有就整个桌面）
+        int defaultIdx = items.Count > 1 ? 1 : 0;
+        DisplayCombo.SelectedIndex = defaultIdx;
+        UpdateDisplayHint();
+    }
+
+    /// <summary>在显示器的下拉框旁边说明当前选的是哪块屏。</summary>
+    private void UpdateDisplayHint()
+    {
+        if (DisplayHint is null || DisplayCombo is null) return;
+        var sel = DisplayCombo.SelectedItem as DisplayChoice;
+        if (sel is null) { SetText(DisplayHint, ""); return; }
+
+        if (sel.Index < 0)
+        {
+            SetText(DisplayHint, "所有屏幕拼成一张大图投过去。");
+            return;
+        }
+
+        bool hasSecondary = _displayItems.Count > 2;   // 整个桌面 + 主屏 + 至少一块副屏
+        SetText(DisplayHint, hasSecondary
+            ? $"{sel.Detail} · 选「副屏」就是把笔记本的第二块屏投到平板上。"
+            : $"{sel.Detail} · Windows 目前只接了一块屏，接上副显示器后这里会出现「副屏」选项。");
+    }
+
+    private void OnDisplaySelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || DisplayCombo is null) return;
+        UpdateDisplayHint();
+        ApplyTargetToRunner();
+        SaveOptionsToDisk("投屏源", announce: false);
+    }
+
+// ---------- 画质预设 ----------
+
+    /// <summary>
+    /// 画质预设：一键把帧率 + 码率 + 分辨率上限设好。
+    ///
+    /// 大多数人不想调三个滑块 —— 给三档就够用了：
+    /// 省电（省 CPU/带宽）、均衡（默认）、高清（画面优先）。
+    /// 预设只是**批量设值**，三个滑块依然可以单独微调（微调后预设显示为"自定义"）。
+    /// </summary>
+    private sealed record QualityPreset(string Label, int Fps, int Mbps, int MaxW, int MaxH, string Hint);
+
+    private static readonly QualityPreset[] QualityPresets =
+    {
+        new("省电", 15, 3, 1280, 720, "弱网/集显，省电优先"),
+        new("均衡", 30, 6, 1920, 1080, "日常使用，推荐"),
+        new("高清", 60, 20, 3840, 2160, "画面优先，吃 CPU 和带宽"),
+        new("自定义", 0, 0, 0, 0, "自己调下面的滑块"),
+    };
+
+    private void InitPresetCombo()
+    {
+        PresetCombo.ItemsSource = QualityPresets.Select(p => p.Label).ToList();
+        PresetCombo.SelectedIndex = 1;   // 默认"均衡"
+        UpdatePresetHint();
+    }
+
+    /// <summary>根据当前滑块值判断落在哪个预设上（匹配不上就是"自定义"）。</summary>
+    private void UpdatePresetSelection()
+    {
+        if (!_uiReady || PresetCombo is null) return;
+
+        int fps = (int)Math.Round(FpsSlider.Value);
+        int mbps = (int)Math.Round(BitrateSlider.Value);
+        int w = SelectedMaxWidth(), h = SelectedMaxHeight();
+
+        int idx = QualityPresets.Length - 1;   // 自定义
+        for (int i = 0; i < QualityPresets.Length - 1; i++)
+        {
+            var p = QualityPresets[i];
+            if (p.Fps == fps && p.Mbps == mbps && p.MaxW == w && p.MaxH == h) { idx = i; break; }
+        }
+
+        if (PresetCombo.SelectedIndex != idx) PresetCombo.SelectedIndex = idx;
+        UpdatePresetHint();
+        UpdateOverviewUi();
+    }
+
+    private void UpdatePresetHint()
+    {
+        if (PresetHint is null || PresetCombo is null) return;
+        int i = PresetCombo.SelectedIndex;
+        if (i >= 0 && i < QualityPresets.Length)
+        {
+            SetText(PresetHint, QualityPresets[i].Hint);
+        }
+    }
+
+    private void OnPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || PresetCombo is null) return;
+
+        int i = PresetCombo.SelectedIndex;
+        if (i < 0 || i >= QualityPresets.Length) return;
+
+        var p = QualityPresets[i];
+        if (p.Fps == 0) { UpdatePresetSelection(); return; }   // "自定义"不做任何事
+
+        bool prev = _uiReady;
+        _uiReady = false;                     // 套用期间别触发保存
+        try
+        {
+            FpsSlider.Value = p.Fps;
+            BitrateSlider.Value = p.Mbps;
+            SelectMaxRes(p.MaxW, p.MaxH);
+
+            UpdateFpsText();
+            UpdateBitrateText();
+            UpdateMaxResHint();
+        }
+        finally
+        {
+            _uiReady = prev;
+        }
+
+        // 手动改了参数，预设就变成"自定义"了
+        UpdatePresetSelection();
+        ScheduleSave("画质预设");
+        AppendLog($"画质预设：{p.Label}（{p.Fps} fps / {p.Mbps} Mbps）");
+    }
+    /// <summary>把分辨率上限下拉框切到指定档位（找不到就加一条自定义项）。</summary>
+    private void SelectMaxRes(int w, int h)
+    {
+        for (int i = 0; i < _maxResItems.Count; i++)
+        {
+            if (_maxResItems[i].W == w && _maxResItems[i].H == h)
+            {
+                MaxResCombo.SelectedIndex = i;
+                return;
+            }
+        }
+        string label = w <= 0 ? "不限制（按源分辨率）" : $"{w} × {h}（自定义）";
+        MaxResCombo.Items.Add(label);
+        _maxResItems.Add((label, w, h));
+        MaxResCombo.SelectedIndex = _maxResItems.Count - 1;
+    }
+
+    // ---------- 选项 ----------
+
+    /// <summary>
+    /// 标记界面控件是否已初始化完成。
+    /// XAML 加载过程中会触发 RadioButton 的 Checked 事件，此时控件字段尚未赋值，
+    /// 访问它们会抛 NullReferenceException。
+    /// </summary>
+    private bool _uiReady;
+
+    private void OnSourceChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+
+        // 用户亲手动过采集源 → 之后保存就按单选框算，不再"原样写回"
+        _sourceTouched = true;
+        UpdateSourceHint();
+        ApplyTargetToRunner();
+        SaveOptionsToDisk("采集源", announce: false);
+    }
+
+    /// <summary>把界面上的采集源设置同步到正在运行的会话。</summary>
+    private void ApplyTargetToRunner()
+    {
+        if (_runner is null) return;
+
+        CaptureTarget? target = BuildTarget();
+        if (target is null) return;
+
+        _runner.Target = target;
+        AppendLog($"采集源已切换: {target.Title}");
+    }
+
+    private void UpdateSourceHint()
+    {
+        if (!_uiReady) return;
+
+        // 只显示当前用得上的控件 —— 一屏三个选项 + 两组输入框，
+        // 用户根本不知道该填哪一组。
+        bool isWindow = RbWindow.IsChecked == true;
+        bool isRegion = RbRegion.IsChecked == true;
+        bool isDisplay = RbDisplay.IsChecked == true;
+
+        WindowList.Visibility = isWindow ? Visibility.Visible : Visibility.Collapsed;
+        RegionBox.Visibility = isRegion ? Visibility.Visible : Visibility.Collapsed;
+        DisplayCombo.Visibility = isDisplay ? Visibility.Visible : Visibility.Collapsed;
+        DisplayHint.Visibility = isDisplay ? Visibility.Visible : Visibility.Collapsed;
+
+        RegionX.IsEnabled = isRegion;
+        RegionY.IsEnabled = isRegion;
+        RegionW.IsEnabled = isRegion;
+        RegionH.IsEnabled = isRegion;
+
+        if (isDisplay) UpdateDisplayHint();
+
+        UpdateOverviewUi();
+    }
+
+    /// <summary>选了另一台平板 → 告诉正在跑的会话换设备。</summary>
+    private void OnDeviceSelected(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady) return;
+
+        var device = SelectedDevice;
+        if (device is null) return;
+
+        DeviceText.Text = device.DisplayName;
+        AdbText.Text = device.Detail;
+
+        if (_runner is not null)
+        {
+            _runner.Serial = device.Serial;
+            AppendLog($"切换到平板: {device.DisplayName}（{device.Serial}）");
+        }
+    }
+
+    private void OnFpsChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (FpsText is not null) UpdateFpsText();
+        if (_uiReady) { UpdatePresetSelection(); ScheduleSave("帧率"); }
+    }
+
+    private void UpdateFpsText()
+    {
+        if (!_uiReady) return;
+
+        int fps = (int)Math.Round(FpsSlider.Value);
+        FpsText.Text = $"{fps} fps";
+        if (_runner is not null) _runner.Fps = fps;
+
+        UpdateOverviewUi();
+    }
+
+    private void OnBitrateChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (BitrateText is not null) UpdateBitrateText();
+        if (_uiReady) { UpdatePresetSelection(); ScheduleSave("码率"); }
+    }
+
+    private void UpdateBitrateText()
+    {
+        if (!_uiReady) return;
+
+        int mbps = (int)Math.Round(BitrateSlider.Value);
+        BitrateText.Text = $"{mbps} Mbps";
+        if (_runner is not null) _runner.Bitrate = mbps * 1_000_000;
+
+        UpdateOverviewUi();
+    }
+
+    private void OnTouchChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+        if (_runner is not null) _runner.TouchReturn = TouchCheck.IsChecked == true;
+        UpdateOverviewUi();
+        SaveOptionsToDisk("触摸回传", announce: false);
+    }
+
+    // ---------- 分辨率上限 ----------
+
+    /// <summary>
+    /// 分辨率上限的候选值（宽 × 高）。
+    ///
+    /// ⚠️ 这只是**上限**。实际推多少像素取决于**源桌面本身的分辨率** ——
+    ///    采集端不做放大（放大不会多出细节，只会白费码率和 CPU）。
+    ///    所以 1080p 的源设成 2560 也还是 1080p 的内容。
+    ///    想让 1080p 在平板上不糊，用平板端的「1:1」显示（1 像素对 1 像素）。
+    /// </summary>
+    private static readonly (string Label, int W, int H)[] MaxResOptions =
+    {
+        ("1280 × 720（720p）", 1280, 720),
+        ("1920 × 1080（1080p）", 1920, 1080),
+        ("2560 × 1440（2K）", 2560, 1440),
+        ("3840 × 2160（4K）", 3840, 2160),
+        ("不限制（按源分辨率）", 0, 0),
+    };
+
+    /// <summary>分辨率上限下拉框里的每一项（和 <see cref="MaxResOptions"/> 一一对应）。</summary>
+    private readonly List<(string Label, int W, int H)> _maxResItems = new();
+
+    /// <summary>填充分辨率上限下拉框。</summary>
+    private void InitMaxResCombo()
+    {
+        if (MaxResCombo is null) return;
+
+        int curW = 2560, curH = 1440;
+        try
+        {
+            string cfg = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "ScreenLink", "screenlink.json");
+            if (File.Exists(cfg))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfg));
+                if (doc.RootElement.TryGetProperty("MaxWidth", out var w) && w.TryGetInt32(out int mw)) curW = mw;
+                if (doc.RootElement.TryGetProperty("MaxHeight", out var h) && h.TryGetInt32(out int mh)) curH = mh;
+            }
+        }
+        catch { }
+
+        int index = 1;
+        for (int i = 0; i < MaxResOptions.Length; i++)
+        {
+            var opt = MaxResOptions[i];
+            MaxResCombo.Items.Add(opt.Label);
+            _maxResItems.Add(opt);
+            if (opt.W == curW && opt.H == curH) index = i;
+        }
+        MaxResCombo.SelectedIndex = index;
+        UpdateMaxResHint();
+    }
+
+    /// <summary>分辨率上限变了 → 更新运行中的会话。</summary>
+    private void OnMaxResChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || MaxResCombo is null) return;
+        if (MaxResCombo.SelectedIndex < 0) return;
+
+        var opt = MaxResCombo.SelectedIndex < _maxResItems.Count
+            ? _maxResItems[MaxResCombo.SelectedIndex]
+            : (Label: "", W: 2560, H: 1440);
+        if (_runner is not null)
+        {
+            _runner.MaxWidth = opt.W;
+            _runner.MaxHeight = opt.H;
+        }
+        UpdateMaxResHint();
+        AppendLog(opt.W == 0
+            ? "分辨率上限：不限制（按源分辨率）"
+            : $"分辨率上限：{opt.W}×{opt.H}");
+        ScheduleSave("分辨率上限");
+    }
+
+    /// <summary>在控件旁边说明这个上限到底意味着什么（免得误解成"能变清晰"）。</summary>
+    private void UpdateMaxResHint()
+    {
+        if (MaxResHint is null || MaxResCombo is null) return;
+        if (MaxResCombo.SelectedIndex < 0 || MaxResCombo.SelectedIndex >= _maxResItems.Count) return;
+
+        var opt = _maxResItems[MaxResCombo.SelectedIndex];
+        MaxResHint.Text = opt.W == 0
+            ? "按源桌面的原始分辨率推流"
+            : "超过这个尺寸的源会被缩小（等比，不裁剪）";
+    }
+
+    /// <summary>当前选中的分辨率上限宽度（0 = 不限）。</summary>
+    private int SelectedMaxWidth() =>
+        MaxResCombo is not null && MaxResCombo.SelectedIndex >= 0
+            && MaxResCombo.SelectedIndex < _maxResItems.Count
+            ? _maxResItems[MaxResCombo.SelectedIndex].W
+            : 2560;
+
+    /// <summary>当前选中的分辨率上限高度（0 = 不限）。</summary>
+    private int SelectedMaxHeight() =>
+        MaxResCombo is not null && MaxResCombo.SelectedIndex >= 0
+            && MaxResCombo.SelectedIndex < _maxResItems.Count
+            ? _maxResItems[MaxResCombo.SelectedIndex].H
+            : 1440;
+
+    // ---------- 编码器 ----------
+
+    /// <summary>
+    /// 下拉框里的一项（标签 + 存到配置里的值）。
+    ///
+    /// ⚠️ 用**对象**而不是靠下标去数组里取值：
+    ///    下拉框一旦被重复填充（Add 两次），下标就和数组错位了，
+    ///    存进配置的就是错的值（实测存进去过 "hardware"）。
+    ///    直接取 SelectedItem 就不会错。
+    /// </summary>
+    private sealed class ComboItem
+    {
+        public ComboItem(string label, string value) { Label = label; Value = value; }
+        public string Label { get; }
+        public string Value { get; }
+        public override string ToString() => Label;
+    }
+
+    /// <summary>编码器选项。</summary>
+    private static readonly ComboItem[] EncoderOptions =
+    {
+        new("微软软件编码器", "software"),
+        new("硬件编码器（优先）", "hardware"),
+    };
+
+    /// <summary>码率控制方式选项。</summary>
+    private static readonly ComboItem[] RateControlOptions =
+    {
+        new("ICQ 质量优先", "icq"),
+        new("CBR 恒定码率", "cbr"),
+        new("VBR 可变码率", "vbr"),
+    };
+
+    /// <summary>链路模式选项。</summary>
+    private static readonly ComboItem[] LinkModeOptions =
+    {
+        new("自动（插着 USB 走 USB，否则走 WiFi）", "auto"),
+        new("只用 USB 线", "usb"),
+        new("只用 WiFi / 局域网", "wifi"),
+    };
+
+    /// <summary>填链路模式下拉框。</summary>
+    private void InitLinkModeCombo()
+    {
+        if (LinkModeCombo is null) return;
+
+        LinkModeCombo.Items.Clear();
+        foreach (var item in LinkModeOptions) LinkModeCombo.Items.Add(item);
+        LinkModeCombo.SelectedIndex = 0;
+        UpdateLinkModeUi();
+    }
+
+    /// <summary>按当前选择显示/隐藏 WiFi 地址那一行，并更新说明。</summary>
+    private void UpdateLinkModeUi()
+    {
+        if (LinkModeCombo is null || WifiBox is null) return;
+
+        string mode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
+        bool wifiUsed = mode is "auto" or "wifi";
+
+        // 只有 WiFi 可能用到地址；纯 USB 模式把这一块收起来，
+        // 免得用户以为"这里要填什么"。
+        WifiBox.Visibility = wifiUsed ? Visibility.Visible : Visibility.Collapsed;
+        UpdateLocalIpHint();
+        if (LinkModeHint is null) return;
+
+        LinkModeHint.Text = mode switch
+        {
+            "usb" => "只用 USB：平板必须插在这台机器上，WiFi 不参与。带宽稳定、延迟最低（USB 2.0 也够 1080p）。",
+            "wifi" => "只用 WiFi：平板上**不需要** USB 调试，只要和这台机器在同一个局域网。路由器开了「客户端隔离」时需要在下面手填平板 IP。",
+            _ => "自动：插着 USB 就用 USB（延迟最低）；拔掉线后自动切到 WiFi，画面不会断。",
+        };
+
+        UpdateOverviewUi();
+    }
+
+    /// <summary>
+    /// 显示本机局域网 IP —— 平板端「手动连接」要填的就是它。
+    ///
+    /// 只列私网地址、排除虚拟网卡（VPN/WSL/蓝牙），
+    /// 否则用户会拿着 169.254.x.x 或 WSL 的 172.x 去填，白试半天。
+    /// </summary>
+    private void UpdateLocalIpHint()
+    {
+        if (LocalIpHint is null) return;
+
+        try
+        {
+            var ips = ScreenLink.Windows.Core.Transport.LanDiscovery.LocalAddresses();
+            int port = ScreenLink.Windows.Core.Configuration.OptionsStore.Load().WifiPort;
+            if (port <= 0) port = 5000;
+
+            LocalIpHint.Text = ips.Count == 0
+                ? "本机没有局域网地址（WiFi/网线没连？）—— 平板端无法手动连接。"
+                : $"平板端「手动连接」填：{string.Join(" 或 ", ips)}（端口 {port}）。" +
+                  $"Windows 已在该端口等待平板连入。";
+        }
+        catch
+        {
+            LocalIpHint.Text = "";
+        }
+    }
+
+    private void OnLinkModeChanged(object sender, SelectionChangedEventArgs e)    {
+        if (!_uiReady) { UpdateLinkModeUi(); return; }
+        UpdateLinkModeUi();
+        ScheduleSave("连接方式");
+    }
+
+    private void OnWifiHostChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+        ScheduleSave("平板地址");
+        _ = VerifyWifiHostAsync();
+    }
+
+    /// <summary>点「自动发现」：广播扫一遍局域网，把找到的平板填进地址框。</summary>
+    private async void OnDetectTablet(object sender, RoutedEventArgs e)
+    {
+        if (WifiDetectButton is null) return;
+
+        string what = "正在发现平板…";
+        WifiDetectButton.IsEnabled = false;
+        WifiDetectButton.Content = "查找中…";
+        if (WifiHint is not null) WifiHint.Text = what;
+
+        try
+        {
+            var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+            var found = await ScreenLink.Windows.Core.Transport.LanDiscovery.DiscoverAsync(
+                options.DiscoveryPort > 0 ? options.DiscoveryPort : 5001,
+                options.DiscoveryTimeoutMs > 0 ? options.DiscoveryTimeoutMs : 3000,
+                null);
+
+            if (found is null)
+            {
+                if (WifiHint is not null)
+                    WifiHint.Text = "没找到平板。确认平板上屏幕开着、和这台机器连的是同一个 WiFi，" +
+                                    "或者直接在地址框里填平板上的 IP。";
+            }
+            else
+            {
+                if (WifiHostBox is not null) WifiHostBox.Text = found.Address;
+                if (WifiHint is not null)
+                    WifiHint.Text = $"找到 {found.Name}（{found.Address}）—— 已填入地址。";
+                AppendLog($"WiFi 发现平板: {found.Name}（{found.Address}:{(found.Port > 0 ? found.Port : 5000)}）");
+                ScheduleSave("平板地址");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (WifiHint is not null) WifiHint.Text = "发现失败: " + ex.Message;
+        }
+        finally
+        {
+            WifiDetectButton.IsEnabled = true;
+            WifiDetectButton.Content = "自动发现";
+        }
+    }
+
+    /// <summary>手填了地址后，顺手探一下端口通不通，给个立刻的反馈。</summary>
+    private async Task VerifyWifiHostAsync()
+    {
+        if (WifiHostBox is null || WifiHint is null) return;
+
+        string host = (WifiHostBox.Text ?? "").Trim();
+        if (host.Length == 0)
+        {
+            WifiHint.Text = "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）。";
+            return;
+        }
+
+        var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+        int port = options.WifiPort > 0 ? options.WifiPort : 5000;
+
+        WifiHint.Text = $"正在测试 {host}:{port} …";
+        bool ok = await ScreenLink.Windows.Core.Transport.LanDiscovery.ProbeTcpAsync(host, port, 1500);
+
+        WifiHint.Text = ok
+            ? $"{host}:{port} 可以连通 ✓"
+            : $"{host}:{port} 连不上。确认平板上 ScreenLink 正在运行（端口 {port}），" +
+              "并且这台机器和平板在同一个网段。";
+    }
+
+    /// <summary>填编码器相关的下拉框。</summary>
+    private void InitEncoderCombos()
+    {
+        if (EncoderCombo is null) return;
+
+        EncoderCombo.Items.Clear();
+        foreach (var item in EncoderOptions) EncoderCombo.Items.Add(item);
+        EncoderCombo.SelectedIndex = 0;
+
+        RateControlCombo.Items.Clear();
+        foreach (var item in RateControlOptions) RateControlCombo.Items.Add(item);
+        RateControlCombo.SelectedIndex = 0;
+
+        UpdateEncoderHint();
+    }
+
+    /// <summary>
+    /// 说明当前编码器能不能调 —— 这是**实测**结论，不是猜的。
+    ///
+    /// 微软自带的软件编码器**不实现 ICodecAPI**（实测 E_NOINTERFACE），
+    /// 所以码率控制方式、QP、GOP 在它上面**都是摆设**；
+    /// 硬件编码器（QSV/NVENC/AMF）都实现 → 那些参数才真的有用。
+    /// </summary>
+    private void UpdateEncoderHint()
+    {
+        if (EncoderHint is null || EncoderCombo is null) return;
+
+        bool hardware = (EncoderCombo.SelectedItem as ComboItem)?.Value == "hardware";
+        EncoderHint.Text = hardware
+            ? "硬件编码器支持 ICodecAPI：码率控制、QP、GOP 都能真正生效（画质更好）。没有硬件编码器时会自动退回软件。"
+            : "微软软件编码器不支持 ICodecAPI —— 码率控制/QP/GOP 设了也没用，实际码率由画面内容决定。";
+
+        // ⚠️ 选了硬件但**实际用的是软件**时，必须说出来 ——
+        //    硬件编码器初始化失败会静默退回软件，用户只看"编码器"名字
+        //    根本发现不了自己选的硬件没生效（码率/QP/GOP 全都成了摆设）。
+        if (hardware && _lastEncoderWasSoftware && _lastEncoderName.Length > 0)
+        {
+            EncoderHint.Text =
+                $"⚠ 你选了硬件编码，但本机硬件编码器用不了（已退回软件：{_lastEncoderName}）。" +
+                "硬件编码器的码率控制/QP/GOP 只有在硬件编码器真正生效时才有意义。";
+        }
+
+        UpdateOverviewUi();
+    }
+
+    /// <summary>记住"实际用的编码器"，好在下一次刷新提示时判断"选了硬件却用不上"。</summary>
+    private string _lastEncoderName = "";
+    private bool _lastEncoderWasSoftware;
+
+    /// <summary>把编码器名字和"是不是硬件"拼成显示文本。</summary>
+    private string FormatEncoderName(string name, bool isHardware)
+    {
+        _lastEncoderName = name;
+        _lastEncoderWasSoftware = !isHardware;
+        return isHardware ? $"{name}（硬件）" : $"{name}（软件）";
+    }
+
+    private void OnEncoderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady) return;
+        UpdateEncoderHint();
+        ScheduleSave("编码器");
+    }
+
+    private void OnRateControlChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady) return;
+        UpdateOverviewUi();
+        ScheduleSave("码率控制方式");
+    }
+
+    /// <summary>平板端改了触摸回传开关，同步更新 Windows 端界面（以平板端为准）。</summary>
+    private void OnTouchReturnChangedFromTablet(bool enabled)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (TouchCheck.IsChecked != enabled)
+            {
+                TouchCheck.IsChecked = enabled;
+                AppendLog(enabled ? "平板端已开启触摸回传" : "平板端已关闭触摸回传");
+            }
+        });
+    }
+
+    // ---------- 自动连接 ----------
+
+    /// <summary>
+    /// 启动自动连接：持续检测 USB 设备，插上即自动投屏，拔掉自动断开并等待重连。
+    /// </summary>
+    private void StartAutoConnect()
+    {
+        if (_runner is not null || _adb is null)
+        {
+            if (_adb is null) AppendLog("错误: 未找到 adb.exe，无法建立 USB 隧道。");
+            return;
+        }
+
+        CaptureTarget? target = BuildTarget();
+        if (target is null) return;
+
+        // 链路配置以**磁盘上的配置文件**为准 —— 设置窗口和代理读的是同一个文件，
+        // 用户在这里改了「连接方式」，代理每 10 秒重读后自动生效。
+        var linkOpts = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+
+        _runner = new LinkSessionRunner(_adb)
+        {
+            Target = target,
+            Fps = (int)Math.Round(FpsSlider.Value),
+            Bitrate = (int)Math.Round(BitrateSlider.Value) * 1_000_000,
+            TouchReturn = TouchCheck.IsChecked == true,
+            MaxWidth = SelectedMaxWidth(),
+            MaxHeight = SelectedMaxHeight(),
+            LinkMode = linkOpts.LinkMode,
+            WifiHost = linkOpts.WifiHost,
+            WifiPort = linkOpts.WifiPort,
+            DiscoveryPort = linkOpts.DiscoveryPort,
+            DiscoveryTimeoutMs = linkOpts.DiscoveryTimeoutMs,
+            AndroidPackage = linkOpts.AndroidPackage,
+            AndroidActivity = linkOpts.AndroidActivity,
+        };
+        _runner.Log += AppendLog;
+        _runner.StateChanged += OnStateChanged;
+        _runner.StatsReceived += OnStats;
+        _runner.TouchReturnChanged += OnTouchReturnChangedFromTablet;
+
+        ToggleButton.Content = "停止自动连接";
+        StatusText.Text = "等待设备…";
+        _runner.Start();
+    }
+
+    /// <summary>停止自动连接（断开当前会话，不再自动重连）。</summary>
+    private async Task StopAutoConnectAsync()
+    {
+        if (_runner is null) return;
+
+        LinkSessionRunner runner = _runner;
+        _runner = null;
+
+        await runner.StopAsync();
+        await runner.DisposeAsync();
+
+        ToggleButton.Content = "开始自动连接";
+        StatusText.Text = "未连接";
+        SessionText.Text = "—";
+    }
+
+    private async void OnToggle(object sender, RoutedEventArgs e)
+    {
+        // ─────────────────────────────────────────────────────────────
+        // 主按钮现在只是「服务状态的引导」，推流一律由服务 + Agent 负责。
+        // 旧实现会让界面自己推流（StartAutoConnect），那在服务模式下会和
+        // Agent 抢同一个 USB 隧道 / 5000 端口；而且服务没装时也不该偷偷
+        // 降级成「关掉窗口就断」的临时推流。
+        // ─────────────────────────────────────────────────────────────
+        if (!ServiceInstaller.IsInstalled())
+        {
+            AppendLog("服务还没安装，先安装服务");
+            ShowServiceSetup();
+            return;
+        }
+
+        if (!ServiceRunning())
+        {
+            AppendLog("服务已安装但没在运行 —— 请在托盘图标右键 →「启动服务」");
+            RefreshServiceDependentUi();
+            return;
+        }
+
+        AppendLog("投屏由后台服务负责，本窗口只当控制面板。\n" +
+                  "要改连接方式 / 画质，直接在本窗口改（服务每 10 秒重读配置）。");
+        RefreshServiceDependentUi();
+    }
+
+    private CaptureTarget? BuildTarget()
+    {
+        if (!_uiReady) return null;
+
+        if (RbWholeScreen.IsChecked == true)
+        {
+            var t = CaptureTarget.VirtualScreen();
+            return t;
+        }
+
+        if (RbWindow.IsChecked == true)
+        {
+            if (WindowList.SelectedItem is not WindowItem item)
+            {
+                AppendLog("请先选择一个窗口。");
+                return null;
+            }
+            WindowInfo info = item.Info;
+            return new CaptureTarget
+            {
+                Kind = SourceKind.Window,
+                WindowHandle = info.Handle,
+                Title = info.Title,
+                X = info.Left,
+                Y = info.Top,
+                Width = info.Width,
+                Height = info.Height,
+            };
+        }
+
+        // 自定义区域
+        if (!int.TryParse(RegionX.Text, out int x) || !int.TryParse(RegionY.Text, out int y) ||
+            !int.TryParse(RegionW.Text, out int w) || !int.TryParse(RegionH.Text, out int h) ||
+            w <= 0 || h <= 0)
+        {
+            AppendLog("自定义区域参数无效。");
+            return null;
+        }
+
+        return new CaptureTarget
+        {
+            Kind = SourceKind.Region,
+            X = x,
+            Y = y,
+            Width = w,
+            Height = h,
+            Title = $"区域 {x},{y} {w}×{h}",
+        };
+    }
+
+    private void OnStateChanged(ScreenLink.Windows.Core.Transport.LinkState state)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            bool connected = state == ScreenLink.Windows.Core.Transport.LinkState.Connected;
+            bool connecting = state == ScreenLink.Windows.Core.Transport.LinkState.Connecting;
+
+            string text = state switch
+            {
+                ScreenLink.Windows.Core.Transport.LinkState.Connected => "已连接",
+                ScreenLink.Windows.Core.Transport.LinkState.Connecting => "连接中…",
+                _ => "等待设备…",
+            };
+            StatusText.Text = text;
+            StatusText.Foreground = connected
+                ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x5A, 0xD1, 0x7E))
+                : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7F, 0xB2, 0xF0));
+
+            SetStatusPill(text, connected ? StatusKind.Ok : connecting ? StatusKind.Busy : StatusKind.Idle);
+        });
+    }
+
+    /// <summary>顶栏状态胶囊的三种状态。</summary>
+    private enum StatusKind { Idle, Busy, Ok, Service }
+
+    /// <summary>
+    /// 设置顶栏状态胶囊的文字和颜色 —— 一眼就要能看出"现在是什么状态"。
+    /// </summary>
+    private void SetStatusPill(string text, StatusKind kind)
+    {
+        if (StatusPill is null || StatusDot is null || StatusPillText is null) return;
+
+        StatusPillText.Text = text;
+
+        (int bgR, int bgG, int bgB, int bdR, int bdG, int bdB,
+         int dotR, int dotG, int dotB, int fgR, int fgG, int fgB) = kind switch
+        {
+            StatusKind.Ok => (0x14, 0x2A, 0x1E, 0x2C, 0x5A, 0x3C, 0x5A, 0xD1, 0x7E, 0x8B, 0xE6, 0xA8),
+            StatusKind.Busy => (0x14, 0x22, 0x33, 0x2A, 0x44, 0x63, 0x7F, 0xB2, 0xF0, 0xA8, 0xCB, 0xF5),
+            // ⚠️ 圆点用**绿色**（和 Ok 同一个色）：服务在运行就是一切正常，
+            //    原来用灰蓝 (0x9A,0xA6,0xC4)，看着像"没在跑 / 状态不明"。
+            //    底色/边框/文字仍保持灰蓝调 —— 用来和「已连接」区分开
+            //    （那个是整颗胶囊都变绿，表示链路真的通了）。
+            StatusKind.Service => (0x1A, 0x1F, 0x2B, 0x39, 0x40, 0x57, 0x5A, 0xD1, 0x7E, 0xC6, 0xD2, 0xE6),
+            _ => (0x22, 0x26, 0x2E, 0x34, 0x3A, 0x45, 0x79, 0x80, 0x8E, 0xC3, 0xC9, 0xD4),
+        };
+
+        StatusPill.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb((byte)bgR, (byte)bgG, (byte)bgB));
+        StatusPill.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb((byte)bdR, (byte)bdG, (byte)bdB));
+        StatusDot.Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb((byte)dotR, (byte)dotG, (byte)dotB));
+        StatusPillText.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb((byte)fgR, (byte)fgG, (byte)fgB));
+    }
+
+    private void OnStats(int fps, float decodeMs)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            PeerText.Text = $"{fps} fps";
+            if (_runner is not null)
+            {
+                var size = _runner.VideoSize;
+                ResolutionText.Text = size.Width > 0 ? $"{size.Width} × {size.Height}" : "—";
+                EncoderText.Text = FormatEncoderName(_runner.EncoderName, _runner.EncoderIsHardware);
+
+                string name = _runner.TabletDisplayName;
+                if (name.Length > 0)
+                {
+                    PeerNameText.Text = name;
+                    if (!name.Equals(DeviceText.Text, StringComparison.Ordinal))
+                        DeviceText.Text = name;
+                }
+            }
+        });
+    }
+
+    // ---------- 日志 ----------
+
+    /// <summary>把日志全部复制到剪贴板（方便贴到聊天/工单里）。</summary>
+    private void OnCopyLog(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(LogText.Text)) return;
+            System.Windows.Clipboard.SetText(LogText.Text);
+            AppendLog("日志已复制到剪贴板");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("复制日志失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>清空日志显示区（只清屏幕上的，文件里的日志不动）。</summary>
+    private void OnClearLog(object sender, RoutedEventArgs e)
+    {
+        _log.Clear();
+        LogText.Inlines.Clear();
+    }
+
+    private void AppendLog(string message)
+    {
+        string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+
+        // 已经在 UI 线程就直接写；不在就投递过去。
+        // 原来的 Dispatcher.Invoke 是同步的 —— 从后台线程调用时会**阻塞那个线程**
+        // 等 UI 线程处理完，而 UI 线程此刻可能正被日志重排卡住 → 越堵越慢。
+        if (Dispatcher.CheckAccess()) AddLogLine(line);
+        else Dispatcher.BeginInvoke(new Action(() => AddLogLine(line)));
+    }
+
+    // ------------------------------------------------------------------
+    // 「书」：多页 + 翻页动画
+    // ------------------------------------------------------------------
+    //
+    // 左侧是一本**书**，每页放一组设置。默认翻到第 1 页（当前配置总览），
+    // 点顶栏的「设置」才翻到设置页。
+    //
+    // 翻页怎么做：给每页套一个 **RotateTransform3D（绕 Y 轴）**，
+    // 配合 RenderTransformOrigin="0,0.5"（支点在左边缘中间 = 书脊）。
+    // 绕 Y 轴转 = 纸面在竖直方向上侧过去，正��像翻一页纸；
+    // 绕 Z 轴（普通 RotateTransform）只会像转门。
+    //
+    // WPF 的 2D 元素可以直接用 3D 变换渲染（Transform3DGroup 里放
+    // RotateTransform3D），系统自带透视投影 —— 不用自己搭 Viewport3D，
+    // 也就不会踩"ScrollViewer 塞进 3D 里滚动条/命中测试全乱"的坑。
+    //
+    // ⚠️ 别往 Transform3DGroup 里塞 PerspectiveTransform：
+    //    ProjectionTransform 在组里有严格的子元素顺序要求，
+    //    放错位置会抛 InvalidOperationException —— 启动即崩。
+    //    只放 RotateTransform3D 就好，透视是自动的。
+    //
+    private static readonly string[] BookPageTitles =
+    {
+        "当前配置", "连接方式", "采集源", "画质", "更多设置",
+    };
+
+    /// <summary>当前停在第几页（0 = 当前配置总览）。</summary>
+    private int _bookPage = -1;
+
+    /// <summary>翻页动画是否正在跑（跑的时候不接受新的翻页请求）。</summary>
+    private bool _bookAnimating;
+
+    /// <summary>每页的横向缩放（1 = 摊平，0 = 收到书脊里）。</summary>
+    private readonly ScaleTransform?[] _bookScales = new ScaleTransform?[5];
+
+    /// <summary>每页翻动时的小角度倾斜（让纸看起来是"立起来"的，不是被压扁）。</summary>
+    private readonly RotateTransform?[] _bookTilts = new RotateTransform?[5];
+
+    /// <summary>每页对应的 Grid。</summary>
+    private FrameworkElement? BookPageElement(int index) => index switch
+    {
+        0 => BookPage0,
+        1 => BookPage1,
+        2 => BookPage2,
+        3 => BookPage3,
+        4 => BookPage4,
+        _ => null,
+    };
+
+    /// <summary>建页签（书底部的页码条）和每页的变换。</summary>
+    private void InitBook()
+    {
+        // 每页挂一组变换：横向缩放（纸收进书脊）+ 小角度倾斜（纸立起来）。
+        //
+        // ⚠️ 为什么不用真的 3D（RotateTransform3D + Viewport3D）：
+        //    1) UIElement.RenderTransform 只吃 2D 的 Transform，
+        //       Transform3D 是另一套继承链，塞不进去；
+        //    2) 真 3D 得把控件塞进 Viewport3D/ContentVisual3D，
+        //       那样**点击全废**（ContentVisual3D 不参与命中测试）——
+        //       设置页里的下拉框、复选框就全点不动了。
+        //    所以用 2D 的"收窄 + 微倾 + 淡入淡出"来模拟，
+        //    视觉上同样是纸被翻过去，且交互一点不受影响。
+        //
+        // 支点：RenderTransformOrigin="0,0.5"（XAML 里设的）= 左侧书脊。
+        //       缩小时纸是往书脊里收的，不是往中间压。
+        for (int i = 0; i < 5; i++)
+        {
+            var page = BookPageElement(i);
+            if (page is null) continue;
+
+            var scale = new ScaleTransform(1, 1);
+            var tilt = new RotateTransform(0);
+            var group = new TransformGroup();
+            group.Children.Add(scale);
+            group.Children.Add(tilt);
+            page.RenderTransform = group;
+
+            _bookScales[i] = scale;
+            _bookTilts[i] = tilt;
+        }
+
+        // 页签
+        if (BookTabBar is null) return;
+        BookTabBar.Children.Clear();
+        for (int i = 0; i < BookPageTitles.Length; i++)
+        {
+            int index = i;
+            var btn = new System.Windows.Controls.Button
+            {
+                Content = BookPageTitles[i],
+                Margin = new Thickness(0, 0, 6, 0),
+                Padding = new Thickness(11, 5, 11, 5),
+                FontSize = 11.5,
+                Tag = index,
+            };
+            btn.Click += (_, _) => FlipToBookPage(index);
+            BookTabBar.Children.Add(btn);
+        }
+    }
+
+    /// <summary>翻到指定页（带动画）。</summary>
+    private void FlipToBookPage(int index)
+    {
+        if (_bookAnimating) return;
+        if (index < 0 || index >= BookPageTitles.Length) return;
+
+        var target = BookPageElement(index);
+        if (target is null) return;
+
+        // 已经在这一页了 → 什么都不做（否则会闪一下）
+        if (_bookPage == index) return;
+
+        var from = _bookPage;
+        _bookPage = index;
+        _bookAnimating = true;
+
+        var fromEl = from >= 0 ? BookPageElement(from) : null;
+        var fromScale = from >= 0 ? _bookScales[from] : null;
+        var fromTilt = from >= 0 ? _bookTilts[from] : null;
+        var toScale = _bookScales[index];
+        var toTilt = _bookTilts[index];
+
+        // 翻起来的那页要画在**上面**，否则会被新页盖住，看不到"翻"的动作
+        if (fromEl is not null && BookPages is not null)
+        {
+            BookPages.Children.Remove(fromEl);
+            BookPages.Children.Add(fromEl);
+        }
+
+        target.Visibility = Visibility.Visible;
+        target.IsHitTestVisible = true;
+
+        var dur = TimeSpan.FromMilliseconds(340);
+        var ease = new System.Windows.Media.Animation.CubicEase
+        {
+            EasingMode = System.Windows.Media.Animation.EasingMode.EaseInOut,
+        };
+
+        var sb = new System.Windows.Media.Animation.Storyboard();
+
+        // 旧页：横向收进书脊（1 → 0）+ 微微立起来（0° → -7°），后半程淡出。
+        if (fromScale is not null)
+        {
+            var a = new System.Windows.Media.Animation.DoubleAnimation(1, 0, dur) { EasingFunction = ease };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, fromScale);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(ScaleTransform.ScaleXProperty));
+            sb.Children.Add(a);
+        }
+        if (fromTilt is not null)
+        {
+            var a = new System.Windows.Media.Animation.DoubleAnimation(0, -7, dur) { EasingFunction = ease };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, fromTilt);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(RotateTransform.AngleProperty));
+            sb.Children.Add(a);
+        }
+        if (fromEl is not null)
+        {
+            // 淡出放在后半程：前一段保持不透明，才看得出"整页纸在收"
+            var a = new System.Windows.Media.Animation.DoubleAnimation(1, 0, dur)
+            {
+                BeginTime = TimeSpan.FromMilliseconds(dur.TotalMilliseconds * 0.45),
+            };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, fromEl);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(UIElement.OpacityProperty));
+            sb.Children.Add(a);
+        }
+
+        // 新页：从书脊里展开（0 → 1）+ 淡入，起点比旧页晚一点
+        // （先看到旧页收起来，再看到新页摊开 —— 这才是"翻"，不是"闪"）。
+        if (toScale is not null)
+        {
+            toScale.ScaleX = 0;
+            var a = new System.Windows.Media.Animation.DoubleAnimation(0, 1, dur)
+            {
+                EasingFunction = ease,
+                BeginTime = TimeSpan.FromMilliseconds(dur.TotalMilliseconds * 0.3),
+            };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, toScale);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(ScaleTransform.ScaleXProperty));
+            sb.Children.Add(a);
+        }
+        if (toTilt is not null)
+        {
+            toTilt.Angle = 5;
+            var a = new System.Windows.Media.Animation.DoubleAnimation(5, 0, dur)
+            {
+                EasingFunction = ease,
+                BeginTime = TimeSpan.FromMilliseconds(dur.TotalMilliseconds * 0.3),
+            };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, toTilt);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(RotateTransform.AngleProperty));
+            sb.Children.Add(a);
+        }
+        {
+            var a = new System.Windows.Media.Animation.DoubleAnimation(0, 1, dur)
+            {
+                BeginTime = TimeSpan.FromMilliseconds(dur.TotalMilliseconds * 0.3),
+            };
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, target);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(UIElement.OpacityProperty));
+            sb.Children.Add(a);
+        }
+
+        // 书脊阴影：翻页时压一条影在装订线上，像纸的投影
+        if (BookShadow is not null)
+        {
+            var a = new System.Windows.Media.Animation.DoubleAnimation(0.9, 0, dur);
+            System.Windows.Media.Animation.Storyboard.SetTarget(a, BookShadow);
+            System.Windows.Media.Animation.Storyboard.SetTargetProperty(
+                a, new System.Windows.PropertyPath(UIElement.OpacityProperty));
+            sb.Children.Add(a);
+        }
+
+        sb.Completed += (_, _) =>
+        {
+            // 旧页收起来（还留着的话会盖住新页的点击）
+            if (fromEl is not null)
+            {
+                fromEl.Opacity = 0;
+                fromEl.IsHitTestVisible = false;
+                fromEl.Visibility = Visibility.Collapsed;
+            }
+            if (fromScale is not null) fromScale.ScaleX = 1;
+            if (fromTilt is not null) fromTilt.Angle = 0;
+
+            target.Opacity = 1;
+            target.IsHitTestVisible = true;
+            if (toScale is not null) toScale.ScaleX = 1;
+            if (toTilt is not null) toTilt.Angle = 0;
+            if (BookShadow is not null) BookShadow.Opacity = 0;
+
+            _bookAnimating = false;
+            UpdateBookTabHighlight();
+        };
+
+        sb.Begin(this, isControllable: true);
+
+        UpdateBookTabHighlight();
+    }
+
+    /// <summary>直接切到某页，不播动画（启动时用）。</summary>
+    private void ShowBookPageImmediate(int index)
+    {
+        _bookPage = index;
+        for (int i = 0; i < 5; i++)
+        {
+            var page = BookPageElement(i);
+            if (page is null) continue;
+            bool active = i == index;
+            page.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            page.Opacity = active ? 1 : 0;
+            page.IsHitTestVisible = active;
+            var scale = _bookScales[i];
+            if (scale is not null) scale.ScaleX = 1;
+            var tilt = _bookTilts[i];
+            if (tilt is not null) tilt.Angle = 0;
+        }
+        if (BookShadow is not null) BookShadow.Opacity = 0;
+        UpdateBookTabHighlight();
+    }
+
+    /// <summary>页签高亮：当前页用亮色，其余用暗色。</summary>
+    private void UpdateBookTabHighlight()
+    {
+        if (BookTabBar is null) return;
+        foreach (var child in BookTabBar.Children)
+        {
+            if (child is not System.Windows.Controls.Button btn) continue;
+            int index = btn.Tag is int i ? i : -1;
+            bool active = index == _bookPage;
+            btn.Background = active
+                ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2F, 0x7A, 0xD6))
+                : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x26, 0x2A, 0x31));
+            btn.Foreground = active ? System.Windows.Media.Brushes.White
+                                    : new System.Windows.Media.SolidColorBrush(
+                                        System.Windows.Media.Color.FromRgb(0x9A, 0xA1, 0xAE));
+            btn.BorderBrush = active ? new System.Windows.Media.SolidColorBrush(
+                                           System.Windows.Media.Color.FromRgb(0x2F, 0x7A, 0xD6))
+                                     : new System.Windows.Media.SolidColorBrush(
+                                           System.Windows.Media.Color.FromRgb(0x31, 0x36, 0x3F));
+        }
+
+        // 顶栏按钮也跟着变：总览页显示「设置」，设置页显示「返回概览」
+        if (SettingsToggle is null) return;
+        bool onOverview = _bookPage == 0;
+        SettingsToggle.Content = onOverview ? "设置" : "返回概览";
+        SettingsToggle.ToolTip = onOverview ? "翻到「设置」页" : "回到「当前配置」总览";
+    }
+
+    /// <summary>顶栏「设置」按钮：在"当前配置"和"设置"之间来回翻。</summary>
+    private void OnToggleSettingsPage(object sender, RoutedEventArgs e)
+    {
+        // 第 0 页是总览；其余都是设置页。
+        // 在总览 → 跳到第一个设置页；在设置 → 回总览。
+        FlipToBookPage(_bookPage == 0 ? 1 : 0);
+    }
+
+    /// <summary>总览页里的「去设置」按钮。</summary>
+    private void OnOpenSettings(object sender, RoutedEventArgs e) => FlipToBookPage(1);
+
+    /// <summary>顶栏「关于」按钮：项目介绍 / 作者 / 联系方式 / 捐赠。</summary>
+    private void OnAbout(object sender, RoutedEventArgs e)
+    {
+        // Owner = this：模态挂在主窗口上，关掉它之前主窗口点不动
+        var win = new AboutWindow { Owner = this };
+        win.ShowDialog();
+    }
+
+    /// <summary>顶栏「帮助」按钮：怎么开始 / 各设置项含义 / 常见问题。</summary>
+    private void OnHelp(object sender, RoutedEventArgs e)
+    {
+        var win = new HelpWindow { Owner = this };
+        win.ShowDialog();
+    }
+
+    /// <summary>页码条：上一页。</summary>
+    private void OnBookPrev(object sender, RoutedEventArgs e) => FlipToBookPage(Math.Max(0, _bookPage - 1));
+
+    /// <summary>页码条：下一页。</summary>
+    private void OnBookNext(object sender, RoutedEventArgs e) =>
+        FlipToBookPage(Math.Min(BookPageTitles.Length - 1, _bookPage + 1));
+
+    // ------------------------------------------------------------------
+    // 当前配置总览（第 1 页）
+    // ------------------------------------------------------------------
+    //
+    // 这一页是**只读**的当前配置快照 —— 用户打开窗口第一眼看到的东西。
+    // 数据直接从界面控件上取（控件才是用户刚改过的那份），
+    // 所以改了设置翻回来看，数字一定是最新的。
+    //
+    private void UpdateOverviewUi()
+    {
+        if (OvSource is null) return;
+
+        // ---- 投的是什么 ----
+        string source = "整个桌面";
+        string sourceDetail = "所有显示器拼成一张大图";
+        if (RbWindow.IsChecked == true)
+        {
+            var w = WindowList.SelectedItem as WindowItem;
+            source = w is null ? "某个窗口" : $"窗口 · {w.Info.Title}";
+            sourceDetail = w is null ? "（还没选具体窗口）" : $"{w.Info.ProcessName} · {w.Info.Width}×{w.Info.Height}";
+        }
+        else if (RbRegion.IsChecked == true)
+        {
+            source = "自定义区域";
+            sourceDetail = $"{RegionW.Text} × {RegionH.Text}（起点 {RegionX.Text}, {RegionY.Text}）";
+        }
+        else if (RbDisplay.IsChecked == true)
+        {
+            var d = DisplayCombo.SelectedItem as DisplayChoice;
+            source = d is null ? "某块显示器" : d.Display;
+            sourceDetail = d is null ? "" : d.Detail;
+        }
+        SetText(OvSource, source);
+        SetText(OvSourceDetail, sourceDetail);
+
+        // ---- 四个关键数字 ----
+        int mw = SelectedMaxWidth(), mh = SelectedMaxHeight();
+        SetText(OvMaxRes, (mw <= 0 || mh <= 0) ? "不限制" : $"{mw} × {mh}");
+        SetText(OvFps, FpsText?.Text ?? "—");
+        SetText(OvBitrate, BitrateText?.Text ?? "—");
+
+        var encItem = EncoderCombo.SelectedItem as ComboItem;
+        SetText(OvEncoder, encItem?.Label ?? "—");
+
+        // ---- 明细 ----
+        var linkItem = LinkModeCombo.SelectedItem as ComboItem;
+        SetText(OvLinkMode, linkItem is null ? "—" : ShortLinkMode(linkItem.Value));
+
+        SetText(OvPreset, PresetCombo.SelectedItem as string ?? "—");
+
+        var rcItem = RateControlCombo.SelectedItem as ComboItem;
+        SetText(OvRateControl, rcItem?.Label ?? "—");
+
+        SetText(OvTouch, TouchCheck.IsChecked == true ? "开（平板可点 Windows）" : "关（只能看）");
+
+        string host = (WifiHostBox.Text ?? "").Trim();
+        SetText(OvWifiHost, host.Length == 0 ? "自动发现" : host);
+
+        // 物理屏模式：下拉框选中项（"不接管"就显示不接管）
+        var dm = DisplayModeCombo.SelectedItem as string;
+        SetText(OvDisplayMode, string.IsNullOrEmpty(dm) || dm == NoDisplayModeLabel ? "不接管（跟随系统）" : dm);
+
+        // 窗口标题（只有投窗口时才有意义）
+        var wi = WindowList.SelectedItem as WindowItem;
+        SetText(OvWindowTitle, wi is null ? "—" : wi.Info.Title);
+    }
+
+    /// <summary>连接方式的短名（总览页空间小，长名塞不下）。</summary>
+    private static string ShortLinkMode(string value) => value switch
+    {
+        "usb" => "只用 USB 线",
+        "wifi" => "只用 WiFi",
+        _ => "自动（USB 优先）",
+    };
+
+    // ------------------------------------------------------------------
+    // 日志区折叠
+    // ------------------------------------------------------------------
+    //
+    // 默认折叠：标题栏上直接显示**最后一条日志**，
+    // 这样一眼就知道"刚才发生了什么"，又不用为它让出 190px 的高度。
+    //
+    private bool _logExpanded;
+
+    private void OnToggleLog(object sender, RoutedEventArgs e)
+    {
+        _logExpanded = !_logExpanded;
+        ApplyLogCollapsed();
+    }
+
+    /// <summary>应用日志区的折叠状态。</summary>
+    private void ApplyLogCollapsed()
+    {
+        bool expanded = _logExpanded;
+
+        LogContent.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        LogContentRow.Height = expanded ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        LogRow.Height = expanded ? new GridLength(190) : GridLength.Auto;
+        LogRow.MinHeight = expanded ? 70 : 0;
+
+        // 折叠了就没有分隔条可拖
+        LogSplitter.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        LogSplitterRow.Height = expanded ? new GridLength(6) : new GridLength(0);
+
+        LogToggle.Content = expanded ? "▾" : "▸";
+        LogToggle.ToolTip = expanded ? "折叠日志区" : "展开日志区";
+
+        // 折叠时把"自动滚动/复制/清空"收起来，只留标题 + 最后一条
+        LogAutoScrollCheck.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>更新折叠状态下显示的"最后一条日志"。</summary>
+    private void UpdateLogLastLine()
+    {
+        if (LogLastLine is null) return;
+        string last = _log.Count > 0 ? _log[^1] : "（暂无日志）";
+        SetText(LogLastLine, _logExpanded ? "" : last);
+    }
+
+    /// <summary>
+    /// 往日志区加一行。
+    ///
+    /// ⚠️ 这里**不能**每次都 `LogText.Text = string.Join("\n", _log)`：
+    ///    那是把整块文本重建一遍，配合 TextWrapping="Wrap" 会触发
+    ///    整个 TextBlock 的重新排版 —— 300 行带换行的文本，拖一次滑块
+    ///    就能触发几十次全量重排，UI 线程直接被压死。
+    ///
+    /// 改成往 Inlines 里**增量追加**一个 Run，只在超上限时从头部摘掉。
+    /// </summary>
+    private void AddLogLine(string line)
+    {
+        _log.Add(line);
+
+        const int MaxLines = 400;
+        while (_log.Count > MaxLines) _log.RemoveAt(0);
+
+        LogText.Inlines.Add(new System.Windows.Documents.Run(line + "\n"));
+
+        // 屏幕上的行数超了就整体重画一次（每 400 行才发生一次，开销可以忽略）
+        if (LogText.Inlines.Count > MaxLines)
+        {
+            LogText.Inlines.Clear();
+            foreach (string l in _log) LogText.Inlines.Add(new System.Windows.Documents.Run(l + "\n"));
+        }
+
+        if (LogAutoScrollCheck.IsChecked == true) LogScroll.ScrollToEnd();
+
+        UpdateLogLastLine();
+    }
+
+    /// <summary>
+    /// 把**服务/代理的日志**读进日志区。
+    ///
+    /// 场景：用户从托盘图标双击打开这个窗口，想看"到底发生了什么" ——
+    /// 代理的日志才是真正有内容的地方（采集、编码、推流统计都在那儿），
+    /// 本窗口自己的日志只有界面操作。
+    ///
+    /// 读最近两个文件：agent-YYYYMMDD.log（代理）和 screenlink-YYYYMMDD.log（服务）。
+    /// </summary>
+    private void LoadServiceLogs()
+    {
+        try
+        {
+            string dir = LogDirectory();
+            if (!Directory.Exists(dir)) return;
+
+            var files = Directory.GetFiles(dir, "*.log")
+                .OrderByDescending(f => File.GetLastWriteTime(f))
+                .Take(2)
+                .ToList();
+            if (files.Count == 0) return;
+
+            foreach (string file in files)
+            {
+                string name = Path.GetFileName(file);
+                string[] lines;
+                try
+                {
+                    // ⚠️ 只从**文件末尾**往前读，别把整个文件读进来。
+                    //    代理日志跑一天能到几十 MB，整文件读进来既慢又占内存。
+                    lines = ReadTailLines(file, 120);
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"读取 {name} 失败: {ex.Message}");
+                    continue;
+                }
+
+                _log.Add($"──── {name}（最后 {lines.Length} 行）────");
+                _log.AddRange(lines);
+            }
+
+            // 一次性重画（这里内容是整块进来的，用 Inlines 重建比逐行加更快）
+            LogText.Inlines.Clear();
+            foreach (string l in _log) LogText.Inlines.Add(new System.Windows.Documents.Run(l + "\n"));
+
+            if (LogAutoScrollCheck.IsChecked == true) LogScroll.ScrollToEnd();
+            AppendLog("已载入服务/代理日志");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("载入日志失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 从文件**末尾**往前取最后 N 行（不把整个文件读进内存）。
+    ///
+    /// 做法：从文件尾往前一块一块读，攒够 N 行就停。
+    /// 文件是 UTF-8，中文是变长编码 —— 所以先按字节读，
+    /// 再用 StreamReader 按 UTF-8 解码（开头可能截断半个字符，忽略即可）。
+    /// </summary>
+    private static string[] ReadTailLines(string path, int maxLines)
+    {
+        const int BlockSize = 16 * 1024;
+
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length == 0) return Array.Empty<string>();
+
+        var chunks = new List<byte[]>();
+        long pos = fs.Length;
+        int totalBytes = 0;
+
+        while (pos > 0 && totalBytes < BlockSize * 64)
+        {
+            int take = (int)Math.Min(BlockSize, pos);
+            pos -= take;
+            fs.Seek(pos, SeekOrigin.Begin);
+            var buf = new byte[take];
+            fs.ReadExactly(buf, 0, take);
+            chunks.Insert(0, buf);
+            totalBytes += take;
+
+            // 粗略估计：已经读到的换行符够多就可以停了
+            int nl = 0;
+            foreach (byte b in buf) if (b == (byte)'\n') nl++;
+            if (nl >= maxLines + 20) break;
+        }
+
+        var all = new List<byte>(totalBytes);
+        foreach (var c in chunks) all.AddRange(c);
+
+        string text = System.Text.Encoding.UTF8.GetString(all.ToArray());
+        string[] lines = text.Split('\n');
+        // 最后一段可能是被截断的半行，丢掉
+        if (lines.Length > 0 && pos > 0) lines = lines.Skip(1).ToArray();
+
+        return lines.Length <= maxLines
+            ? lines
+            : lines[^maxLines..];
+    }
+}

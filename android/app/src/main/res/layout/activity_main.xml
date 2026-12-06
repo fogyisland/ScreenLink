@@ -1,0 +1,872 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!--
+    界面结构：
+    [顶部状态栏]  ← 点击可展开/折叠下方详情区（"点击隐藏连接信息"）
+    [视频容器：SurfaceView 在这里按视频宽高比 letterbox 居中]
+    [详情区]    ← 可折叠：Windows 地址 / 码率 / GOP / 源标题 / 延迟
+    [设置浮层]  ← 点齿轮按钮弹出，浮在画面之上
+
+    设置浮层是**横屏宽版**（760dp，两列），不是手机那种一长条：
+    平板横屏有 1219dp 宽，手机那种单列会把每个选项拉得很长、很难扫读。
+    两列排布跟 PC 上的设置窗口一个思路。
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootView"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FF000000"
+    android:keepScreenOn="true">
+
+    <LinearLayout
+        android:id="@+id/verticalRoot"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <!--
+            顶部区域：状态栏 + 提示条。
+
+            ⚠️ 提示条以前是**浮在画面上边**的（surfaceContainer 里 layout_gravity=top），
+               那一条红条正好压在 Windows 画面顶部 —— 白占一块地方，还挡着内容。
+               现在挪到顶栏**下面**：它在画面**之上**，不会盖住任何画面，
+               而且跟状态栏是一体的，看起来就是"顶栏的一部分"。
+        -->
+        <LinearLayout
+            android:id="@+id/topBarWrap"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#B3000000">
+
+            <!-- 顶部状态栏：点击展开/折叠详情 -->
+            <LinearLayout
+                android:id="@+id/topBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingLeft="12dp"
+                android:paddingRight="4dp"
+                android:paddingTop="6dp"
+                android:paddingBottom="6dp"
+                android:clickable="true"
+                android:focusable="true">
+
+            <TextView
+                android:id="@+id/txtStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textColor="#FF7FE9FF"
+                android:textSize="14sp"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="正在启动 ScreenLink 服务…" />
+
+            <!--
+                键盘按钮：弹出软键盘，把输入转发到 Windows。
+
+                ⚠️ 原来放在画面右下角，结果**点到 Windows 的「开始」按钮时
+                经常把键盘一起弹出来** —— 因为那个位置正好压住屏幕底部
+                （Windows 任务栏所在的区域），点两下就误触。
+                挪到顶栏后，屏幕底部干干净净，随便点都不会误触。
+            -->
+            <Button
+                android:id="@+id/btnKeyboard"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#3322AA55"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="⌨"
+                android:textColor="#FFE4E6EB"
+                android:textSize="16sp"
+                android:contentDescription="键盘" />
+
+            <!--
+                1:1 原始像素显示开关。
+
+                为什么需要它：Windows 控制台是 1920×1080，而平板是 3048×2032。
+                横屏铺满时画面被放大 1.59×，文字必然发虚 ——
+                **这不是码率问题，加多少码率都救不回来**。
+                打开这个开关就按 1:1 像素显示：绝对清晰，只是画面小一圈。
+
+                放在顶栏是为了随手可切：设置面板里那个开关太隐蔽，
+                用户看到"画面发虚"根本想不到去那里找。
+            -->
+            <Button
+                android:id="@+id/btnNativeScale"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#33AA5500"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="1:1"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp"
+                android:contentDescription="切换 1:1 原始分辨率显示" />
+
+
+            <!--
+                副屏按钮：把平板变成 Windows 的**第二块屏幕**。
+
+                放在顶栏是因为它跟「1:1」「C-A-D」一样属于随手要切的东西，
+                藏在设置面板里用户根本找不到。
+
+                点一下就切到 Windows 的副显示器（没有副屏时按钮置灰，
+                并提示"Windows 只有一块屏幕"）。
+            -->
+            <Button
+                android:id="@+id/btnSecondary"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#3355AA22"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="副屏"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp"
+                android:enabled="false"
+                android:contentDescription="切换到 Windows 副屏" />
+
+            <!--
+                Ctrl+Alt+Del 按钮：放在顶部状态栏里。
+                之前放在画面右下角，和"⌨ 键盘"按钮挤在一起 ——
+                两个都是 44dp 的小方块，平板上很难点中目标，还容易误触
+                （想敲键盘结果按到了 CAD，弹出安全注意序列）。
+                挪到顶栏后与齿轮按钮并排，互不干扰。
+            -->
+            <Button
+                android:id="@+id/btnCad"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#332288FF"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="C-A-D"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp"
+                android:contentDescription="发送 Ctrl+Alt+Del" />
+
+            <!--
+                全屏按钮：隐藏顶栏 + 底部详情栏，让画面占满整屏。
+                全屏后按**返回键**退出；画面左上角也有一个小按钮兜底
+                （平板是手势导航，返回手势不一定好找）。
+            -->
+            <Button
+                android:id="@+id/btnFullscreen"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#3344AA88"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="⛶"
+                android:textColor="#FFE4E6EB"
+                android:textSize="15sp"
+                android:contentDescription="全屏" />
+
+            <!-- 齿轮：打开设置浮层 -->
+            <ImageButton
+                android:id="@+id/btnSettings"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginLeft="4dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="设置"
+                android:padding="8dp"
+                android:src="@drawable/ic_settings" />
+            </LinearLayout>
+
+            <!--
+                提示条：在顶栏**下面**（不在画面上），所以不会挡住画面。
+                点它 = 小窗模式下退出小窗 / 否则切 1:1 原始分辨率。
+            -->
+            <TextView
+                android:id="@+id/txtHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#B0761F00"
+                android:textColor="#FFFFE8C0"
+                android:textSize="12sp"
+                android:paddingLeft="12dp"
+                android:paddingRight="12dp"
+                android:paddingTop="5dp"
+                android:paddingBottom="5dp"
+                android:visibility="gone"
+                android:clickable="true"
+                android:focusable="true" />
+        </LinearLayout>
+
+        <!-- 视频显示区域 -->
+        <FrameLayout
+            android:id="@+id/surfaceContainer"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="#FF000000">
+
+            <SurfaceView
+                android:id="@+id/videoView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center" />
+
+            <!--
+                隐藏的输入框：用来唤起软键盘并把输入（含退格）转发到 Windows。
+
+                ⚠️ 它**不能**挡触摸：屏幕底部是 Windows 任务栏的位置，
+                点「开始」按钮时如果被这个透明输入框截住，就会顺手把软键盘弹出来。
+                所以放在画面**外面**（顶部状态栏的下方、几乎看不见的地方），
+                并且明确关掉 clickable / focusable。
+            -->
+            <com.screenlink.android.ConsoleInputView
+                android:id="@+id/hiddenInput"
+                android:layout_width="1dp"
+                android:layout_height="1dp"
+                android:layout_gravity="top|start"
+                android:layout_margin="1dp"
+                android:alpha="0.02"
+                android:clickable="false"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:inputType="text"
+                android:importantForAutofill="no"
+                android:imeOptions="actionNone" />
+
+            <!-- 键盘按钮已挪到顶部状态栏（见 topBar 里的 btnKeyboard） -->
+
+            <!-- 提示条也已挪到顶栏下面（见 topBarWrap 里的 txtHint） -->
+
+            <!--
+                全屏模式下，顶栏和底部详情栏都会自动隐藏；
+                手指滑到屏幕顶部/底部时对应的一条会临时出来（见 MainActivity 的
+                handleFullscreenEdge）。退出全屏用返回键，或滑出顶栏后点「⛶」。
+            -->
+
+            <!-- 等待连接时的引导提示：连上后自动隐藏 -->
+            <LinearLayout
+                android:id="@+id/waitingHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:orientation="vertical"
+                android:gravity="center"
+                android:padding="28dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="○"
+                    android:textColor="#FF7FE9FF"
+                    android:textSize="40sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="正在等待 Windows 端连接"
+                    android:textColor="#FFE4E6EB"
+                    android:textSize="17sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="服务已就绪 · 监听 127.0.0.1:5000"
+                    android:textColor="#FF8A909E"
+                    android:textSize="12sp" />
+
+                <View
+                    android:layout_width="220dp"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="18dp"
+                    android:background="#33FFFFFF" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:text="请在电脑上启动 ScreenLink（服务或程序均可）"
+                    android:textColor="#FFB0B0B0"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="1. 平板开启「开发者选项 → USB 调试」\n2. 用 USB 连接电脑并允许调试\n3. 电脑上启动 ScreenLink 后自动投屏"
+                    android:textColor="#FF7A7F8C"
+                    android:textSize="12sp"
+                    android:lineSpacingExtra="4dp"
+                    android:gravity="center" />
+
+                <Button
+                    android:id="@+id/btnWaitingSettings"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="20dp"
+                    android:paddingLeft="22dp"
+                    android:paddingRight="22dp"
+                    android:background="#3A3D44"
+                    android:textColor="#FFE4E6EB"
+                    android:text="设置" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- 连接详情区：点击顶部栏可折叠/展开 -->
+        <LinearLayout
+            android:id="@+id/detailPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#B3000000"
+            android:paddingLeft="12dp"
+            android:paddingRight="12dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="8dp">
+
+            <TextView
+                android:id="@+id/txtInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#FFB0B0B0"
+                android:textSize="12sp"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="等待连接…" />
+
+            <TextView
+                android:id="@+id/txtDetail"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:textColor="#FF7A7F8C"
+                android:textSize="11sp"
+                android:text="设备: -" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ==================== 设置浮层（760dp 两列宽版） ==================== -->
+    <!--
+        宽度固定 **760dp** 居中：平板横屏 1219dp、手机横屏 853dp 都放得下，
+        不用按设备改宽度，也不用两套布局。
+    -->
+    <ScrollView
+        android:id="@+id/settingsPanel"
+        android:layout_width="760dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
+        android:visibility="gone"
+        android:background="#FA2A2D33"
+        android:padding="20dp"
+        android:elevation="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <!-- 标题行 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="设置"
+                    android:textColor="#FFE4E6EB"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnCloseSettings"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:background="#3A3D44"
+                    android:paddingLeft="18dp"
+                    android:paddingRight="18dp"
+                    android:text="关闭"
+                    android:textColor="#FFE4E6EB"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="14dp"
+                android:layout_marginBottom="16dp"
+                android:background="#FF3A3D44" />
+
+            <!--
+                两列容器：左列常用设置、右列低频操作，并排 50/50。
+            -->
+            <LinearLayout
+                android:id="@+id/settingsColumns"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <!-- ================= 左列：常用设置 ================= -->
+                <LinearLayout
+                    android:id="@+id/settingsColLeft"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginRight="18dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:text="连接方式" />
+
+                    <!-- 网络模式开关：默认关（USB） -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="网络模式（WiFi）" />
+
+                            <TextView
+                                android:id="@+id/tvNetworkModeDesc"
+                                style="@style/SettingsRowDesc"
+                                android:text="关：只接受 USB 线连接（默认，更安全）" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swNetworkMode"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginBottom="6dp"
+                        android:text="打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。" />
+
+                    <!-- 手动连接：平板主动连 Windows（广播被禁 / 平板不可被访问时用） -->
+                    <!-- 只在网络模式下显示：USB 模式下平板没法主动拨到 Windows -->
+                    <LinearLayout
+                        android:id="@+id/manualConnectBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:layout_marginTop="12dp"
+                        android:text="手动连接 Windows" />
+
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginBottom="6dp"
+                        android:text="路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的 IP，平板直接连过去（端口 5000）。" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"
+                        android:gravity="center_vertical">
+
+                        <EditText
+                            android:id="@+id/etWindowsIp"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:background="#FF1E2026"
+                            android:paddingLeft="10dp"
+                            android:paddingRight="10dp"
+                            android:hint="Windows 的 IP，如 192.168.31.193"
+                            android:textColor="#FFE4E6EB"
+                            android:textColorHint="#FF7A808C"
+                            android:textSize="13sp"
+                            android:inputType="text"
+                            android:maxLines="1"
+                            android:imeOptions="actionDone" />
+
+                        <Button
+                            android:id="@+id/btnConnectWindows"
+                            android:layout_width="wrap_content"
+                            android:layout_height="42dp"
+                            android:layout_marginLeft="8dp"
+                            android:background="#332288FF"
+                            android:paddingLeft="16dp"
+                            android:paddingRight="16dp"
+                            android:text="连接"
+                            android:textColor="#FFE4E6EB"
+                            android:textSize="13sp" />
+
+                        <Button
+                            android:id="@+id/btnDisconnect"
+                            android:layout_width="wrap_content"
+                            android:layout_height="42dp"
+                            android:layout_marginLeft="6dp"
+                            android:background="#33AA8833"
+                            android:paddingLeft="14dp"
+                            android:paddingRight="14dp"
+                            android:text="断开"
+                            android:textColor="#FFE4E6EB"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tvManualStatus"
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginTop="6dp"
+                        android:text="" />
+                    </LinearLayout>
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:layout_marginTop="14dp"
+                        android:text="投屏" />
+
+                    <!-- 触摸回传 -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="触摸回传" />
+
+                            <TextView
+                                style="@style/SettingsRowDesc"
+                                android:text="在平板上点击/滑动，操作 Windows 桌面" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swTouchReturn"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true" />
+                    </LinearLayout>
+
+                    <!--
+                        触摸校准。
+                        不同手机/平板的系统缩放、导航栏、挖孔屏都可能带来一点点偏差
+                        （表现为"点输入框总是差一点"），这里让用户手动微调。
+                        偏移量用**归一化坐标**表示（0.01 = 视频宽度的 1%），
+                        和 Windows 那边看到的像素偏差成正比。
+                    -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp"
+                        android:orientation="vertical">
+
+                        <TextView
+                            style="@style/SettingsRowTitle"
+                            android:text="触摸校准（点不准时微调）" />
+
+                        <TextView
+                            style="@style/SettingsRowDesc"
+                            android:id="@+id/tvCalibDesc"
+                            android:text="横向 0.0% / 纵向 0.0%" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <SeekBar
+                                android:id="@+id/seekCalibX"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1" />
+
+                            <SeekBar
+                                android:id="@+id/seekCalibY"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- 投哪个显示器（主屏 / 副屏） -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp"
+                        android:orientation="vertical">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal"
+                            android:gravity="center_vertical">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    style="@style/SettingsRowTitle"
+                                    android:text="投屏源" />
+
+                                <TextView
+                                    android:id="@+id/tvDisplayDesc"
+                                    style="@style/SettingsRowDesc"
+                                    android:text="正在获取 Windows 的显示器…" />
+                            </LinearLayout>
+
+                            <!--
+                                下拉框固定 180dp，左边的说明文字用 0dp+weight=1 吃掉剩余宽度。
+                            -->
+                            <Spinner
+                                android:id="@+id/spDisplay"
+                                android:layout_width="180dp"
+                                android:layout_height="wrap_content"
+                                android:enabled="false" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- 原始分辨率 -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="原始分辨率" />
+
+                            <TextView
+                                style="@style/SettingsRowDesc"
+                                android:text="1:1 显示不放大，文字更锐利（四周留黑边）" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swNativeScale"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
+                    <!-- 中文输入方式 -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="中文由 Windows 组合" />
+
+                            <TextView
+                                style="@style/SettingsRowDesc"
+                                android:text="只把拼音按键推给 Windows，由 Windows 自己的输入法上屏（Windows 需装中文输入法）；关掉则由平板输入法组合后直送中文" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swWindowsIme"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:layout_marginTop="14dp"
+                        android:text="交互与显示" />
+
+                    <!-- 屏幕常亮 -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:layout_marginBottom="4dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="屏幕常亮" />
+
+                            <TextView
+                                style="@style/SettingsRowDesc"
+                                android:text="投屏时保持屏幕点亮" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swKeepScreenOn"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true" />
+                    </LinearLayout>
+
+                    <!-- 显示详情 -->
+                    <LinearLayout
+                        style="@style/SettingsRow">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/SettingsRowTitle"
+                                android:text="显示连接信息" />
+
+                            <TextView
+                                style="@style/SettingsRowDesc"
+                                android:text="关闭后隐藏底部详情栏（也可点顶部栏切换）" />
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swShowDetail"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- ================= 右列：低频操作 ================= -->
+                <LinearLayout
+                    android:id="@+id/settingsColRight"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginLeft="6dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:text="系统操作" />
+
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginBottom="8dp"
+                        android:text="安全注意序列（SAS）：Windows 会把它送到物理控制台会话，锁屏时用来弹出登录/安全选项界面" />
+
+                    <Button
+                        android:id="@+id/btnCadPanel"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:background="#332288FF"
+                        android:text="发送 Ctrl+Alt+Del"
+                        android:textColor="#FFE4E6EB"
+                        android:textSize="14sp" />
+
+                    <Button
+                        android:id="@+id/btnRemoteLogon"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="6dp"
+                        android:background="#3322AA55"
+                        android:text="远程登录 Windows（输账号密码）"
+                        android:textColor="#FFE4E6EB"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:layout_marginTop="14dp"
+                        android:text="投屏会话" />
+
+                    <TextView
+                        android:id="@+id/tvSessionHint"
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginBottom="6dp"
+                        android:text="等待 Windows 端上报会话…" />
+
+                    <LinearLayout
+                        android:id="@+id/sessionList"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:layout_marginTop="14dp"
+                        android:text="退出程序" />
+
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginBottom="8dp"
+                        android:text="停止投屏服务、断开 Windows 连接并撤下常驻通知（之后可从桌面图标重新打开）" />
+
+                    <!--
+                        彻底退出程序。
+
+                        光"关闭"Activity 是不够的：服务是前台服务（START_STICKY），
+                        通知栏会一直挂着一条"正在监听"的常驻通知，
+                        而且端口 5000 还在监听 —— 看起来程序还活着。
+                        所以退出必须**同时停掉服务**。
+                    -->
+                    <Button
+                        android:id="@+id/btnExit"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:background="#33AA3333"
+                        android:text="完全退出 ScreenLink"
+                        android:textColor="#FFE4E6EB"
+                        android:textSize="14sp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="14dp"
+                        android:background="#FF3A3D44" />
+
+                    <TextView
+                        style="@style/SettingsGroupTitle"
+                        android:text="关于" />
+
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:text="ScreenLink — 把 Windows 物理控制台投到安卓平板，并支持触摸回传。" />
+
+                    <!-- 连接方式：告诉用户平板现在能被谁连上、走的是哪条路 -->
+                    <TextView
+                        android:id="@+id/tvNetworkMode"
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginTop="10dp"
+                        android:text="连接方式：正在读取…" />
+                    <TextView
+                        style="@style/SettingsRowDesc"
+                        android:layout_marginTop="8dp"
+                        android:text="提示：画面发虚多半是被放大了，点顶栏的「1:1」按原始像素显示；锁屏时点不动是 Windows 安全机制，需要虚拟 HID 驱动。" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</FrameLayout>

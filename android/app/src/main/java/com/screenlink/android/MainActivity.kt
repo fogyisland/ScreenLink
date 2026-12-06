@@ -1,0 +1,2111 @@
+package com.screenlink.android
+
+import android.Manifest
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.inputmethod.InputMethodManager
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import android.text.TextWatcher
+import com.screenlink.android.protocol.DisplayEntry
+import com.screenlink.android.protocol.InputKind
+import com.screenlink.android.protocol.MsgType
+
+import com.screenlink.android.protocol.KeyMap
+import com.screenlink.android.protocol.SessionEntry
+import com.screenlink.android.ui.ContentRect
+import com.screenlink.android.ui.LinkState
+import com.screenlink.android.ui.VideoGeometry
+
+/**
+ * 主界面：全屏显示解码后的画面，并在上下显示状态信息。
+ *
+ * - 使用 SurfaceView 作为 MediaCodec 的输出目标；
+ * - 画面按视频宽高比等比缩放并居中（letterbox），触摸坐标会反算回视频内容矩形再归一化；
+ * - 触摸事件通过 Input 消息回传给 Windows 端。
+ */
+class MainActivity : Activity(), ScreenLinkService.Listener {
+
+    private lateinit var rootView: FrameLayout
+    private lateinit var container: FrameLayout
+    private lateinit var videoView: android.view.SurfaceView
+    private lateinit var txtStatus: TextView
+    private lateinit var txtInfo: TextView
+    private lateinit var txtDetail: TextView
+
+    // 设置浮层
+    private lateinit var settingsPanel: ScrollView
+    private lateinit var swTouchReturn: Switch
+    private lateinit var swKeepScreenOn: Switch
+    private lateinit var swShowDetail: Switch
+    private lateinit var swNativeScale: Switch
+
+    /** 设置面板最下面的「连接方式」说明（IP + 端口 + 发现状态）。 */
+    private lateinit var tvNetworkMode: TextView
+
+    /** 网络模式开关（默认关 = USB）。 */
+    private lateinit var swNetworkMode: Switch
+
+    /** 网络模式开关下面的那行说明。 */
+    private lateinit var tvNetworkModeDesc: TextView
+
+    /**
+     * 「中文由 Windows 组合」开关。
+     *
+     * 开 = 平板只把拼音字母推给 Windows，由 **Windows 自己的输入法**组合候选；
+     * 关 = 平板输入法组合好再送整段中文（默认，Windows 不用装输入法）。
+     *
+     * 与 [ConsoleInputView.composeLocally] 取值**相反**。
+     */
+    private lateinit var swWindowsIme: Switch
+
+    /** 手动连接：Windows 的 IP 输入框。 */
+    private lateinit var etWindowsIp: EditText
+
+    /** 隐藏输入框（IME 桥），用来实时改 composeLocally。 */
+    private var consoleInput: ConsoleInputView? = null
+
+    /** 手动连接状态提示。 */
+    private lateinit var tvManualStatus: TextView
+
+    /** 断开 / 恢复等待 按钮（文字随状态变化）。 */
+    private lateinit var btnDisconnect: Button
+
+    /** 「手动连接 Windows」整块（只在网络模式下显示）。 */
+    private lateinit var manualConnectBox: android.view.ViewGroup
+
+    /** 顶栏的 1:1 快捷按钮（与 swNativeScale 联动）。 */
+    private lateinit var btnNativeScale: Button
+
+    /** 顶栏的「副屏」快捷按钮（Windows 有第二块屏幕时才可用）。 */
+    private lateinit var btnSecondary: Button
+
+    private lateinit var txtHint: TextView
+
+    // 全屏模式
+    private lateinit var topBarWrap: android.view.ViewGroup
+    private lateinit var detailPanel: android.view.ViewGroup
+    private lateinit var btnFullscreen: Button
+    private lateinit var btnExitFullscreen: Button
+    private var fullscreen = false
+
+    /** 全屏模式下顶栏/详情栏是否临时显示（手指滑到边缘时）。 */
+    private var topBarVisible = false
+    private var bottomBarVisible = false
+    private var chromeHideRunnable: Runnable? = null
+
+    /** 手指离屏幕上下边缘多近算「滑到边缘」（dp）。 */
+    private val edgeZonePx: Int
+        get() = (72 * resources.displayMetrics.density).toInt()
+
+    /**
+     * 「画面被放大」提示的首次出现时刻。
+     *
+     * 0 = 当前没有这条提示。用来做「只显示 10 秒就自动消失」。
+     */
+    private var upscaleHintSince = 0L
+
+    /** 上一次处理过的「已发送 Ctrl+Alt+Del」时间戳（用于只提示一次）。 */
+    private var lastCadEvent: Long = 0L
+
+    /** 1:1 原始像素显示（不放大，文字锐利） */
+    private var nativeScale = false
+
+    /** 记住显示模式的偏好。 */
+    private lateinit var prefs: android.content.SharedPreferences
+    private lateinit var btnSettings: ImageButton
+
+    /** 顶栏的 Ctrl+Alt+Del 按钮（测量窗口显示缩放系数时用作参考点）。 */
+    private lateinit var btnCad: Button
+
+    /** 等待连接时的引导提示 */
+    private lateinit var waitingHint: android.view.View
+
+    /** 详情区是否展开（点顶部栏切换） */
+    private var detailVisible = true
+
+    /** 当前是否已连上（决定引导页显隐） */
+    private var connected = false
+
+    private var service: ScreenLinkService? = null
+    private var bound = false
+
+    /** 当前视频尺寸（以解码器实际输出为准） */
+    private var videoWidth = 0
+    private var videoHeight = 0
+
+    /** 视频内容矩形（容器坐标系） */
+    private var contentRect = ContentRect(0f, 0f, 0f, 0f)
+
+    /**
+     * 手势检测器。
+     *
+     * 必须用 lazy 延迟初始化：Activity 的属性初始化器在构造函数中执行，
+     * 此时 super.onCreate() 还没跑、Context 尚未绑定，
+     * GestureDetector 构造函数会访问 context.resources 导致 NPE（应用一启动就崩溃）。
+     * lazy 保证它在首次实际使用时（onCreate 之后）才创建。
+     */
+    private val gestureDetector: GestureDetector by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            /**
+             * 长按 -> 右键。
+             *
+             * 之前平板上**完全没法右键**：桌面右键菜单、属性、
+             * "显示设置"这类操作一个都做不了，只能靠键盘模拟。
+             * 500ms 是 Android 的长按标准时长。
+             */
+            override fun onLongPress(e: MotionEvent) {
+                val norm = normalizeToContent(e.x, e.y) ?: return
+                Log.i(TAG, "长按 -> 右键 (${norm[0]}, ${norm[1]})")
+                service?.sendInput(InputKind.RIGHT_CLICK, norm[0], norm[1], 1f)
+                showTouchRipple(e.x + videoView.left, e.y + videoView.top, rightClick = true)
+            }
+
+            /**
+             * 双击 -> 连发两次"按下+抬起"（Windows 侧就是标准双击）。
+             *
+             * 注意：GestureDetector 的 onDoubleTap 在 ACTION_DOWN 之后才回调，
+             * 而我们的 handleTouchEvent 已经把这次按下发出去了 ——
+             * 所以这里**再补一次**按下+抬起，最终是"点 + 双击"三段，
+             * Windows 上仍然表现为双击（两次 down/up 落在 500ms 内）。
+             */
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                val norm = normalizeToContent(e.x, e.y) ?: return false
+                Log.i(TAG, "双击")
+                service?.sendInput(InputKind.DOWN, norm[0], norm[1], 1f)
+                service?.sendInput(InputKind.UP, norm[0], norm[1], 1f)
+                showTouchRipple(e.x + videoView.left, e.y + videoView.top)
+                return true
+            }
+
+            /**
+             * 快速滑动 -> **平滑滚动**（kind=4）。
+             *
+             * 以前只发**一条** Scroll，滚动量是"每秒多少屏"，Windows 侧再截断成整数：
+             *   * 慢一点的滑动 → 被截断成 0 → **滚不动**（用户以为是坏的）；
+             *   * 快的滑动 → 一下子跳好几屏，停不下来。
+             *
+             * 现在改成：
+             *   * 滚动量直接换算成**滚轮格数**（1 格 = Windows 上的 1 格），
+             *     小数零头由 Windows 侧累积（不会丢）；
+             *   * 一次甩动拆成 5 步、每步隔 40ms 发出去 → Windows 上是
+             *     **平滑滚动**，不是瞬移；
+             *   * 甩动速度决定总格数（惯性 0.25 秒）。
+             */
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                val h = videoView.height.toFloat()
+                if (h <= 0f) return false
+                val norm = normalizeToContent(e2.x, e2.y) ?: return false
+
+                // 1 屏高 ≈ 15 格滚轮（Windows 上滚一屏大约就是这个量）
+                val pixelsPerNotch = (h / 15f).coerceAtLeast(1f)
+                // 惯性距离 = 速度 × 0.25 秒；正数 = 向上滚
+                val totalNotches = (-velocityY * 0.25f) / pixelsPerNotch
+                if (totalNotches == 0f) return false
+
+                scrollSmoothly(norm[0], totalNotches)
+                return true
+            }
+        })
+    }
+
+    /**
+     * 把一次滚动拆成几步发出去（Windows 上看起来就是平滑滚动）。
+     *
+     * @param normX 触点所在的归一化横坐标（滚轮事件也要带位置，
+     *              这样 Windows 才知道滚的是哪个窗口）
+     * @param totalNotches 总格数（可正可负，正数 = 向上滚）
+     */
+    private fun scrollSmoothly(normX: Float, totalNotches: Float) {
+        val steps = 5
+        var remain = totalNotches
+        for (i in 0 until steps) {
+            val part = remain / (steps - i).toFloat()
+            remain -= part
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                service?.sendInput(InputKind.SCROLL, normX, part, 0f)
+            }, 40L * (i + 1))
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleCadIntent(intent)
+        handleTextIntent(intent)
+    }
+
+    /** 处理 "--ez cad true" 的 adb 触发。 */
+    private fun handleCadIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("cad", false) != true) return
+        // 延迟一点：等 service 连上 Windows 端
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            service?.sendCtrlAltDel()
+        }, 1500)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        // Activity 被创建 = 用户（或通知）打开了 App = 又想看投屏了 →
+        // 清掉「用户手动退出」标记，让 Windows 端恢复自动拉起。
+        QuitMarker.clear(this)
+
+        // Android 13+ 的预测式返回（系统可能不调 onBackPressed）
+        registerBackInvoked()
+
+        rootView = findViewById(R.id.rootView)
+        container = findViewById(R.id.surfaceContainer)
+        videoView = findViewById(R.id.videoView)
+
+        // ⚠️ 偏好必须在 setupCalibration() 之前就绪（顺序不能挪）：
+        //   1) 校准滑块一上来就调 apply() → prefs.edit()，
+        //      prefs 没初始化会直接抛 UninitializedPropertyAccessException（App 启动即崩）；
+        //   2) apply() 会把当前偏移写回 prefs，所以 calibX/calibY 必须
+        //      **先**从 prefs 读回来，否则用户调好的偏移会被 0 覆盖掉。
+        prefs = getSharedPreferences("screenlink", Context.MODE_PRIVATE)
+        calibX = prefs.getFloat(KEY_CALIB_X, 0f)
+        calibY = prefs.getFloat(KEY_CALIB_Y, 0f)
+
+        // 触摸校准滑块
+        setupCalibration()
+
+        // 功能键行：Tab / Esc / 方向键 / F 键 / 修饰键
+        // （系统输入法里没有这些键，但 Windows 上很常用）
+        setupFunctionKeyBar()
+
+        // 触摸反馈涟漪：盖在视频上面（SurfaceView 是独立图层，必须叠在上面才看得见）
+        touchOverlay = TouchRippleView(this).also { ov ->
+            (container as? android.widget.FrameLayout)?.addView(
+                ov,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        txtStatus = findViewById(R.id.txtStatus)
+        txtInfo = findViewById(R.id.txtInfo)
+        txtDetail = findViewById(R.id.txtDetail)
+        settingsPanel = findViewById(R.id.settingsPanel)
+        swTouchReturn = findViewById(R.id.swTouchReturn)
+        swKeepScreenOn = findViewById(R.id.swKeepScreenOn)
+        swShowDetail = findViewById(R.id.swShowDetail)
+        swNativeScale = findViewById(R.id.swNativeScale)
+        swWindowsIme = findViewById(R.id.swWindowsIme)
+        btnNativeScale = findViewById(R.id.btnNativeScale)
+        btnSecondary = findViewById(R.id.btnSecondary)
+        tvNetworkMode = findViewById(R.id.tvNetworkMode)
+        swNetworkMode = findViewById(R.id.swNetworkMode)
+        tvNetworkModeDesc = findViewById(R.id.tvNetworkModeDesc)
+        etWindowsIp = findViewById(R.id.etWindowsIp)
+        tvManualStatus = findViewById(R.id.tvManualStatus)
+        btnDisconnect = findViewById(R.id.btnDisconnect)
+        manualConnectBox = findViewById(R.id.manualConnectBox)
+
+        // 恢复上次选的显示模式（1:1 是用户为了"文字清晰"特意选的，
+        // 重启应用就丢掉会很烦）
+        // （prefs / calibX / calibY 已在 setupCalibration() 之前读好）
+        nativeScale = prefs.getBoolean(KEY_NATIVE_SCALE, false)
+        swNativeScale.isChecked = nativeScale
+        btnNativeScale.setBackgroundColor(
+            if (nativeScale) 0xAA00AA55.toInt() else 0x33AA5500
+        )
+
+        // 连接方式：先按偏好显示，等服务绑定上再以服务为准同步一次。
+        // 不先设的话，面板一打开会先显示"USB"再跳成"网络"，像出了 bug。
+        val savedNetMode = prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, false)
+        swNetworkMode.isChecked = savedNetMode
+        updateNetworkModeDesc(savedNetMode)
+        txtHint = findViewById(R.id.txtHint)
+        btnSettings = findViewById(R.id.btnSettings)
+        waitingHint = findViewById(R.id.waitingHint)
+        topBarWrap = findViewById(R.id.topBarWrap)
+        detailPanel = findViewById(R.id.detailPanel)
+        btnFullscreen = findViewById(R.id.btnFullscreen)
+
+        // 保持屏幕常亮
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        rootView.keepScreenOn = true
+
+        enterImmersiveMode()
+
+        // 点击顶部栏展开/折叠连接信息
+        findViewById<View>(R.id.topBar).setOnClickListener {
+            swShowDetail.isChecked = !swShowDetail.isChecked
+            applyDetailVisibility()
+        }
+
+        // 齿轮按钮：打开/关闭设置浮层
+        btnSettings.setOnClickListener { toggleSettings() }
+
+        // 引导页里的「设置」按钮
+        findViewById<View>(R.id.btnWaitingSettings).setOnClickListener { toggleSettings() }
+
+        findViewById<Button>(R.id.btnCloseSettings).setOnClickListener {
+            settingsPanel.visibility = View.GONE
+        }
+
+        // 完全退出程序
+        findViewById<Button>(R.id.btnExit).setOnClickListener {
+            confirmExit()
+        }
+
+        // 点击浮层外部关闭
+        settingsPanel.setOnClickListener { /* 防止点击穿透 */ }
+        rootView.setOnClickListener {
+            if (settingsPanel.visibility == View.VISIBLE) settingsPanel.visibility = View.GONE
+        }
+
+        // 手动连接：平板主动连 Windows
+        findViewById<Button>(R.id.btnConnectWindows).setOnClickListener {
+            val host = etWindowsIp.text?.toString()?.trim() ?: ""
+            if (host.isEmpty()) {
+                tvManualStatus.text = "先填 Windows 的 IP（Windows 设置窗口的「连接方式」里能看到）"
+                return@setOnClickListener
+            }
+
+            // 记住上次填的 IP，下次不用重敲
+            // （用 commit：进程被杀时 apply 的异步写入可能丢）
+            prefs.edit().putString(KEY_WINDOWS_IP, host).commit()
+
+            val svc = service
+            if (svc == null) {
+                tvManualStatus.text = "服务还没启动，稍后再试"
+                return@setOnClickListener
+            }
+
+            if (svc.isConnected) {
+                tvManualStatus.text = "已经连上了 —— 要换机器请先点「断开当前连接」"
+                return@setOnClickListener
+            }
+
+            tvManualStatus.text = if (svc.connectToWindows(host)) {
+                "正在连接 $host …"
+            } else {
+                "当前已有连接，先断开再连"
+            }
+        }
+
+        // 断开 / 恢复等待（断开后会暂停接受新连接，否则 Windows 一两秒就重连回来）
+        btnDisconnect.setOnClickListener {
+            val svc = service
+            if (svc == null) {
+                tvManualStatus.text = "服务还没启动"
+                return@setOnClickListener
+            }
+
+            if (svc.isPaused) {
+                svc.resumeListening()
+                tvManualStatus.text = "已恢复等待连接"
+            } else {
+                val had = svc.disconnectSession()
+                tvManualStatus.text = if (had) {
+                    "已断开并暂停接受连接 —— 点「恢复等待」可继续"
+                } else {
+                    "当前没有连接，已暂停接受新连接"
+                }
+            }
+            updateDisconnectButton()
+        }
+
+        // 恢复上次填的 Windows IP
+        etWindowsIp.setText(prefs.getString(KEY_WINDOWS_IP, "") ?: "")
+
+        // 触摸回传开关
+        swTouchReturn.setOnCheckedChangeListener { _, checked ->
+            service?.setTouchReturn(checked)
+        }
+
+        // 投屏源下拉框（主屏 / 副屏）。
+        //
+        // 监听器**只在这里装一次** —— 每次收到显示器列表都重新装的话，
+        // Android 会在装监听器的那一刻立刻回调一次 onItemSelected，
+        // 于是"刚连上就无谓地切一次显示器"（解码器重建、画面闪一下）。
+        findViewById<Spinner>(R.id.spDisplay)?.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    // 这是我们自己设的选中项（刷新列表时），不是用户点的 —— 忽略
+                    if (expectedDisplayPosition == position) {
+                        expectedDisplayPosition = null
+                        return
+                    }
+                    val choice = displayChoices.getOrNull(position) ?: return
+                    findViewById<TextView>(R.id.tvDisplayDesc)?.text =
+                        "选 Windows 的哪块屏幕投过来（当前：${choice.label}）"
+                    service?.requestDisplay(choice.index)
+                    Log.i(TAG, "切换投屏源: ${choice.label}")
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        // 连接方式开关（USB / 网络）。
+        //
+        // 真正的状态在**服务**里（它决定 bind 在 127.0.0.1 还是 0.0.0.0），
+        // 这里只负责把用户的意图转过去，然后刷新说明文字。
+        swNetworkMode.setOnCheckedChangeListener { _, checked ->
+            val svc = service
+            if (svc == null) {
+                // 服务还没绑定上：先记到偏好里，下次服务启动时读
+                prefs.edit().putBoolean(ScreenLinkService.KEY_NETWORK_MODE, checked).commit()
+            } else {
+                svc.setNetworkMode(checked)
+            }
+            updateNetworkModeDesc(checked)
+            refreshNetworkModeText()
+        }
+
+        // 屏幕常亮开关
+        swKeepScreenOn.setOnCheckedChangeListener { _, checked ->
+            if (checked) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                rootView.keepScreenOn = true
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                rootView.keepScreenOn = false
+            }
+        }
+
+        // 显示连接信息开关
+        swShowDetail.setOnCheckedChangeListener { _, _ -> applyDetailVisibility() }
+
+
+        // 1:1 原始像素显示
+        swNativeScale.setOnCheckedChangeListener { _, checked ->
+            nativeScale = checked
+            applyVideoLayout()
+            // 记住用户的选择（重启后保持）
+            prefs.edit().putBoolean(KEY_NATIVE_SCALE, checked).apply()
+            // 设置面板里改了，顶栏按钮的高亮也要跟着变
+            btnNativeScale.setBackgroundColor(
+                if (checked) 0xAA00AA55.toInt() else 0x33AA5500
+            )
+        }
+
+        // 顶栏的「1:1」快捷按钮：和设置面板里的开关联动。
+        //
+        // 为什么单独做一个按钮：控制台 1920×1080 投到 3048×2032 的平板上，
+        // 横屏铺满 = 放大 1.59×，文字必然发虚。
+        // **这不是码率问题**（实测 24 Mbps 和 8 Mbps 的清晰度几乎一样），
+        // 唯一的办法是按 1:1 像素显示 —— 而那个开关藏在齿轮设置里，
+        // 用户看到"发虚"根本想不到去那里找。
+        findViewById<Button>(R.id.btnNativeScale).setOnClickListener {
+            swNativeScale.isChecked = !swNativeScale.isChecked
+            // 按钮高亮表示"当前是 1:1"
+            btnNativeScale.isSelected = swNativeScale.isChecked
+            btnNativeScale.setBackgroundColor(
+                if (swNativeScale.isChecked) 0xAA00AA55.toInt() else 0x33AA5500
+            )
+            Toast.makeText(
+                this,
+                if (swNativeScale.isChecked) "已按 1:1 原始像素显示（文字最清晰，画面较小）"
+                else "已铺满显示（画面更大，文字会因放大而发虚）",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        // 顶栏「副屏」按钮：把平板变成 Windows 的第二块屏幕。
+        //
+        // 点一下切到副显示器；已经在副屏了就切回主屏 / 整个桌面。
+        // Windows 只有一块屏幕时按钮是灰的（updateSecondaryButton 负责）。
+        btnSecondary.setOnClickListener { toggleSecondaryDisplay() }
+
+        // 点提示条：小窗模式下先尝试退出小窗；否则切 1:1 原始分辨率
+        txtHint.setOnClickListener {
+            if (smallWindowMode) {
+                exitSmallWindow()
+            } else {
+                swNativeScale.isChecked = !swNativeScale.isChecked
+            }
+        }
+
+
+
+        // 键盘按钮：弹软键盘，输入转发到 Windows
+        findViewById<Button>(R.id.btnKeyboard).setOnClickListener { showSoftKeyboard() }
+
+        // 全屏按钮：隐藏顶栏 + 底部详情栏，让画面占满整屏
+        btnFullscreen.setOnClickListener { setFullscreen(true) }
+
+        // Ctrl+Alt+Del 按钮：发安全注意序列
+        // （锁屏/安全桌面时特别有用 —— 那是唯一能唤出登录界面的方式）
+        btnCad = findViewById(R.id.btnCad)
+        btnCad.setOnClickListener {
+            service?.sendCtrlAltDel()
+            Toast.makeText(this, "已发送 Ctrl+Alt+Del", Toast.LENGTH_SHORT).show()
+        }
+
+        // 设置浮层里的同一个按钮（小窗模式下悬浮按钮可能点不到）
+        findViewById<Button>(R.id.btnCadPanel).setOnClickListener {
+            service?.sendCtrlAltDel()
+            Toast.makeText(this, "已发送 Ctrl+Alt+Del", Toast.LENGTH_SHORT).show()
+        }
+
+        // 远程登录：在 Windows 登录界面上用平板输入用户名/密码
+        findViewById<Button>(R.id.btnRemoteLogon).setOnClickListener {
+            showRemoteLogonDialog()
+        }
+
+        // 允许用 adb 触发（自动化/远程脚本）：
+        //   adb shell am start -n com.screenlink.android/.MainActivity --ez cad true
+        //   adb shell am start -n com.screenlink.android/.MainActivity --es text "中文"
+        handleCadIntent(intent)
+        handleTextIntent(intent)
+
+        // 软键盘输入 -> Windows（含退格：IME 的删除不走按键事件，
+        // 必须由 ConsoleInputView 的 InputConnection 转成 VK_BACK）
+        val hidden = findViewById<ConsoleInputView>(R.id.hiddenInput)
+        consoleInput = hidden
+        hidden.onTextToWindows = { text -> service?.sendText(text) }
+        hidden.onBackspaceToWindows = { count ->
+            repeat(count) {
+                service?.sendKey(0x08, 0, true)   // VK_BACK
+                service?.sendKey(0x08, 0, false)
+            }
+        }
+        hidden.onVirtualKeyToWindows = { vk ->
+            service?.sendKey(vk, 0, true)
+            service?.sendKey(vk, 0, false)
+        }
+        // 「中文由 Windows 组合」模式：原始按键（拼音）直推 Windows
+        hidden.onRawKeyToWindows = { event -> forwardKeyToWindows(event.keyCode, event) }
+
+        // 「中文由 Windows 组合」开关（必须在 consoleInput 就绪之后才能挂）
+        //
+        // 取值和 composeLocally 相反：
+        //   开 → composeLocally = false → 只把拼音字母推给 Windows，由 Windows 输入法组合
+        //   关 → composeLocally = true  → 平板输入法组合好再送整段中文（默认）
+        //
+        // 注意顺序：先按偏好设初值，**再**挂监听器 —— 否则设初值那一下就会触发回写。
+        swWindowsIme.isChecked = prefs.getBoolean(KEY_WINDOWS_IME, false)
+        hidden.composeLocally = !swWindowsIme.isChecked
+        swWindowsIme.setOnCheckedChangeListener { _, checked ->
+            consoleInput?.composeLocally = !checked
+            prefs.edit().putBoolean(KEY_WINDOWS_IME, checked).apply()
+        }
+
+        // SurfaceView 默认独占最上层，会盖住同级的普通 View（如"等待连接"引导页）。
+        // 等待连接期间把它设为 INVISIBLE：Surface 会被销毁，引导页因此可见；
+        // 一旦开始接收画面，applyWaitingHint 会恢复可见，系统重建 Surface，
+        // surfaceCreated 里会再次 attachSurface 给解码器。
+
+        // 视频区域尺寸变化（旋转 / 分屏）后重新计算 letterbox
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyVideoLayout()
+            checkSmallWindow()
+        }
+
+        // 首次布局发生在监听器注册之前 → 主动检查一次小窗状态
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            applyVideoLayout()
+            checkSmallWindow()
+        }, 800)
+
+        videoView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                Log.i(TAG, "Surface 已创建")
+                service?.attachSurface(holder.surface)
+            }
+
+            override fun surfaceChanged(
+                holder: android.view.SurfaceHolder,
+                format: Int,
+                width: Int,
+                height: Int
+            ) {
+                // 尺寸变化时 Surface 可能被重建，需要重新绑定给解码器
+                service?.attachSurface(holder.surface)
+            }
+
+            override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                Log.i(TAG, "Surface 已销毁")
+                service?.detachSurface(holder.surface)
+            }
+        })
+
+        // 触摸事件 -> 归一化 -> 回传 Windows
+        videoView.setOnTouchListener { v, event ->
+            gestureDetector.onTouchEvent(event)
+            handleTouchEvent(event)
+            // 全屏模式：手指滑到上/下边缘时把对应的栏拉出来
+            handleFullscreenEdge(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                // 这里的"点击"实际由 Windows 端处理，这里只做无障碍语义上的补充
+                v.performClick()
+            }
+            true
+        }
+
+        requestNotificationPermissionIfNeeded()
+        startAndBindService()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        enterImmersiveMode()
+        // 重新挂上监听（MIUI 小窗重建 Activity 时旧实例会清空 listener）
+        service?.setListener(this@MainActivity)
+        startStateRefresh()
+
+        // 抢占全屏：如果还是小窗（用户之前把它缩到小窗了，或者别的应用
+        // 占了全屏导致我们被塞进小窗），回到前台时再请求一次全屏。
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (isInSmallWindow()) exitSmallWindow()
+        }, 500)
+    }
+
+    /**
+     * 定期从服务拉一次当前状态。
+     *
+     * 兜底机制：万一 listener 因为 Activity 重建而丢失，
+     * 界面也能自己恢复，不至于一直停在"等待连接"。
+     */
+    private fun startStateRefresh() {
+        refreshHandler.removeCallbacks(stateRefreshRunnable)
+        refreshHandler.post(stateRefreshRunnable)
+    }
+
+    private val refreshHandler = Handler(Looper.getMainLooper())
+
+    private val stateRefreshRunnable = object : Runnable {
+        override fun run() {
+            try {
+                service?.currentState()?.let { onLinkState(it) }
+            } catch (e: Exception) {
+                Log.w(TAG, "刷新状态失败", e)
+            }
+            refreshHandler.postDelayed(this, 500)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersiveMode()
+    }
+
+    override fun onDestroy() {
+        refreshHandler.removeCallbacks(stateRefreshRunnable)
+        unregisterBackInvoked()
+        service?.setListener(null)
+        service = null
+        if (bound) {
+            try {
+                unbindService(connection)
+            } catch (e: Exception) {
+                Log.w(TAG, "unbindService 失败", e)
+            }
+            bound = false
+        }
+        // 旋转屏幕导致 Activity 重建时不要停止服务（服务负责持续监听端口）
+        if (!isChangingConfigurations) {
+            stopService(Intent(this, ScreenLinkService::class.java))
+        }
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------
+    // 服务绑定
+    // ------------------------------------------------------------------
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val local = binder as? ScreenLinkService.LocalBinder ?: return
+            service = local.service
+            service?.setListener(this@MainActivity)
+            // 服务可能晚于 Surface 创建，这里补一次绑定
+            videoView.holder.surface?.let { service?.attachSurface(it) }
+
+            // 连接方式以**服务**为准（它决定 bind 在哪），
+            // 把开关同步成服务的真实状态 —— 否则界面会和实际不一致。
+            val netMode = service?.networkMode ?: false
+            if (swNetworkMode.isChecked != netMode) {
+                swNetworkMode.isChecked = netMode
+            }
+            updateNetworkModeDesc(netMode)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service?.setListener(null)
+            service = null
+        }
+    }
+
+    private fun startAndBindService() {
+        val intent = Intent(this, ScreenLinkService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "启动前台服务失败", e)
+        }
+        bound = try {
+            bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        } catch (e: Exception) {
+            Log.e(TAG, "绑定服务失败", e)
+            false
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                try {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+                } catch (e: Exception) {
+                    Log.w(TAG, "申请通知权限失败", e)
+                }
+            }
+        }
+    }
+
+    /**
+     * 把平板上的按键转成 Windows 键盘事件。
+     *
+     * 两条来源：
+     *   1. 外接/蓝牙键盘 —— 走 onKeyDown/onKeyUp；
+     *   2. 软键盘输入的文本 —— 走 sendText（逐字符注入，不依赖键盘布局）。
+     */
+    /**
+     * 拦截所有按键并转发到 Windows。
+     *
+     * 用 dispatchKeyEvent 而不是 onKeyDown/onKeyUp：
+     * dispatchKeyEvent 发生在 View 分发**之前**，
+     * 所以不管焦点在哪个控件上都能拿到按键，不依赖焦点管理。
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 设置面板开着 / 焦点在输入框上时，按键必须留给界面自己处理。
+        // 否则退格键（KEYCODE_DEL）会被转发给 Windows 并被"消费掉"，
+        // IP 输入框收不到 → 打错的 IP 删不掉（2026-12-04 实测）。
+        if (shouldLetUiHandleKeys()) return super.dispatchKeyEvent(event)
+
+        if (forwardKeyToWindows(event.keyCode, event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * 按键该不该留给界面自己处理（而不是转发给 Windows）。
+     *
+     * true 的两种情况：
+     *   * 设置面板开着 —— 用户正在填 IP、点按钮，不是在操作远程桌面；
+     *   * 焦点在某个输入框上 —— 比如「远程登录 Windows」对话框的账号/密码框。
+     *
+     * `hiddenInput` 是例外：它存在的意义就是"把按键发给 Windows"。
+     */
+    private fun shouldLetUiHandleKeys(): Boolean {
+        if (::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE) return true
+
+        val focused = currentFocus ?: return false
+        return focused is EditText && focused.id != R.id.hiddenInput
+    }
+
+    /** 转发一个按键到 Windows；返回 false 表示这个键不转发。 */
+    private fun forwardKeyToWindows(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_UNKNOWN) return false
+        // 系统按键（音量/电源等）不转发
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == KeyEvent.KEYCODE_POWER || keyCode == KeyEvent.KEYCODE_SLEEP ||
+            keyCode == KeyEvent.KEYCODE_WAKEUP || keyCode == KeyEvent.KEYCODE_CAMERA
+        ) return false
+
+        val vk = KeyMap.toVk(keyCode)
+        val unicode = event.unicodeChar
+        if (vk == 0 && (unicode == 0 || unicode == 0xFFFF)) return false
+
+        service?.sendKey(vk, unicode, true)
+        service?.sendKey(vk, unicode, false)
+        return true
+    }
+
+    /**
+     * 弹出软键盘，把输入的文本转发到 Windows。
+     *
+     * 用的方案：给一个隐藏的 EditText 强制打开输入法，
+     * 用 TextWatcher 拿到用户输入的字符。
+     */
+    /**
+     * 触摸校准偏移（归一化坐标，0.01 = 视频宽度的 1%）。
+     *
+     * 为什么需要：不同手机的系统缩放、导航栏宽度、挖孔屏都可能让
+     * "手指点的位置"和"Windows 上落点"差一点点（用户反馈"点输入框总是差一点"）。
+     * 与其猜是哪一层错了，不如让用户能手动微调 —— 远程控制类软件基本都有这个。
+     */
+    private var calibX = 0f
+    private var calibY = 0f
+
+    /**
+     * 绑定触摸校准滑块（横向 / 纵向）。
+     *
+     * 范围 ±5%（步进 0.1%）：归一化坐标里 0.01 = 视频宽度的 1%，
+     * 在 1920 宽的 Windows 屏上就是 19 px —— 正好覆盖用户反馈的"差 50px"这个量级。
+     */
+    private fun setupCalibration() {
+        val seekX = findViewById<android.widget.SeekBar>(R.id.seekCalibX) ?: return
+        val seekY = findViewById<android.widget.SeekBar>(R.id.seekCalibY) ?: return
+        val desc = findViewById<android.widget.TextView>(R.id.tvCalibDesc) ?: return
+
+        fun apply() {
+            calibX = (seekX.progress - CALIB_CENTER) / 1000f
+            calibY = (seekY.progress - CALIB_CENTER) / 1000f
+            desc.text = String.format(
+                java.util.Locale.US,
+                "横向 %+.1f%% / 纵向 %+.1f%%（点不准就往偏差方向调）",
+                calibX * 100f, calibY * 100f
+            )
+            prefs.edit()
+                .putFloat(KEY_CALIB_X, calibX)
+                .putFloat(KEY_CALIB_Y, calibY)
+                .apply()
+        }
+
+        // ⚠️ 不能用 SeekBar.setMin()：那是 **API 26** 才有的方法，
+        //    而本项目 minSdk = 24，在 Android 7.x 上会 NoSuchMethodError 直接崩。
+        //    改成「所有进度都加一个中点偏移」：进度 0..100 对应偏移 -50..+50（即 ±5%）。
+        for (s in listOf(seekX, seekY)) {
+            s.max = CALIB_CENTER * 2
+        }
+
+        // ⚠️ 顺序不能换：**先**恢复两个 progress，**再**调 apply()，**最后**挂监听器。
+        //    如果先挂监听器，那么 `seekX.progress = ...` 会立刻触发 apply()，
+        //    而此时 seekY.progress 还是 0 → calibY 被算成 -5% 并写回 prefs，
+        //    用户上次调好的纵向校准就被静默清掉了。
+        seekX.progress = (calibX * 1000f).toInt() + CALIB_CENTER
+        seekY.progress = (calibY * 1000f).toInt() + CALIB_CENTER
+        apply()
+
+        seekX.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) { apply() }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        seekY.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) { apply() }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+    }
+
+    /** 功能键行（Tab/Esc/方向键/修饰键）。 */
+    private var functionKeyBar: FunctionKeyBar? = null
+
+    /**
+     * 建好功能键行，插到视频容器下面。
+     *
+     * 插在**视频容器之后**：视频容器有 layout_weight=1（占满剩余空间），
+     * 功能键行是 wrap_content → 正好落在屏幕最下面。
+     */
+    private fun setupFunctionKeyBar() {
+        val parent = container.parent as? android.widget.LinearLayout ?: return
+        val bar = FunctionKeyBar(this)
+
+        // 普通功能键（Windows 虚拟键码）
+        bar.addKey("Tab", 0x09)
+        bar.addKey("Esc", 0x1B)
+        bar.addKey("↑", 0x26)
+        bar.addKey("↓", 0x28)
+        bar.addKey("←", 0x25)
+        bar.addKey("→", 0x27)
+        bar.addKey("Home", 0x24)
+        bar.addKey("End", 0x23)
+        bar.addKey("PgUp", 0x21)
+        bar.addKey("PgDn", 0x22)
+        bar.addKey("F1", 0x70)
+        bar.addKey("F2", 0x71)
+        bar.addKey("F12", 0x7B)
+
+        // 修饰键（粘滞：点一下待命，下一个按键带上它，然后自动复位）
+        bar.addModifier("Ctrl", MsgType.MOD_CTRL)
+        bar.addModifier("Alt", MsgType.MOD_ALT)
+        bar.addModifier("Shift", MsgType.MOD_SHIFT)
+        bar.addModifier("Win", MsgType.MOD_WIN)
+
+        bar.onKey = { vk ->
+            val mods = bar.takeModifiers()
+            Log.i(TAG, "功能键 vk=0x${vk.toString(16)} 修饰=$mods")
+            service?.sendKey(vk, 0, true, mods)
+            service?.sendKey(vk, 0, false, mods)
+        }
+
+        // 按键多、屏幕窄 → 放进横向滚动容器，不然右边的键会被截掉
+        val scroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(bar)
+        }
+        val idx = parent.indexOfChild(container) + 1
+        parent.addView(scroll, idx, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        functionKeyBar = bar
+    }
+
+    private fun showSoftKeyboard() {
+        val input = findViewById<EditText>(R.id.hiddenInput)
+        input.text?.clear()
+        input.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    // ------------------------------------------------------------------
+    // 触摸处理
+    // ------------------------------------------------------------------
+
+    private fun handleTouchEvent(event: MotionEvent) {
+        val kind = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> InputKind.DOWN
+            MotionEvent.ACTION_MOVE -> InputKind.MOVE
+            MotionEvent.ACTION_UP -> InputKind.UP
+            MotionEvent.ACTION_CANCEL -> InputKind.CANCEL
+            else -> -1
+        }
+        if (kind < 0) {
+            Log.i(TAG, "触摸: 未知 action=${event.actionMasked}")
+            return
+        }
+        val index = if (event.actionMasked == MotionEvent.ACTION_MOVE) 0 else event.actionIndex
+        if (index >= event.pointerCount) {
+            Log.i(TAG, "触摸: index 越界 index=$index count=${event.pointerCount}")
+            return
+        }
+        val norm = normalizeToContent(event.getX(index), event.getY(index))
+        if (norm == null) {
+            Log.i(
+                TAG,
+                "触摸: 落在视频内容之外 raw=(${event.rawX.toInt()},${event.rawY.toInt()}) " +
+                    "view=(${event.getX(index).toInt()},${event.getY(index).toInt()}) " +
+                    "vv.left=${videoView.left} vv.top=${videoView.top} vv=${videoView.width}x${videoView.height} " +
+                    "container=${container.width}x${container.height} " +
+                    "rect=${currentContentRect()} video=${videoWidth}x${videoHeight}"
+            )
+            return
+        }
+        var pressure = event.getPressure(index)
+        if (pressure <= 0f) pressure = 1f
+        service?.sendInput(kind, norm[0], norm[1], pressure)
+
+        // 触摸坐标链诊断（只在按下时记一条，方便核对偏移）
+        //
+        // ⚠️ 别每次按下都记 —— 用户连续滑动时一分钟能刷几百行，
+        //    把真正有用的日志淹掉。前 20 条全记，之后每 10 条记一条。
+        if (kind == InputKind.DOWN) {
+            _touchChainCount++
+            if (_touchChainCount <= 20 || _touchChainCount % 10 == 0) {
+                val rect = currentContentRect()
+                Log.i(
+                    TAG,
+                    "触摸链: raw=(${event.rawX.toInt()},${event.rawY.toInt()}) " +
+                        "view=(${event.getX(index).toInt()},${event.getY(index).toInt()}) " +
+                        "vv.left=${videoView.left} vv.top=${videoView.top} " +
+                        "vv=${videoView.width}x${videoView.height} " +
+                        "container=${container.width}x${container.height} " +
+                        "rect=(${rect.left},${rect.top},${rect.width},${rect.height}) " +
+                        "video=${videoWidth}x${videoHeight} -> norm=(${norm[0]},${norm[1]})"
+                )
+            }
+        }
+
+        // 触摸反馈：在按下位置画一个涟漪。
+        // 远程控制时"点了到底有没有生效"是最容易不放心的地方，
+        // 给一个立刻可见的反馈（对应 Windows 上的鼠标指针）。
+        if (kind == InputKind.DOWN) {
+            // ⚠️ 涟漪画在**容器**坐标系上（它是 container 的子 View），
+            //    而 event.getX 是**视图**坐标 → 必须加上 videoView 的偏移，
+            //    否则圆圈会画在手指左边好几十像素的地方。
+            showTouchRipple(event.getX(index) + videoView.left,
+                            event.getY(index) + videoView.top)
+        }
+    }
+
+    /**
+     * 在触摸点画一个短暂的涟漪（反馈"收到你的点击了"）。
+     *
+     * 用一个盖在 SurfaceView 上面的透明 View 画 —— SurfaceView 是独立图层，
+     * 画在它上面才能看见。
+     */
+    private fun showTouchRipple(x: Float, y: Float, rightClick: Boolean = false) {
+        val overlay = touchOverlay ?: return
+        overlay.showRipple(x, y, rightClick)
+    }
+
+    /** 已记录的触摸链条数（用来给诊断日志节流）。 */
+    private var _touchChainCount = 0
+
+    /** 触摸涟漪层（盖在视频上面）。 */
+    private var touchOverlay: TouchRippleView? = null
+
+    /**
+     * 把 SurfaceView 内的触摸坐标换算为视频内容内的归一化坐标。
+     *
+     * 步骤：视图坐标 -> 容器坐标 -> 视频内容矩形（letterbox 后的等比区域）-> [0,1]。
+     * 落在黑边（视频内容之外）的点直接丢弃。
+     */
+    private fun normalizeToContent(viewX: Float, viewY: Float): FloatArray? {
+        if (videoWidth <= 0 || videoHeight <= 0) return null
+        val containerX = viewX + videoView.left
+        val containerY = viewY + videoView.top
+        val rect = currentContentRect()
+        val n = VideoGeometry.normalize(containerX, containerY, rect) ?: return null
+        // 叠加用户校准的偏移（负数 = 往左/往上）
+        val x = (n.first + calibX).coerceIn(0f, 1f)
+        val y = (n.second + calibY).coerceIn(0f, 1f)
+        return floatArrayOf(x, y)
+    }
+
+
+
+    /** 当前视频内容矩形（等比缩放居中后的区域） */
+    private fun currentContentRect(): ContentRect {
+        val cw = container.width
+        val ch = container.height
+        if (cw > 0 && ch > 0) {
+            contentRect = VideoGeometry.contentRect(cw, ch, videoWidth, videoHeight, nativeScale)
+        }
+        return contentRect
+    }
+
+    /**
+     * 画面实际被放大的倍数 —— **清晰度的直接指标**。
+     *
+     * 必须按**实际显示在屏幕上的尺寸**算，有两个坑：
+     *
+     * 1. 画面是等比缩放居中的（letterbox），真实缩放 = 内容矩形宽 / 视频宽，
+     *    不能拿整个屏幕的尺寸去除；
+     * 2. **MIUI 的小窗是"系统级缩放"的** —— 应用自己的视图仍然是全屏尺寸
+     *    （3048 宽），只是系统把整个窗口缩放到 1920 宽显示。
+     *    不乘上这个缩放系数，就会误报"放大了 1.6 倍"。
+     *
+     * > 1 表示画面被放大 → 文字必然发虚（这是**加码率救不回来**的那种模糊）。
+     */
+    private fun actualUpscale(state: LinkState): Float {
+        val vw = if (videoWidth > 0) videoWidth else state.width
+        val vh = if (videoHeight > 0) videoHeight else state.height
+        if (vw <= 0 || vh <= 0) return state.upscale
+
+        val rect = currentContentRect()
+        if (rect.width <= 0f || rect.height <= 0f) return state.upscale
+
+        // 窗口被系统缩放的比例（MIUI 小窗 = 视图尺寸 > 屏幕上的窗口尺寸）
+        val windowScale = currentWindowScale()
+
+        val sx = (rect.width * windowScale) / vw
+        val sy = (rect.height * windowScale) / vh
+        val result = maxOf(sx, sy)
+        Log.i(TAG, "upscale: container=${container.width}x${container.height} rect=${rect.width}x${rect.height} " +
+                "video=${vw}x${vh} windowScale=$windowScale → $result")
+        return result
+    }
+
+    /**
+     * 当前窗口相对"应用视图尺寸"的显示缩放系数。
+     *
+     * 全屏时是 1.0。
+     *
+     * ⚠️ **MIUI 的小窗（freeform）是"系统级缩放"的**：
+     * 窗口的**布局尺寸仍然是全屏**（3048 宽），只是显示时被系统缩小到约 1920 宽。
+     * 应用内部量到的所有尺寸都是**缩放前**的，所以：
+     *   * `currentWindowMetrics.bounds` 报的是布局尺寸（3048），量不出缩放；
+     *   * `getLocationOnScreen()` 也是缩放前的位置。
+     *
+     * 但有个明显的**特征**：这种窗口的 bounds 会**超出屏幕**
+     * （比如 left=558、right=3606，而屏幕只有 3048 宽）——
+     * 因为它按全屏布局摆位置，再整体缩小显示。
+     * 于是真正显示在屏幕上的宽度 = 屏幕宽 - 左边溢出 - 右边溢出，
+     * 缩放系数 = 显示宽度 / 布局宽度。
+     */
+    private fun currentWindowScale(): Float {
+        val viewW = container.width
+        if (viewW <= 0) return 1f
+
+        return try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val win = windowManager.currentWindowMetrics.bounds
+                val sw = windowManager.maximumWindowMetrics.bounds.width()
+
+                // 窗口超出屏幕右边 = MIUI 的自由小窗（freeform）：
+                // 窗口**布局**仍是全屏尺寸（3048 宽，left=558），
+                // 但系统把它整体缩小后居中显示在屏幕上（约 1920 宽）。
+                // 实测 bounds=Rect(558,318 - 3606,2350)、屏幕=3048 宽。
+                //
+                // 缩放后的窗口在屏幕上是**居中**的，
+                // 所以屏幕上的宽度 = 屏幕宽 - 2×左边距，
+                // 而左边距就是布局里的 left（558）。
+                if (sw > 0 && win.right > sw && win.left > 0) {
+                    val onScreen = sw - 2 * win.left
+                    if (onScreen > 0 && win.width() > 0) {
+                        return onScreen.toFloat() / win.width().toFloat()
+                    }
+                }
+                1f
+            } else {
+                1f
+            }
+        } catch (e: Exception) {
+            1f
+        }
+    }
+
+    /**
+     * 检测"小窗 / 分屏"运行状态。
+     *
+     * MIUI 很容易把应用塞进小窗或分屏里，这时：
+     *   * 窗口只占屏幕的一部分（左边露出桌面）；
+     *   * 视频又是 1:1 显示（原始分辨率模式），于是画面只占屏幕一半，
+     *     看起来"怪怪的"。
+     *
+     * 这里会尝试用 `setInMultiWindowMode(false)` 退出小窗，
+     * 并在退不出去时给出提示。
+     */
+    private fun checkSmallWindow() {
+        if (container.width <= 0) return
+
+        val small = isInSmallWindow()
+        smallWindowMode = small
+
+        Log.i(TAG, "smallWindow check: container=${container.width} 小窗=$small")
+
+        if (small && !smallWindowHintShown) {
+            smallWindowHintShown = true
+            Log.i(TAG, "检测到小窗/分屏：尝试退出")
+            exitSmallWindow()
+        } else if (!small) {
+            smallWindowHintShown = false
+        }
+    }
+
+    /**
+     * 当前是不是在小窗/分屏里。
+     *
+     * ⚠️ **不能只看"视图宽度 / 屏幕宽度"** ——
+     *    MIUI 的自由小窗是**系统级缩放**：应用的视图布局仍然是全屏尺寸
+     *    （3048 宽），只是整个窗口被系统缩小到约 1920 宽显示。
+     *    所以 `container.width / screenWidth` 算出来还是 1.0，**永远判不出小窗**
+     *    （这正是以前"自动退出小窗"从来没触发过的原因）。
+     *
+     * 真正的特征是：**窗口 bounds 超出了屏幕**
+     * （left=558、right=3606，而屏幕只有 3048 宽）——
+     * 它按全屏布局摆位置，再整体缩小显示。跟 `currentWindowScale()` 用的是同一个信号。
+     */
+    private fun isInSmallWindow(): Boolean {
+        if (container.width <= 0) return false
+
+        // 信号 1：窗口 bounds 超出屏幕（MIUI 自由小窗）
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val win = windowManager.currentWindowMetrics.bounds
+                val sw = windowManager.maximumWindowMetrics.bounds.width()
+                if (sw > 0 && win.right > sw && win.left > 0) return true
+            }
+        } catch (e: Throwable) { }
+
+        // 信号 2：视图宽度不到屏幕的 92%（分屏 / 普通小窗）
+        val screenW = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                windowManager.maximumWindowMetrics.bounds.width()
+            } else {
+                // ⚠️ 不能用 `display` 属性：Activity.getDisplay() 是 **API 30** 才有的，
+                //    而 minSdk = 24 —— 之前的写法会让 Android 7~10 上这里直接崩溃。
+                //    `windowManager.defaultDisplay` 从 API 1 就有。
+                val real = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealMetrics(real)
+                real.widthPixels
+            }
+        } catch (e: Throwable) {
+            resources.displayMetrics.widthPixels
+        }
+        return screenW > 0 && container.width.toFloat() / screenW < 0.92f
+    }
+
+    /**
+     * 尝试退出小窗 / 分屏，回到全屏。
+     *
+     * MIUI 的小窗是系统特性，App 只能"请求"退出：
+     * `setInMultiWindowMode(false)` + 沉浸式全屏。
+     *
+     * ⚠️ **一次不一定成功** —— MIUI 有时第一次请求被忽略，
+     *    要等窗口重建之后再来一次。所以这里**连着重试几次**，
+     *    每次间隔 600 ms（实测第二次就生效了）。
+     */
+    private fun exitSmallWindow() {
+        requestFullscreen()
+        smallWindowRetries = 0
+        scheduleSmallWindowRetry()
+        logFullscreenApis()
+    }
+
+    /** 真正去请求全屏（这些全是 @hide API，用反射调）。 */
+    private fun requestFullscreen() {
+        // ⭐ MIUI 专有：Activity.requestFullscreenMode(int, OutcomeReceiver)
+        //   FULLSCREEN_MODE_REQUEST_ENTER = 1  ← 进全屏
+        //   FULLSCREEN_MODE_REQUEST_EXIT  = 0  ← 退全屏
+        //
+        //   这台机器上 setInMultiWindowMode / setInFreeFormMode **根本不存在**
+        //   （NoSuchMethodException），只有它能把 MIUI 的「自由小窗」拉回全屏。
+        //
+        //   参数类型用反射现取（OutcomeReceiver 是内部接口，写死类名容易对不上）。
+        var ok = false
+        try {
+            val m = javaClass.methods.firstOrNull {
+                it.name == "requestFullscreenMode" && it.parameterCount == 2
+            }
+            val enter = javaClass.getField("FULLSCREEN_MODE_REQUEST_ENTER").getInt(null)
+            if (m != null) {
+                m.invoke(this, enter, null)
+                Log.i(TAG, "已请求 MIUI 全屏模式 (requestFullscreenMode($enter))")
+                ok = true
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "MIUI requestFullscreenMode 失败: ${e.cause?.message ?: e.message}")
+        }
+
+        // 分屏 / 自由小窗（别的 ROM 上有这两个）
+        for (name in listOf("setInMultiWindowMode", "setInFreeFormMode")) {
+            try {
+                val m = javaClass.getMethod(name, Boolean::class.javaPrimitiveType)
+                m.invoke(this, false)
+                Log.i(TAG, "已调用 $name(false)")
+            } catch (e: Throwable) {
+                // 这个 ROM 上没有，忽略
+            }
+        }
+
+        enterImmersiveMode()
+        if (!ok) Log.w(TAG, "没有可用的全屏 API，只能靠用户手动切")
+    }
+
+    /**
+     * 打印 Activity 上**实际存在**的全屏相关 API（名字 + 签名）。
+     *
+     * 留着是为了以后换 ROM 时能快速定位"退出小窗"该调哪个 ——
+     * 不同 ROM 上 @hide 方法的名字/签名不一样
+     * （这台机器上 `setInMultiWindowMode` / `setInFreeFormMode` 都没有，
+     * 只有 MIUI 的 `requestFullscreenMode(int, OutcomeReceiver)`）。
+     */
+    private fun logFullscreenApis() {
+        try {
+            val ms = javaClass.methods
+                .filter {
+                    it.name.contains("Multi", true) || it.name.contains("FreeForm", true) ||
+                            it.name.contains("FullScreen", true) || it.name.contains("WindowMode", true)
+                }
+                .distinctBy { it.name }
+                .sortedBy { it.name }
+            for (m in ms) {
+                Log.i(TAG, "API ${m.name}(${m.parameterTypes.joinToString(", ") { it.simpleName }})")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "枚举全屏 API 失败", e)
+        }
+    }
+
+    /**
+     * 递归地重试退出小窗。
+     *
+     * 写成函数而不是 `val x = Runnable { ... x ... }` —— 后者会让 Kotlin
+     * 在推断类型时碰到自我引用（"recursive problem" / "must be initialized"）。
+     */
+    private fun scheduleSmallWindowRetry() {
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (smallWindowRetries >= 3) {
+                // 还是小窗 → 提示用户手动切（全屏按钮在 MIUI 的最近任务界面里）
+                if (isInSmallWindow()) {
+                    Toast.makeText(
+                        this,
+                        "无法自动退出小窗，请点最近任务里的「全屏」按钮",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@postDelayed
+            }
+            smallWindowRetries++
+            requestFullscreen()
+            scheduleSmallWindowRetry()
+        }, 600)
+    }
+
+    /** 是否已经提示过小窗（避免反复弹）。 */
+    private var smallWindowHintShown = false
+
+    /** 退出小窗的重试次数。 */
+    private var smallWindowRetries = 0
+
+    /** 处理 "--es text ..." 的 adb 触发（模拟输入法提交一段文本）。 */
+    private fun handleTextIntent(intent: Intent?) {
+        val text = intent?.getStringExtra("text") ?: return
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            service?.sendText(text)
+        }, 800)
+    }
+
+    /**
+     * 远程登录对话框：在 Windows 登录界面上用平板输入用户名/密码。
+     *
+     * Windows 端收到后会写自动登录配置 + 注销会话，
+     * 由 Windows 自己完成登录（安全桌面上没法注入输入）。
+     */
+    private fun showRemoteLogonDialog() {
+        val ctx = this
+        val pad = android.util.TypedValue.applyDimension(
+            android.util.TypedValue.COMPLEX_UNIT_DIP, 8f, resources.displayMetrics).toInt()
+
+        val layout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        val userBox = android.widget.EditText(this).apply {
+            hint = "用户名（可写 域\\用户）"
+            setSingleLine()
+        }
+        val pwdBox = android.widget.EditText(this).apply {
+            hint = "密码"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine()
+        }
+        layout.addView(userBox)
+        layout.addView(pwdBox)
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("远程登录 Windows")
+            .setMessage(
+                "Windows 正停在登录界面（安全桌面），系统不允许远程注入输入。\n" +
+                    "在这里输入账号密码，Windows 会用它自动登录。"
+            )
+            .setView(layout)
+            .setPositiveButton("登录") { _, _ ->
+                val ok = service?.remoteLogon(userBox.text.toString(), pwdBox.text.toString()) == true
+                Toast.makeText(
+                    ctx,
+                    if (ok) "已提交，正在登录…" else "提交失败（未连接）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 当前是不是小窗/分屏运行（提示用）。 */
+    private var smallWindowMode = false
+
+    // ------------------------------------------------------------------
+    // 画面布局（letterbox）
+    // ------------------------------------------------------------------
+
+    /**
+     * 把 SurfaceView 缩放到视频内容矩形：
+     * 这样视频正好铺满 Surface（不被拉伸变形），黑边由容器背景承担。
+     */
+    private fun applyVideoLayout() {
+        if (videoWidth <= 0 || videoHeight <= 0) return
+        val cw = container.width
+        val ch = container.height
+        if (cw <= 0 || ch <= 0) return
+        val rect = VideoGeometry.contentRect(cw, ch, videoWidth, videoHeight, nativeScale)
+        contentRect = rect
+        val w = Math.round(rect.width)
+        val h = Math.round(rect.height)
+        val lp = videoView.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            lp.gravity = Gravity.CENTER
+            videoView.layoutParams = lp
+        }
+    }
+
+    /** 应用"显示连接信息"开关：隐藏详情区时画面占满全屏。 */
+    private fun applyDetailVisibility() {
+        detailVisible = swShowDetail.isChecked
+        applyChrome()
+    }
+
+    // ------------------------------------------------------------------
+    // 全屏模式（顶栏/底栏自动隐藏，跟看视频全屏一样）
+    // ------------------------------------------------------------------
+
+    /**
+     * 全屏 = 隐藏顶栏和**右侧信息栏**，画面占满整屏。
+     *
+     * 全屏后**两边都自动隐藏**；手指滑到屏幕**顶部**时顶栏临时出现，
+     * 3 秒后再自动藏回去 —— 跟看视频全屏时一个样，不挡画面。
+     *
+     * 退出全屏：**返回键**，或者滑出顶栏后点「⛶」。
+     */
+    private fun setFullscreen(on: Boolean) {
+        fullscreen = on
+        if (on) {
+            enterImmersiveMode()
+            topBarVisible = false
+            bottomBarVisible = false
+        } else {
+            topBarVisible = true
+            bottomBarVisible = true
+        }
+        applyChrome()
+        scheduleChromeHide()
+    }
+
+    /** 按当前状态刷新顶栏/右侧信息栏的可见性。 */
+    private fun applyChrome() {
+        val showTop = !fullscreen || topBarVisible
+        val showSide = !fullscreen || bottomBarVisible
+
+        topBarWrap.visibility = if (showTop) View.VISIBLE else View.GONE
+        detailPanel.visibility =
+            if (showSide && detailVisible) View.VISIBLE else View.GONE
+        // 全屏时把功能键行也收起来（画面优先）
+        functionKeyBar?.visibility = if (fullscreen) View.GONE else View.VISIBLE
+        functionKeyBar?.parent?.let { p ->
+            (p as? android.view.View)?.visibility = if (fullscreen) View.GONE else View.VISIBLE
+        }
+    }
+
+    /** 3 秒后自动把顶栏/详情栏藏回去。 */
+    private fun scheduleChromeHide() {
+        chromeHideRunnable?.let { rootView.removeCallbacks(it) }
+        if (!fullscreen) return
+
+        val r = Runnable {
+            if (!fullscreen) return@Runnable
+            topBarVisible = false
+            bottomBarVisible = false
+            applyChrome()
+        }
+        chromeHideRunnable = r
+        rootView.postDelayed(r, CHROME_AUTO_HIDE_MS)
+    }
+
+    /**
+     * 全屏模式下：手指滑到屏幕顶部/底部时，把对应的那一条拉出来。
+     *
+     * 只看手指**当前**在哪儿（rawY 是屏幕绝对坐标），
+     * 所以从中间往上滑进顶部区域，顶栏就出来了。
+     */
+    private fun handleFullscreenEdge(event: MotionEvent) {
+        if (!fullscreen) return
+
+        val y = event.rawY
+        val h = resources.displayMetrics.heightPixels
+        var changed = false
+
+        if (y <= edgeZonePx) {
+            if (!topBarVisible) { topBarVisible = true; changed = true }
+        } else if (y >= h - edgeZonePx) {
+            if (!bottomBarVisible) { bottomBarVisible = true; changed = true }
+        }
+
+        if (changed) {
+            applyChrome()
+            scheduleChromeHide()
+        }
+    }
+
+    /**
+     * 返回键的处理顺序（**由内到外**）：
+     *   1. 设置面板开着 → 只关面板（不能一下把程序关了）；
+     *   2. 全屏模式 → 退出全屏；
+     *   3. 都不是 → 交给系统默认行为（结束 Activity）。
+     *
+     * ⚠️ 之前没有第 1 步：面板开着按返回键，第一下常常被输入框/输入法吃掉
+     *    （看起来"没反应"），第二下直接结束 Activity（看起来"程序被关了"）。
+     *    —— 这就是"回退键用不了"的真正原因。
+     */
+    @Deprecated("用返回键：关面板 → 退全屏 → 才退出")
+    override fun onBackPressed() = handleBack()
+
+    /** Android 13+ 的预测式返回：系统可能不再调 onBackPressed，这里补一个回调。 */
+    private var backCallback: Any? = null
+
+    /** 用 OnBackInvokedDispatcher 注册返回回调（API 33+）。 */
+    @android.annotation.TargetApi(android.os.Build.VERSION_CODES.TIRAMISU)
+    private fun registerBackInvoked() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        try {
+            val cb = object : android.window.OnBackInvokedCallback {
+                override fun onBackInvoked() {
+                    handleBack()
+                }
+            }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+            backCallback = cb
+        } catch (e: Throwable) {
+            // 老 ROM / 定制系统上可能不可用 —— onBackPressed 仍然兜底
+            Log.w(TAG, "注册预测式返回回调失败: ${e.message}")
+        }
+    }
+
+    @android.annotation.TargetApi(android.os.Build.VERSION_CODES.TIRAMISU)
+    private fun unregisterBackInvoked() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val cb = backCallback as? android.window.OnBackInvokedCallback ?: return
+        try {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+        } catch (ignored: Throwable) {
+        }
+        backCallback = null
+    }
+
+    /** 返回键的统一处理（onBackPressed 与预测式返回共用）。 */
+    private fun handleBack() {
+        when {
+            ::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE -> {
+                settingsPanel.visibility = View.GONE
+            }
+            fullscreen -> setFullscreen(false)
+            else -> {
+                // 已经没有东西可退了 → 走「完全退出」。
+                //
+                // ⚠️ 不能用 super.onBackPressed()：那样只会结束 Activity，
+                //    服务被停掉后 Windows 端发现"平板没在监听"，
+                //    会立刻把 App 重新拉起来 —— 用户看到的是"按返回键关不掉，
+                //    反而又弹回来"（2026-12-04 实测：t1028 → t1029）。
+                //    doExit() 会写退出标记，Windows 端就不再自动拉起。
+                try {
+                    doExit()
+                } catch (e: Throwable) {
+                    Log.w(TAG, "退出时出错，退回系统默认行为: ${e.message}")
+                    @Suppress("DEPRECATION")
+                    super.onBackPressed()
+                }
+            }
+        }
+    }
+
+    /** 打开/关闭设置浮层。 */
+    /**
+     * 完全退出程序。
+     *
+     * 光 `finish()` 是不够的 —— 服务是**前台服务**（START_STICKY）：
+     *   * 通知栏会一直挂着一条"正在监听 127.0.0.1:5000"的常驻通知；
+     *   * 端口 5000 还在监听，Windows 端还能连上来。
+     * 用户看到的是"程序还在跑"，只有从最近任务里划掉也不干净。
+     *
+     * 所以要：停服务（撤通知 + 关端口）→ 关 Activity → 清掉最近任务里的卡片。
+     */
+    private fun confirmExit() {
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("完全退出 ScreenLink？")
+            .setMessage("会停止投屏服务、断开 Windows 连接，并撤下常驻通知。\n" +
+                    "之后可以从桌面图标重新打开。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("退出") { _, _ -> doExit() }
+            .create()
+        dialog.show()
+    }
+
+    private fun doExit() {
+        Log.i(TAG, "用户请求完全退出")
+        // 先标记「用户主动退出」—— Windows 端重连时就不会再把本 App 拉起来了
+        QuitMarker.markQuit(this)
+        try {
+            service?.shutdown()
+        } catch (e: Exception) {
+            Log.w(TAG, "停止服务异常", e)
+        }
+        // onDestroy 里也会 stopService，这里先停一次，确保前台通知立刻撤掉
+        try {
+            stopService(Intent(this, ScreenLinkService::class.java))
+        } catch (e: Exception) {
+            Log.w(TAG, "stopService 异常", e)
+        }
+        finish()
+        // 把任务里所有 Activity 都清掉（不留"最近任务"卡片）
+        finishAffinity()
+    }
+
+    private fun toggleSettings() {
+        val showing = settingsPanel.visibility != View.VISIBLE
+        if (showing) refreshNetworkModeText()
+        settingsPanel.visibility = if (showing) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * 刷新设置面板底部的「连接方式」说明。
+     *
+     * 用户最常问的两个问题都能从这里直接看出来：
+     *   * "平板 IP 是多少？"（路由器不开广播时需要在 Windows 端手填）
+     *   * "现在能不能被连上？"（Wi-Fi 断了 / 客户端隔离 时 IP 会变成 `—`）
+     *
+     * 网络信息必须在**后台线程**取（`NetworkInterface` 会走系统调用，
+     * 主线程上偶发卡几十毫秒），取完再回主线程刷 UI。
+     */
+    private fun refreshNetworkModeText() {
+        tvNetworkMode.text = "连接方式：正在读取…"
+        Thread {
+            val text = try { buildNetworkModeText() }
+            catch (e: Exception) { "连接方式：读取失败（${e.message}）" }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) tvNetworkMode.text = text
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun buildNetworkModeText(): String {
+        val addr = com.screenlink.android.net.LanAddress.current(this)
+        val port = ScreenLinkService.PORT
+        val conn = service?.remoteAddress ?: ""
+        val netMode = service?.networkMode
+            ?: prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, false)
+
+        val lines = mutableListOf<String>()
+        if (netMode) {
+            lines += "连接方式：网络模式（WiFi / 局域网）"
+            if (addr != null) {
+                lines += "本机地址：${addr.ip}:$port"
+                lines += "Windows 端可自动发现，也可手动填这个 IP。"
+                lines += "网络：${addr.interfaceName}"
+            } else {
+                lines += "未检测到局域网地址 —— 请先连上 WiFi。"
+            }
+        } else {
+            lines += "连接方式：USB 模式（默认）"
+            lines += "端口只对 USB 开放，局域网里的设备连不进来。"
+            if (addr != null) {
+                lines += "已连 WiFi（${addr.ip}），打开上面的开关即可改用网络连接。"
+            }
+        }
+
+        if (conn.isNotEmpty()) lines += "当前连接：$conn"
+
+        return lines.joinToString("\n")
+    }
+
+    /** 断开按钮的文字随「是否已暂停」变化。 */
+    private fun updateDisconnectButton() {
+        if (!::btnDisconnect.isInitialized) return
+        btnDisconnect.text = if (service?.isPaused == true) "恢复等待" else "断开"
+    }
+
+    /** 更新网络模式开关下面那行说明。 */
+    private fun updateNetworkModeDesc(enabled: Boolean) {
+        tvNetworkModeDesc.text = if (enabled) {
+            "开：允许 Windows 通过同一个 WiFi 直连，不用插线"
+        } else {
+            "关：只接受 USB 线连接（默认，更安全）"
+        }
+
+        // 「手动连接 Windows」是网络模式专属：
+        // USB 模式下平板没法主动拨到 Windows（只能靠 adb forward 反过来连），
+        // 显示出来只会让人困惑，所以收起来。
+        if (::manualConnectBox.isInitialized) {
+            manualConnectBox.visibility = if (enabled) View.VISIBLE else View.GONE
+        }
+    }
+
+    /**
+     * 等待连接时显示引导页（告诉用户下一步做什么）；
+     * 一旦连上就隐藏，让画面完整占满屏幕。
+     *
+     * SurfaceView 是独立图层，默认盖在同级的普通 View 之上，
+     * 引导页会被遮住。因此等待期间让 SurfaceView 降级到 media overlay 层，
+     * 引导页就能显示在其上方；开始接收画面后再恢复为普通层级。
+     */
+    private fun applyWaitingHint(state: LinkState) {
+        val waiting = state.phase == LinkState.Phase.LISTENING ||
+                state.phase == LinkState.Phase.IDLE ||
+                state.phase == LinkState.Phase.CONNECTING
+        val target = if (waiting) View.VISIBLE else View.GONE
+        if (waitingHint.visibility != target) {
+            waitingHint.visibility = target
+            // 等待时隐藏 SurfaceView，否则它会盖住引导页（SurfaceView 层级最高）。
+            // 隐藏会导致 Surface 销毁，surfaceDestroyed 里会 detachSurface；
+            // 恢复可见时系统重建 Surface，surfaceCreated 里会重新 attachSurface。
+            videoView.visibility = if (waiting) View.INVISIBLE else View.VISIBLE
+        }
+        connected = !waiting
+    }
+
+    // ------------------------------------------------------------------
+    // 状态栏
+    // ------------------------------------------------------------------
+
+    override fun onLinkState(state: LinkState) {
+        applyWaitingHint(state)
+        updateDisconnectButton()
+
+        val newSize = state.width != videoWidth || state.height != videoHeight
+        if (newSize && state.width > 0 && state.height > 0) {
+            videoWidth = state.width
+            videoHeight = state.height
+            applyVideoLayout()
+        }
+
+        val phaseText = when (state.phase) {
+            LinkState.Phase.IDLE -> "未启动"
+            LinkState.Phase.LISTENING -> "等待连接"
+            LinkState.Phase.CONNECTING -> "正在连接…"
+            LinkState.Phase.CONNECTED -> "已连接"
+            LinkState.Phase.STREAMING -> "接收中"
+            LinkState.Phase.ERROR -> "错误"
+        }
+        val dot = when (state.phase) {
+            LinkState.Phase.STREAMING -> "●"
+            LinkState.Phase.ERROR -> "▲"
+            else -> "○"
+        }
+        val resolution = if (state.width > 0 && state.height > 0) "${state.width}x${state.height}" else "-"
+
+        // 状态行里带一个小标记，说明 Windows 现在停在登录界面。
+        //
+        // 以前是在下面弹一条红字「Windows 停在登录界面：平板上的点击/键盘都不生效」——
+        // 那句话已经不成立了：远程登录、C-A-D、虚拟 HID 驱动都做完了，
+        // 输入能直接进安全桌面，不需要再拿一条红字提醒用户「你得去工位上登录」。
+        // 只在顶栏留一个不起眼的标记，想看细节的看这里。
+        val loginMark = if (state.secureDesktop) "  |  登录界面" else ""
+
+        txtStatus.text = "$dot $phaseText  |  $resolution  |  ${state.fps} fps  |  延迟 ${state.latencyMs.toInt()} ms$loginMark"
+
+        val bitrateText = if (state.bitrate > 0) {
+            "%.1f Mbps".format(state.bitrate / 1000000f)
+        } else {
+            "-"
+        }
+        val remote = if (state.remote.isNotEmpty()) state.remote else "-"
+        val title = if (state.title.isNotEmpty()) state.title else "-"
+        txtInfo.text = "Windows: $remote   码率: $bitrateText   GOP: ${state.gopSeconds}s   源: $title"
+
+        // 第二行：设备名与提示信息
+        val dev = if (state.deviceName.isNotEmpty()) state.deviceName else "Android"
+        txtDetail.text = "设备: $dev   ${state.message}"
+
+        // 触摸回传开关与服务端状态保持一致
+        if (swTouchReturn.isChecked != service?.touchReturnEnabled) {
+            swTouchReturn.isChecked = service?.touchReturnEnabled ?: false
+        }
+
+        // 提示（按严重程度排优先级）：
+        //  1. 小窗/分屏运行 → 画面只占屏幕的一部分（很容易被误解成"显示不对"）
+        //  2. Windows 端采集不到画面 —— 链路是通的但没有帧，白屏/黑屏就是这个原因
+        //  3. Windows 会话已断开 —— 点击不会有反应
+        //  4. 画面被放大 —— 文字发虚
+        //
+        // ⚠️ 「画面被放大」的提示以前排在最后，而「停在登录界面」排在最前 ——
+        // 控制台停在登录界面时（正是最常投屏的状态）永远只看得到前一条，
+        // 用户完全不知道画面被放大了 1.6 倍。
+        // 现在改成**可以叠加**：把"画面被放大"的建议拼到主提示后面。
+        //
+        // 放大倍数按**实际渲染出来的矩形**算（小窗模式下不能按整个屏幕算）。
+        val upscale = actualUpscale(state)
+        val rawUpscaleAdvice = if (upscale > 1.05f && !nativeScale) {
+            " ｜ 画面被放大 ${"%.1f".format(upscale)}× → 点此切 1:1，文字才清晰"
+        } else ""
+
+        // 「画面被放大」这条提示**只显示 10 秒**就自动消失 ——
+        // 它只是个建议，一直挂着很烦人。
+        // 时间戳在提示出现时记下，消失条件满足后就不再显示；
+        // 用户切到 1:1（提示没了）会把时间戳清零，下次再放大又会提示 10 秒。
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (rawUpscaleAdvice.isEmpty()) {
+            upscaleHintSince = 0L
+        } else if (upscaleHintSince == 0L) {
+            upscaleHintSince = now
+        }
+        val upscaleExpired = upscaleHintSince != 0L &&
+                now - upscaleHintSince >= UPSCALE_HINT_MS
+        val upscaleAdvice = if (upscaleExpired) "" else rawUpscaleAdvice
+
+        // ⚠️ 提示条现在放在**顶栏下面**（不在画面上），所以文案要短 ——
+        //    一行放不下就会被截断，提示反而没用了。
+        when {
+            smallWindowMode -> {
+                txtHint.text = "当前是小窗模式：点此切换为全屏显示" + upscaleAdvice
+                txtHint.visibility = View.VISIBLE
+            }
+            state.noPicture -> {
+                txtHint.text = "Windows 端采集不到画面：控制台会话里没有已登录的用户" + upscaleAdvice
+                txtHint.visibility = View.VISIBLE
+            }
+            state.inputUnavailable -> {
+                txtHint.text = "Windows 会话已断开，点击平板暂时没反应" + upscaleAdvice
+                txtHint.visibility = View.VISIBLE
+            }
+            upscaleAdvice.isNotEmpty() -> {
+                txtHint.text = upscaleAdvice.removePrefix(" ｜ ")
+                txtHint.visibility = View.VISIBLE
+            }
+            else -> {
+                txtHint.visibility = View.GONE
+            }
+        }
+
+        // 刚收到「已发送 Ctrl+Alt+Del」的回执 → 弹个 toast 确认
+        val cad = service?.cadEvent ?: 0L
+        if (cad != lastCadEvent) {
+            lastCadEvent = cad
+            if (cad != 0L) {
+                val failed = service?.cadFailedState == true
+                Toast.makeText(
+                    this,
+                    if (failed) "Ctrl+Alt+Del 送达失败：目标会话没有登录用户"
+                    else "已向目标会话发送 Ctrl+Alt+Del",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 投屏会话选择
+    // ------------------------------------------------------------------
+
+    /**
+     * Windows 端上报了可投屏的会话列表。
+     * 在设置浮层里列出这些会话，点一下就切换过去。
+     */
+    override fun onSessionsChanged(sessions: List<SessionEntry>) {
+        runOnUiThread { renderSessionList(sessions) }
+    }
+
+    /**
+     * Windows 端上报了显示器列表（主屏 / 副屏）。
+     *
+     * 填进设置浮层里的下拉框：整个虚拟桌面 + 每个显示器。
+     * 选哪个就告诉 Windows 端切到哪个 —— 分辨率变了 Windows 会重发流参数，
+     * 平板这边据此重建解码器。
+     */
+    override fun onDisplaysChanged(displays: List<DisplayEntry>) {
+        runOnUiThread { renderDisplayList(displays) }
+    }
+
+    /** 下拉框里的每一项：整个桌面 / 各个显示器。 */
+    private data class DisplayChoice(
+        val index: Int,          // -1 = 整个虚拟桌面
+        val label: String
+    )
+
+    private var displayChoices: List<DisplayChoice> = emptyList()
+
+    /**
+     * 程序化设置选中项时记下"期望的下标"。
+     *
+     * ⚠️ 不能用"标志位"来抑制回调 —— Android 的 `onItemSelected` 是
+     *    **异步投递**的，标志位在回调真正执行时早就复位了，
+     *    于是"刚连上"就会无谓地切一次显示器（解码器重建、画面闪一下）。
+     *    改成比对下标：这次回调是我们自己设的就忽略。
+     */
+    private var expectedDisplayPosition: Int? = null
+
+    /** Windows 端上报的显示器（主屏 / 副屏）。 */
+    private var windowsDisplays: List<DisplayEntry> = emptyList()
+
+    private fun renderDisplayList(displays: List<DisplayEntry>) {
+        windowsDisplays = displays
+        val spinner = findViewById<Spinner>(R.id.spDisplay) ?: return
+        val desc = findViewById<TextView>(R.id.tvDisplayDesc)
+
+        // 第一项永远是「整个桌面」
+        val choices = mutableListOf(DisplayChoice(-1, "整个桌面"))
+        choices += displays.map {
+            val kind = if (it.isPrimary) "主屏" else "副屏"
+            DisplayChoice(it.index, "$kind · ${it.width}×${it.height}")
+        }
+        displayChoices = choices
+
+        val adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            choices.map { it.label }
+        )
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+
+        // 选中当前正在投的那个 —— 并记住下标，好把随之而来的回调忽略掉
+        val current = service?.selectedDisplayIndex ?: -1
+        val pos = choices.indexOfFirst { it.index == current }.let { if (it < 0) 0 else it }
+        expectedDisplayPosition = pos
+        spinner.setSelection(pos, false)
+
+        spinner.isEnabled = displays.isNotEmpty()
+        desc.text = if (displays.isEmpty()) {
+            "Windows 端没有上报显示器（只有一个屏幕时直接投整个桌面）"
+        } else if (displays.none { !it.isPrimary }) {
+            // Windows 只接了一块屏 —— 说清楚"为什么没有副屏"，别让人以为功能坏了
+            "Windows 只接了一块屏（${displays[0].width}×${displays[0].height}），没有副屏可切。\n" +
+                "接一个副显示器后这里会出现「副屏」选项。"
+        } else {
+            "选 Windows 的哪块屏幕投过来（当前：${choices[pos].label}）"
+        }
+
+        updateSecondaryButton()
+    }
+
+    /**
+     * 顶栏「副屏」按钮的状态。
+     *
+     * 没有副屏时**不禁用**按钮 —— 禁用的按钮点了毫无反应，
+     * 用户只会觉得"这功能坏了"。保持可点，点一下告诉他为什么不行。
+     */
+    private fun updateSecondaryButton() {
+        val btn = findViewById<Button>(R.id.btnSecondary) ?: return
+        val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
+        btn.text = if (secondary == null) "副屏" else "副屏·${secondary.width}×${secondary.height}"
+        btn.alpha = if (secondary == null) 0.6f else 1f
+    }
+
+    /**
+     * 点「副屏」：在"整个桌面"和"副显示器"之间来回切。
+     *
+     * 第一次点 = 切到副屏（平板变成 Windows 的第二块屏幕）；
+     * 已经副屏了再点 = 切回主屏 / 整个桌面。
+     */
+    private fun toggleSecondaryDisplay() {
+        val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
+        if (secondary == null) {
+            Toast.makeText(
+                this,
+                "Windows 只有一块屏幕，没有副屏可切。\n" +
+                    "接一个副显示器（或 HDMI 欺骗器）后就能用了。",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        val current = service?.selectedDisplayIndex ?: -1
+        val target = if (current == secondary.index) -1 else secondary.index
+        service?.requestDisplay(target)
+        Log.i(TAG, "副屏按钮: $current -> $target")
+    }
+
+    private fun renderSessionList(sessions: List<SessionEntry>) {
+        val container = findViewById<LinearLayout>(R.id.sessionList) ?: return
+        val hint = findViewById<TextView>(R.id.tvSessionHint)
+
+        container.removeAllViews()
+
+        if (sessions.isEmpty()) {
+            hint.text = "等待 Windows 端上报会话…"
+            return
+        }
+
+        hint.text = "点一下切换要投屏的 Windows 会话"
+
+        val current = service?.currentSessionId ?: -1
+
+        for (entry in sessions) {
+            val row = TextView(this).apply {
+                text = if (entry.id == current) "● ${entry.display()}" else "○ ${entry.display()}"
+                textSize = 13f
+                setTextColor(if (entry.id == current) 0xFFE4E6EB.toInt() else 0xFFBFC4CE.toInt())
+                setPadding(0, 14, 0, 14)
+                isClickable = true
+                setOnClickListener {
+                    if (entry.id == current) return@setOnClickListener
+                    val ok = service?.requestSession(entry.id) ?: false
+                    if (ok) {
+                        Toast.makeText(this@MainActivity, "正在切换到 ${entry.display()}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "尚未连接到 Windows 端", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            container.addView(row)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 沉浸式全屏
+    // ------------------------------------------------------------------
+
+    private fun enterImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            or View.SYSTEM_UI_FLAG_FULLSCREEN
+                            or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    )
+        }
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
+
+        /**
+         * 校准滑块的「中点」。
+         *
+         * 滑块范围 0..2*CALIB_CENTER（= 0..100），中点 50 对应偏移 0，
+         * 所以实际偏移 = (progress - 50) / 1000f，即 -5% .. +5%。
+         *
+         * 之所以不用 SeekBar.setMin(-50)（更直观）：那是 API 26 才有的方法，
+         * 本项目 minSdk = 24，在 Android 7.x 上会 NoSuchMethodError 崩溃。
+         */
+        private const val CALIB_CENTER = 50
+
+        /** 触摸校准偏移（归一化坐标）。 */
+        private const val KEY_CALIB_X = "calib_x"
+        private const val KEY_CALIB_Y = "calib_y"
+
+        /** SharedPreferences 里"1:1 原始像素显示"的键。 */
+        private const val KEY_NATIVE_SCALE = "nativeScale"
+
+        /** 上次手动填的 Windows IP。 */
+        private const val KEY_WINDOWS_IP = "windowsIp"
+
+        /**
+         * 「中文由 Windows 组合」开关。
+         *
+         * true = 平板只推拼音字母，由 Windows 自己的输入法组合候选。
+         * 默认 false（平板输入法先组合好，Windows 不用装输入法）。
+         */
+        private const val KEY_WINDOWS_IME = "windowsIme"
+
+        /** 全屏下顶栏/详情栏自动隐藏的延迟（毫秒）。 */
+        private const val CHROME_AUTO_HIDE_MS = 3000L
+
+        /** 「画面被放大」提示显示多久后自动消失（毫秒）。 */
+        private const val UPSCALE_HINT_MS = 10_000L
+    }
+}

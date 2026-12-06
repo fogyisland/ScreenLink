@@ -1,0 +1,55 @@
+; probeWdm —— 纯 WDM 探针（对照实验用）
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerString%
+DriverVer=01/01/2026,1.0.0.0
+CatalogFile=probewdm.cat
+PnpLockdown=1
+
+[ControlFlags]
+ExcludeFromSelect=*
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskDesc%,,,
+
+[SourceDisksFiles]
+probewdm.sys=1
+
+[Manufacturer]
+%ManufacturerString%=Standard,NTx86,ntamd64,ntarm64.10.0...22000
+
+[Standard.NTx86]
+%DeviceDesc%=Device,Root\probeWdm
+
+[Standard.NtAMD64]
+%DeviceDesc%=Device,Root\probeWdm
+
+[Standard.ntarm64.10.0...22000]
+%DeviceDesc%=Device,Root\probeWdm
+
+[Device.NT]
+CopyFiles=KMDriverCopy
+
+[Device.NT.Services]
+AddService=probeWdm,0x00000002,Service_Inst
+
+[Service_Inst]
+DisplayName=%SvcDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\probewdm.sys
+
+[KMDriverCopy]
+probewdm.sys
+
+[Strings]
+ManufacturerString="ScreenLink"
+DeviceDesc="ScreenLink Probe WDM"
+SvcDesc="ScreenLink Probe WDM"
+DiskDesc="ScreenLink Probe WDM Install Disk"

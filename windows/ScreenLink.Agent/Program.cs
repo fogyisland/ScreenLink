@@ -1,0 +1,927 @@
+﻿using System.Text;
+using ScreenLink.Windows.Core;
+using ScreenLink.Windows.Core.Capture;
+using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Core.Protocol;
+using ScreenLink.Windows.Core.Transport;
+
+namespace ScreenLink.Agent;
+
+/// <summary>
+/// ScreenLink 代理进程 —— 真正干活的那个。
+///
+/// 它由服务（Session 0）在**交互式会话**中拉起，因为只有那里才能访问桌面：
+///   - Session 0 的窗口站是 Service-0x0-xxx$，看不到用户桌面；
+///   - 抓不到屏幕、枚举不到窗口（已实测）。
+///
+/// 代理职责：采集 → H.264 编码 → 经 ADB 隧道推给安卓平板，
+/// 并把平板回传的触摸注入到 Windows。
+/// </summary>
+internal static class Program
+{
+    private static readonly object _logLock = new();
+    private static StreamWriter? _logWriter;
+
+    private static async Task<int> Main(string[] args)
+    {
+        // 最早期就把日志建起来：Agent 可能在初始化阶段就退出，
+        // 有了这个文件才能定位问题。
+        string configPath = GetArg(args, "--config") ?? OptionsStore.ConfigPath;
+        SetupLoggingEarly(configPath);
+
+        string sessionId = GetArg(args, "--session") ?? "-1";
+
+        Log($"ScreenLink Agent 启动 (PID {Environment.ProcessId}, Session {GetCurrentSessionId()}"
+            + (sessionId != "-" ? $", 由服务拉起于 Session {sessionId}" : "") + ")");
+        Log($"配置文件: {configPath}");
+
+        // 编码器的诊断信息（协商结果、色彩属性是否被接受）写进日志。
+        // 没这条的话，"画面偏色"这种问题在日志里完全看不出来。
+        ScreenLink.Windows.Core.Media.H264Encoder.Diagnostic += Log;
+
+        // 设置环境变量，让 Core 里的 OptionsStore 用同一个配置目录
+        if (!string.IsNullOrEmpty(Path.GetDirectoryName(configPath)))
+            Environment.SetEnvironmentVariable("SCREENLINK_CONFIG_DIR", Path.GetDirectoryName(configPath)!);
+
+        ServiceOptions options;
+        try
+        {
+            options = OptionsStore.Load();
+        }
+        catch (Exception ex)
+        {
+            Log($"读取配置失败: {ex.Message}");
+            return 1;
+        }
+
+        if (!options.Enabled)
+        {
+            Log("配置 Enabled=false，Agent 退出。");
+            return 0;
+        }
+
+        // 采集路径基准测试（--capbench 或 %ProgramData%\ScreenLink\capbench.flag）——
+        // 必须在**真正采集的那个会话里**跑（代理所在会话），否则量的不是同一块桌面。
+        if (HasArg(args, "--capbench") || File.Exists(CapBenchFlag))
+        {
+            Log("=== 采集路径基准测试 ===");
+            try
+            {
+                Log(ScreenLink.Windows.Core.Capture.ScreenCapture.BenchmarkCapture());
+            }
+            catch (Exception ex)
+            {
+                Log("基准测试失败: " + ex.Message);
+            }
+
+            // 再跑一下"各种读屏路径"的对比
+            try
+            {
+                Log("=== 各种读屏路径对比 ===");
+                Log(ScreenLink.Windows.Core.Capture.DcBench.Run());
+            }
+            catch (Exception ex)
+            {
+                Log("读屏路径对比失败: " + ex.Message);
+            }
+
+            try { if (File.Exists(CapBenchFlag)) File.Delete(CapBenchFlag); } catch { }
+            if (HasArg(args, "--capbench")) return 0;
+        }
+
+        // 采集线程必须挂在交互式桌面上（服务启动代理时继承的是服务进程的桌面，
+        // 那样 GetDC(NULL) 无效，抓不到整个屏幕）。在创建任何窗口之前做。
+        //
+        // 桌面选择：
+        //   input   = 输入桌面 —— 物理屏幕当前正在显示的内容
+        //             （控制台被锁定时就是 Winlogon 锁屏，和 TigerVNC 一致）
+        //   default = 会话默认桌面 WinSta0\Default
+        //             （控制台被锁定时是用户桌面最后一帧画面）
+        bool wantDefaultDesktop =
+            options.CaptureDesktop.Equals("default", StringComparison.OrdinalIgnoreCase);
+
+        if (wantDefaultDesktop)
+        {
+            if (Win32.AttachThreadToSessionDesktop("WinSta0", "Default", out string dDetail))
+                Log($"桌面: {dDetail}");
+            else
+                Log($"切到会话默认桌面失败: {dDetail}");
+        }
+        else if (Win32.AttachThreadToDefaultDesktop(out string detail))
+        {
+            Log($"桌面: {detail}");
+        }
+        else
+        {
+            Log($"切到交互式桌面失败: {detail}");
+            // 兜底：输入桌面打不开（会话锁定/断开）时，退回会话默认桌面
+            if (Win32.AttachThreadToSessionDesktop("WinSta0", "Default", out string d2))
+                Log($"已退回会话默认桌面: {d2}");
+            else
+                Log($"退回会话默认桌面也失败: {d2}");
+        }
+
+        // 自检：确认自己确实在交互式会话里、能看到桌面。
+        // 服务在 Session 0 启动本进程时，如果窗口站/桌面不对，这里会立刻暴露。
+        try { SelfCheck(); }
+        catch (Exception ex) { Log($"自检失败: {ex.Message}"); }
+
+        // 显示分辨率：配置里指定了就在**控制台会话**里把物理屏切过去。
+        // 必须在代理里做 —— 我们自己的 RDP 会话切的是远程显示适配器，跟物理屏无关。
+        try { ApplyDisplayMode(options.DisplayMode); }
+        catch (Exception ex) { Log($"切换显示分辨率失败: {ex.Message}"); }
+
+        try
+        {
+            var disp = ReadDisplayInfo();
+            if (disp.Modes.Count > 0)
+                Log($"物理屏当前模式: {disp.Mode}；可用模式: {string.Join(", ", disp.Modes)}");
+            else
+                Log("不在控制台会话里，不报告物理屏模式（设置窗口里会显示「—」）");
+        }
+        catch { }
+
+        // 查找 adb（USB 模式必需；WiFi 模式可以没有）
+        string? adbPath = AdbTunnel.FindAdb();
+        if (adbPath is null)
+        {
+            bool wifiOnly = (options.LinkMode ?? "auto").Trim().ToLowerInvariant()
+                is "wifi" or "lan" or "network";
+
+            if (wifiOnly)
+            {
+                Log("没找到 adb.exe —— WiFi 模式不需要，继续。");
+            }
+            else
+            {
+                Log("找不到 adb.exe，无法建立 USB 隧道。请把 platform-tools 放到程序目录 tools\\platform-tools 下，" +
+                    "或在设置里把链路模式改成「WiFi」。");
+                return 2;
+            }
+        }
+        else
+        {
+            Log($"使用 adb: {adbPath}");
+        }
+
+        // AdbTunnel 的构造函数要求路径非空；WiFi 模式下用一个不存在的路径占位，
+        // 只要不调它的方法就不会有问题（监督循环在 WiFi 分支里完全不走 adb）。
+        using var adb = new AdbTunnel(adbPath ?? "adb.exe");
+
+        // ⚠️ AdbTunnel 里的诊断以前是 Console.WriteLine —— Agent 是 WinExe，没有控制台，
+        //    这条诊断在生产环境会彻底消失。转发到 Agent 自己的日志通道。
+        adb.Log += Log;
+
+        var runner = new LinkSessionRunner(adb)
+        {
+            Fps = options.Fps,
+            Bitrate = options.Bitrate,
+            Sharpen = options.Sharpen,
+            MaxWidth = options.MaxWidth,
+            MaxHeight = options.MaxHeight,
+            TouchReturn = options.TouchReturn,
+            AutoWakeConsole = options.AutoWakeConsole,
+            EncoderPreference = ParseEncoderPreference(options.Encoder),
+            RateControl = options.RateControl,
+            EncoderQuality = options.EncoderQuality,
+            GopLength = options.GopLength,
+            CaptureThreads = options.CaptureThreads,
+            LinkMode = options.LinkMode,
+            WifiHost = options.WifiHost,
+            WifiPort = options.WifiPort,
+            DiscoveryPort = options.DiscoveryPort,
+            DiscoveryTimeoutMs = options.DiscoveryTimeoutMs,
+            AndroidPackage = options.AndroidPackage,
+            AndroidActivity = options.AndroidActivity,
+        };
+
+        runner.Log += Log;
+
+        // 选输入注入后端：默认 SendInput（现有方式）；
+        // 装了虚拟 HID 驱动的话可以切过去（能在安全桌面上打字）。
+        runner.UseInputMethod(options.InputMethod);
+        runner.StateChanged += state =>
+            Log($"链路状态: {state}");
+        runner.StatsReceived += (fps, ms) =>
+            Log($"平板端: {fps} fps, 延迟 {ms:F1} ms");
+
+        // 退出信号（平板端请求切换会话时也会触发）
+        var exitEvent = new ManualResetEventSlim(false);
+
+        // ------------------------------------------------------------------
+        // 托盘图标：由**服务**负责拉起设置窗口
+        // ------------------------------------------------------------------
+        //
+        // ⚠️ 不要在这里拉！代理守的是**物理控制台会话**，
+        //    而那个会话常常停在**登录界面**（没有 explorer → 没有通知区）
+        //    → 图标建出来也显示不出来。
+        //    真正有人登录的会话（用户实际在用的那个）才有任务栏，
+        //    所以由服务把设置窗口放到那个会话里 —— 见 SessionAgentManager.EnsureControlPanel。
+
+        // 采集一直失败（比如物理控制台会话被重建了，我们待在一个失效的会话里）→
+        // 退出自己，让服务在**当前**的控制台会话里重新拉起。
+        runner.CaptureStalled += reason =>
+        {
+            Log($"采集停滞，退出代理等待服务重新拉起：{reason}");
+            exitEvent.Set();
+        };
+
+        // 会话列表：平板端可以选择投哪个 Windows 会话。
+        // 列表由服务（Session 0，唯一能枚举全部会话的进程）写到共享文件里。
+        runner.SessionCatalogProvider = () => SessionCatalog.ReadSessions();
+
+        // 平板端点了某个会话 → 记下来交给服务处理，然后自己退出，
+        // 服务会在目标会话里重新拉起代理。
+        runner.SelectSessionRequested += sessionId =>
+        {
+            Log($"平板端请求切换到会话 {sessionId}");
+            SessionCatalog.RequestSession(sessionId);
+            Log("已通知服务，正在切换会话…");
+            exitEvent.Set();
+        };
+
+        // 采集目标：按配置解析（窗口标题可能还没打开，需要重试）
+        runner.Target = CaptureTargetFactory.Create(options, Log);
+
+        Log("开始自动连接（等待 USB 设备接入）…");
+        runner.Start();
+
+        // 周期检查目标窗口是否还在（窗口可能被关闭/重开），必要时重新解析
+        using var cts = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            while (!cts.Token.IsCancellationRequested)
+            {
+                try { await Task.Delay(15_000, cts.Token); }
+                catch (OperationCanceledException) { break; }
+
+                try
+                {
+                    if (runner.Target.Kind != SourceKind.Window) continue;
+
+                    bool alive = Win32.IsWindow(runner.Target.WindowHandle);
+                    if (!alive)
+                    {
+                        Log("目标窗口已关闭，重新解析采集目标…");
+                        runner.Target = CaptureTargetFactory.Create(options, Log);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"检查采集目标失败: {ex.Message}");
+                }
+            }
+        }, cts.Token);
+
+        // 周期性能统计：看清时间花在采集 / 编码 / 发送哪一段
+        long lastStatBytes = 0;
+        long lastStatFrames = 0;
+        var lastStatAt = DateTime.UtcNow;
+        _ = Task.Run(async () =>
+        {
+            while (!cts.Token.IsCancellationRequested)
+            {
+                try { await Task.Delay(10_000, cts.Token); }
+                catch (OperationCanceledException) { break; }
+
+                // ⚠️ 以前这里是一个"吞掉一切"的最外层 `catch { }`，
+                //    把下面每一步都罩住了 —— 任何一处持续抛异常都会：
+                //      * 用户改画质**毫无反应且日志无痕**（ApplyConfigChanges 被跳过）；
+                //      * health 文件停更 → 服务的 CheckConsoleFallback 拿不到心跳
+                //        → 可能误判"控制台没画面"而退回 RDP 会话（违反 LockSession 承诺）。
+                //    所以改成 **per-step try/catch，每一步失败都记一条日志**，
+                //    互不拖累；正常路径的行为完全不变。
+
+                // ① 性能统计：纯读 + 打日志，失败不影响任何东西。
+                try
+                {
+                    if (runner.VideoSize.Width > 0)
+                    {
+                        // 实测码率：编码器**不一定**真的按配置的码率输出，
+                        // 只看配置值会误判"码率够高"。这里统计真实字节数。
+                        long bytesNow = runner.BytesSent;
+                        long framesNow = runner.FramesSent;
+                        double secs = (DateTime.UtcNow - lastStatAt).TotalSeconds;
+                        double mbps = secs > 0.5 ? (bytesNow - lastStatBytes) * 8.0 / secs / 1_000_000 : 0;
+                        double avgFrameKB = framesNow > lastStatFrames
+                            ? (bytesNow - lastStatBytes) / (double)(framesNow - lastStatFrames) / 1024.0
+                            : 0;
+                        lastStatBytes = bytesNow;
+                        lastStatFrames = framesNow;
+                        lastStatAt = DateTime.UtcNow;
+
+                        Log($"统计: {runner.MeasuredFps:F1} fps @ {runner.VideoSize.Width}x{runner.VideoSize.Height}"
+                            + $" | 采集 {runner.LastCaptureMs:F1} ms, 编码 {runner.LastEncodeMs:F1} ms, 发送 {runner.LastSendMs:F1} ms"
+                            + $" | 链路往返(RTT) {runner.LinkRttMs:F1} ms"
+                            + $" | 已发 {runner.FramesSent} 帧"
+                            + $" | 实测码率 {mbps:F1} Mbps (设定 {runner.Bitrate / 1_000_000:F1} Mbps, 均帧 {avgFrameKB:F0} KB)");
+
+                        if (!string.IsNullOrEmpty(runner.LastCaptureTimings))
+                        {
+                            Log($"      采集拆解: {runner.LastCaptureTimings}");
+                        }
+                    }
+                }
+                catch (Exception ex) { Log($"统计信息失败: {ex.Message}"); }
+
+                // ② 汇报健康状态：服务据此判断"这个会话到底有没有画面"。
+                //    控制台没人登录、也没接显示器时采集一直是黑的，
+                //    服务会自动退回交互式会话（而不是让平板一直黑屏）。
+                //
+                //    顺便把推流统计也写进去 —— 设置窗口靠它显示实时数据
+                //   （推流由代理做的时候，窗口里不能是一排"—"）。
+                //
+                //    ⚠️ **必须独立成一步**：心跳上报不能被别的事拖累
+                //    （health 停更 → 服务可能误判"控制台没画面" → 退回 RDP 会话）。
+                try
+                {
+                    var size = runner.VideoSize;
+                    var disp = ReadDisplayInfo();
+                    SessionCatalog.WriteHealth(
+                        GetCurrentSessionId(),
+                        runner.FramesSent > 0,
+                        runner.FramesSent > 0 ? "" : "尚未采到任何画面",
+                        fps: runner.MeasuredFps,
+                        width: size.Width,
+                        height: size.Height,
+                        encoder: runner.EncoderName,
+                        framesSent: runner.FramesSent,
+                        deviceName: runner.TabletDisplayName,
+                        onSecureDesktop: ScreenLink.Windows.Core.Capture.ScreenCapture.IsOnSecureDesktop(),
+                        hidAvailable: runner.IsHidAvailable,
+                        injectionTried: runner.InputInjectionTried,
+                        injectionWorks: runner.InputInjectionWorks,
+                        transport: runner.ActiveTransport,
+                        displayMode: disp.Mode,
+                        displayModes: disp.Modes,
+                        encoderHardware: runner.EncoderIsHardware);
+                }
+                catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
+
+                // ③ 调试：放一个 save-frame.flag 文件 → 把当前采集到的帧存成 PNG，
+                //    方便和"平板上看到的"逐像素对比。
+                try { TrySaveFrame(runner); }
+                catch (Exception ex) { Log($"保存调试帧失败: {ex.Message}"); }
+
+                // ④ 调试：放 simulate-blank.flag → 假装屏幕采集返回全黑；
+                //      再放 simulate-nonsecure.flag → 假装不在安全桌面上。
+                //    用来复现/验证"屏幕黑 → 改抓窗口 → 抓到登录界面 → 链路断掉"这条链路。
+                try { TrySimulateFlags(runner); }
+                catch (Exception ex) { Log($"应用调试开关失败: {ex.Message}"); }
+
+                // ⑤ 驱动可能是在服务运行期间才装上的 —— 定期探一下，
+                //    装上了就自动切到虚拟 HID 注入（能在安全桌面上打字）。
+                try { runner.RefreshInputMethod(); }
+                catch (Exception ex) { Log($"刷新输入注入方式失败: {ex.Message}"); }
+
+                // ⑥ 重新读配置：设置窗口改的是**同一个文件**，
+                //    这里读到了就立刻生效（不用重启服务）。
+                //    ⚠️ 这一步以前被最外层 catch 吞掉 → 用户改画质毫无反应且日志无痕。
+                try { ApplyConfigChanges(runner, options); }
+                catch (Exception ex) { Log($"应用配置变化失败: {ex.Message}"); }
+            }
+        }, cts.Token);
+
+        /// <summary>
+        /// 定期读配置文件，把改过的设置套到正在跑的会话上。
+        ///
+        /// 配置文件是**唯一数据源**：服务、代理、设置窗口读的都是
+        /// %ProgramData%\ScreenLink\screenlink.json。
+        /// 用户在设置窗口里改一下 → 写回同一个文件 → 这里读到 → 立刻生效。
+        /// </summary>
+        static void ApplyConfigChanges(LinkSessionRunner runner, ServiceOptions last)
+        {
+            var now = OptionsStore.Load();
+
+            if (now.Fps != last.Fps)
+            {
+                runner.Fps = now.Fps;
+                runner.RequestEncoderRebuild();
+                Log($"配置变化：帧率 → {now.Fps}");
+            }
+            if (now.Bitrate != last.Bitrate)
+            {
+                runner.Bitrate = now.Bitrate;
+                runner.RequestEncoderRebuild();
+                Log($"配置变化：码率 → {now.Bitrate / 1_000_000.0:F0} Mbps");
+            }
+            if (now.MaxWidth != last.MaxWidth || now.MaxHeight != last.MaxHeight)
+            {
+                runner.MaxWidth = now.MaxWidth;
+                runner.MaxHeight = now.MaxHeight;
+                Log($"配置变化：分辨率上限 → {now.MaxWidth}×{now.MaxHeight}");
+            }
+            if (Math.Abs(now.Sharpen - last.Sharpen) > 0.001)
+            {
+                runner.Sharpen = now.Sharpen;
+                Log($"配置变化：预锐化 → {now.Sharpen:F2}");
+            }
+            if (now.TouchReturn != last.TouchReturn)
+            {
+                runner.TouchReturn = now.TouchReturn;
+                Log($"配置变化：触摸回传 → {(now.TouchReturn ? "开" : "关")}");
+            }
+            if (!string.Equals(now.Encoder, last.Encoder, StringComparison.OrdinalIgnoreCase))
+            {
+                runner.EncoderPreference = ParseEncoderPreference(now.Encoder);
+                runner.RequestEncoderRebuild();
+                Log($"配置变化：编码器 → {now.Encoder}");
+            }
+            if (!string.Equals(now.RateControl, last.RateControl, StringComparison.OrdinalIgnoreCase) ||
+                now.EncoderQuality != last.EncoderQuality || now.GopLength != last.GopLength)
+            {
+                runner.RateControl = now.RateControl;
+                runner.EncoderQuality = now.EncoderQuality;
+                runner.GopLength = now.GopLength;
+                runner.RequestEncoderRebuild();
+                Log($"配置变化：码率控制 → {now.RateControl}，质量 {now.EncoderQuality}，GOP {now.GopLength}");
+            }
+            if (now.CaptureThreads != last.CaptureThreads)
+            {
+                runner.CaptureThreads = now.CaptureThreads;
+                Log($"配置变化：采集线程 → {now.CaptureThreads}");
+            }
+            if (!string.Equals(now.Source, last.Source, StringComparison.OrdinalIgnoreCase))
+            {
+                // 采集源变了 → 重新解析（窗口可能还没开，工厂内部会重试）
+                runner.Target = CaptureTargetFactory.Create(now, Log);
+                Log($"配置变化：采集源 → {now.Source}（{runner.Target.Title}）");
+            }
+
+            // 链路模式 / 平板地址
+            //
+            // ⚠️ 改这两项要**主动断开当前连接**，否则监督循环不会重新选路：
+            // 它正卡在 `await _streamTask` 上，链路模式变了它也不知道。
+            // 断开后监督循环走到下一轮，就会按新模式重连。
+            bool linkChanged =
+                !string.Equals(now.LinkMode, last.LinkMode, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(now.WifiHost, last.WifiHost, StringComparison.OrdinalIgnoreCase) ||
+                now.WifiPort != last.WifiPort;
+
+            if (linkChanged)
+            {
+                runner.LinkMode = now.LinkMode;
+                runner.WifiHost = now.WifiHost;
+                runner.WifiPort = now.WifiPort;
+                runner.DiscoveryPort = now.DiscoveryPort;
+                runner.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
+                Log($"配置变化：连接方式 → {now.LinkMode}" +
+                    (string.IsNullOrWhiteSpace(now.WifiHost) ? "（自动发现）" : $"（{now.WifiHost}）"));
+                runner.RestartLink();
+            }
+
+            // 显示分辨率（物理屏模式）
+            if (!string.Equals(now.DisplayMode, last.DisplayMode, StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"配置变化：显示分辨率 → {(string.IsNullOrWhiteSpace(now.DisplayMode) ? "（不接管）" : now.DisplayMode)}");
+                try { ApplyDisplayMode(now.DisplayMode); }
+                catch (Exception ex) { Log($"切换显示分辨率失败: {ex.Message}"); }
+            }
+
+            // 把"当前生效值"记下来，下一轮好比较
+            last.Fps = now.Fps;
+            last.Bitrate = now.Bitrate;
+            last.MaxWidth = now.MaxWidth;
+            last.MaxHeight = now.MaxHeight;
+            last.Sharpen = now.Sharpen;
+            last.TouchReturn = now.TouchReturn;
+            last.Source = now.Source;
+            last.Encoder = now.Encoder;
+            last.RateControl = now.RateControl;
+            last.EncoderQuality = now.EncoderQuality;
+            last.GopLength = now.GopLength;
+            last.CaptureThreads = now.CaptureThreads;
+            last.LinkMode = now.LinkMode;
+            last.WifiHost = now.WifiHost;
+            last.WifiPort = now.WifiPort;
+            last.DiscoveryPort = now.DiscoveryPort;
+            last.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
+            last.DisplayMode = now.DisplayMode;
+        }
+
+        // 等待退出信号
+        // （WinExe 没有控制台，Ctrl+C 不会来；这条只是保险，包在 try 里）
+        try { Console.CancelKeyPress += (_, e) => { e.Cancel = true; exitEvent.Set(); }; } catch { }
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => exitEvent.Set();
+
+        exitEvent.Wait();
+        Log("Agent 退出。");
+
+        try { await runner.StopAsync(); } catch { }
+        CloseLogging();
+        return 0;
+    }
+
+    // ---------- 显示分辨率 ----------
+
+    /// <summary>
+    /// 把控制台会话（物理屏）切到配置里指定的模式。
+    ///
+    /// ⚠️ 只有**控制台会话**能改物理屏的模式：
+    ///   * RDP 会话里的显示器是"远程显示适配器"，切它没意义；
+    ///   * Session 0 里没有桌面，也切不了。
+    /// 所以不在控制台会话时直接跳过（不报错，免得日志里一堆误导）。
+    /// </summary>
+    private static void ApplyDisplayMode(string mode)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            Log("显示分辨率：配置未指定，保持系统当前模式");
+            return;
+        }
+
+        if (!TryParseDisplayMode(mode, out int w, out int h, out int hz))
+        {
+            Log($"显示分辨率：无法解析「{mode}」（应该是 2560x1440@30 这种格式）");
+            return;
+        }
+
+        if (GetCurrentSessionId() != (int)Win32.WTSGetActiveConsoleSessionId())
+        {
+            Log($"显示分辨率：当前不在控制台会话（Session {GetCurrentSessionId()}），" +
+                $"跳过切换 {w}x{h}@{hz} —— 只有控制台会话能改物理屏的模式");
+            return;
+        }
+
+        string before = DisplayModes.Current();
+        var (ok, message) = DisplayModes.Set(w, h, hz);
+        Log($"显示分辨率：{before} → {w}x{h}" + (hz > 0 ? $"@{hz}" : "") +
+            $" —— {(ok ? "成功" : "失败")}（{message}）");
+
+        if (ok) Log($"显示分辨率：切换后当前模式 {DisplayModes.Current()}");
+    }
+
+    /// <summary>解析 "2560x1440@30" / "2560x1440" / "2560×1440@60Hz"。</summary>
+    private static bool TryParseDisplayMode(string text, out int width, out int height, out int hz)
+    {
+        width = height = hz = 0;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+
+        string s = text.Trim().ToLowerInvariant().Replace("×", "x").Replace(" ", "");
+        int at = s.IndexOf('@');
+        string sizePart = at >= 0 ? s[..at] : s;
+        if (at >= 0)
+        {
+            string hzPart = s[(at + 1)..].Replace("hz", "");
+            if (!int.TryParse(hzPart, out hz)) hz = 0;
+        }
+
+        string[] parts = sizePart.Split('x');
+        if (parts.Length != 2) return false;
+        return int.TryParse(parts[0], out width) && int.TryParse(parts[1], out height);
+    }
+
+    /// <summary>
+    /// 物理屏当前模式 + 可用模式列表（写进 health 给设置窗口填下拉框）。
+    /// 不在控制台会话时返回空 —— 那个会话枚举到的不是物理屏。
+    /// </summary>
+    private static (string Mode, List<string> Modes) ReadDisplayInfo()
+    {
+        try
+        {
+            if (GetCurrentSessionId() != (int)Win32.WTSGetActiveConsoleSessionId())
+                return ("", new List<string>());
+            return (DisplayModes.Current(), DisplayModes.List());
+        }
+        catch
+        {
+            return ("", new List<string>());
+        }
+    }
+
+    // ---------- 设置窗口 / 日志 ----------
+
+    /// <summary>采集基准测试的开关文件（存在就跑一次基准测试）。</summary>
+    private static string CapBenchFlag =>
+        Path.Combine(OptionsStore.ConfigDirectory, "capbench.flag");
+
+    /// <summary>把配置里的编码器名字翻译成偏好。</summary>
+    private static ScreenLink.Windows.Core.Media.H264Encoder.Preference ParseEncoderPreference(string name) =>
+        (name ?? "").ToLowerInvariant() switch
+        {
+            "hardware" => ScreenLink.Windows.Core.Media.H264Encoder.Preference.HardwareFirst,
+            "hardwareonly" => ScreenLink.Windows.Core.Media.H264Encoder.Preference.HardwareOnly,
+            _ => ScreenLink.Windows.Core.Media.H264Encoder.Preference.SoftwareFirst,
+        };
+
+    /// <summary>
+    /// 拉起「设置 + 日志」窗口（ScreenLink.exe）。
+    ///
+    /// 带 <c>--tray</c> = **只缩在通知区，不弹窗**。
+    /// 代理启动时用这个：任务栏上立刻有一个常驻图标（用户双击就能打开设置），
+    /// 但不会在用户面前突然闪出一个窗口。
+    ///
+    /// 找不到界面程序时退而求其次：直接打开日志目录。
+    /// </summary>
+    private static void LaunchControlPanel(ServiceOptions options, bool trayOnly = true)
+    {
+        string? exe = null;
+
+        if (!string.IsNullOrEmpty(options.ControlPanelPath) &&
+            File.Exists(options.ControlPanelPath))
+        {
+            exe = options.ControlPanelPath;
+        }
+        else
+        {
+            // 单文件发布时 AppContext.BaseDirectory 就是 exe 所在目录
+            // （界面程序的程序集名是 ScreenLink，发布出来是 ScreenLink.exe）
+            foreach (string name in new[] { "ScreenLink.exe", "ScreenLink.Windows.exe" })
+            {
+                string candidate = Path.Combine(AppContext.BaseDirectory, name);
+                if (File.Exists(candidate)) { exe = candidate; break; }
+            }
+        }
+
+        if (exe is null)
+        {
+            Log("找不到 ScreenLink.exe（设置窗口），任务栏图标将不可用");
+            return;
+        }
+
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = trayOnly ? "--tray" : "",
+                UseShellExecute = true,
+            });
+            Log($"已拉起设置窗口（{(trayOnly ? "缩到通知区" : "显示窗口")}）: {exe}");
+        }
+        catch (Exception ex)
+        {
+            Log("打开设置窗口失败: " + ex.Message);
+        }
+    }
+
+    /// <summary>用资源管理器打开日志目录。</summary>
+    private static void OpenLogFolder(ServiceOptions options)
+    {
+        string dir = string.IsNullOrEmpty(options.LogDirectory)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "ScreenLink", "logs")
+            : options.LogDirectory;
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "\"" + dir + "\"",
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log("打开日志目录失败: " + ex.Message);
+        }
+    }
+
+
+    // ---------- 自检 ----------
+
+    /// <summary>
+    /// 桌面访问自检：打印会话号、窗口站、可枚举窗口数，并做一次屏幕抓取亮度测试。
+    /// 如果这些正常，说明 Agent 真的拿到了交互式桌面（而不是 Session 0 的隔离窗口站）。
+    /// </summary>
+    private static void SelfCheck()
+    {
+        Log($"自检: SessionId={GetCurrentSessionId()}, UserInteractive={Environment.UserInteractive}");
+        Log($"自检: 窗口站 = {Win32.GetProcessWindowStationName()}, 桌面 = {Win32.GetThreadDesktopName()}");
+
+        // 显示设备列表 —— 装了虚拟显示器驱动的话，这里能看到那块虚拟屏
+        try
+        {
+            var displays = ScreenCapture.ListDisplays();
+            Log($"自检: 显示设备 {displays.Count} 个");
+            foreach (var d in displays)
+                Log($"  · [{d.Index}] {d.DeviceString} ({d.DeviceName}) " +
+                    $"{d.Width}×{d.Height} @ ({d.Left},{d.Top})" +
+                    $"{(d.IsPrimary ? " [主]" : "")}{(d.IsAttached ? "" : " [未连接]")}" +
+                    $" id={d.DeviceId}");
+        }
+        catch (Exception ex) { Log($"自检: 枚举显示设备失败 - {ex.Message}"); }
+
+        List<WindowInfo> windows = ScreenCapture.ListWindows();
+        Log($"自检: 可枚举窗口 {windows.Count} 个");
+        foreach (var w in windows.Take(5))
+            Log($"  · {w.Title} ({w.ProcessName}) {w.Width}×{w.Height}" +
+                (ScreenCapture.IsLogonWindow(w) ? "  ← 登录界面窗口（不能作为采集目标）" : ""));
+
+        // 安全桌面 / 登录界面状态 —— 这决定了输入能不能注入
+        Log($"自检: 安全桌面 = {Win32.IsSecureDesktop()}" +
+            $"，前台进程 = {Win32.GetForegroundProcessName()}" +
+            $"，停在登录界面 = {ScreenCapture.IsOnSecureDesktop()}");
+
+        try
+        {
+            using var cap = new ScreenCapture();
+
+            // 屏幕 DC 诊断：逐环节看是哪一步失败
+            IntPtr dc = Win32.GetDC(IntPtr.Zero);
+            Log($"自检: GetDC(NULL) = {dc}");
+            if (dc != IntPtr.Zero)
+            {
+                IntPtr mem = Win32.CreateCompatibleDC(dc);
+                IntPtr bmp = Win32.CreateCompatibleBitmap(dc, 64, 64);
+                IntPtr old = Win32.SelectObject(mem, bmp);
+                bool blt = Win32.BitBlt(mem, 0, 0, 64, 64, dc, 0, 0, Win32.SRCCOPY | Win32.CAPTUREBLT);
+                Log($"自检: BitBlt = {blt}, err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
+
+                var info = new Win32.BITMAPINFO
+                {
+                    biSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.BITMAPINFO>(),
+                    biWidth = 64,
+                    biHeight = -64,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = 0,
+                };
+                var buf = new byte[64 * 64 * 4];
+                int lines = Win32.GetDIBits(mem, bmp, 0, 64, buf, ref info, Win32.DIB_RGB_COLORS);
+                Log($"自检: GetDIBits 行数 = {lines}");
+                if (lines > 0)
+                {
+                    int sum = 0;
+                    for (int i = 0; i < buf.Length; i += 4) sum += buf[i] + buf[i + 1] + buf[i + 2];
+                    Log($"自检: 左上角 64x64 平均亮度 = {sum / (64 * 64 * 3):F1}");
+                }
+
+                Win32.SelectObject(mem, old);
+                Win32.DeleteObject(bmp);
+                Win32.DeleteDC(mem);
+                Win32.ReleaseDC(IntPtr.Zero, dc);
+            }
+
+            byte[]? nv12 = cap.CaptureRegion(0, 0, 64, 64, out int w, out int h);
+            if (nv12 is null)
+            {
+                Log("自检: 屏幕抓取返回空");
+            }
+            else
+            {
+                double avg = 0;
+                for (int i = 0; i < nv12.Length; i++) avg += nv12[i];
+                avg = nv12.Length > 0 ? avg / nv12.Length : 0;
+                Log($"自检: 屏幕抓取 OK（{w}×{h}, Y 平均 {avg:F1}）");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"自检: 屏幕抓取失败 - {ex.Message}");
+        }
+    }
+
+    // ---------- 日志 ----------
+
+    /// <summary>
+    /// 尽早建立日志文件。日志目录从 --config 路径推导，
+    /// 这样即使 OptionsStore 还没初始化完，日志也已经落盘。
+    /// </summary>
+    private static void SetupLoggingEarly(string configPath)
+    {
+        try
+        {
+            string dir = Path.Combine(OptionsStore.ConfigDirectory, "logs");
+            string? cfgDir = Path.GetDirectoryName(configPath);
+            if (!string.IsNullOrEmpty(cfgDir))
+            {
+                string alt = Path.Combine(cfgDir, "logs");
+                if (Directory.Exists(alt) || !Directory.Exists(dir)) dir = alt;
+            }
+
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, $"agent-{DateTime.Now:yyyyMMdd}.log");
+            _logWriter = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
+                                        new UTF8Encoding(false)) { AutoFlush = true };
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"建立日志文件失败: {ex.Message}");
+        }
+    }
+
+    private static void Log(string message)
+    {
+        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
+        lock (_logLock)
+        {
+            try { _logWriter?.WriteLine(line); } catch { }
+        }
+        // 代理是 WinExe（没有控制台），这里写不出去也无妨 —— 日志以文件为准。
+        try { Console.WriteLine(line); } catch { }
+    }
+
+    private static void CloseLogging()
+    {
+        lock (_logLock)
+        {
+            try { _logWriter?.Flush(); _logWriter?.Dispose(); } catch { }
+            _logWriter = null;
+        }
+    }
+
+    // ---------- 辅助 ----------
+
+    /// <summary>
+    /// 调试用：把当前采集到的帧存成 PNG。
+    /// 放一个 %ProgramData%\ScreenLink\save-frame.flag 就会触发。
+    /// </summary>
+    private static void TrySaveFrame(LinkSessionRunner runner)
+    {
+        string flag = Path.Combine(OptionsStore.ConfigDirectory, "save-frame.flag");
+        if (!File.Exists(flag)) return;
+
+        try { File.Delete(flag); } catch { }
+
+        try
+        {
+            // 流水线采集默认不留副本 → 先让它留一份
+            // （下一帧抓完就有了，等一小会儿）
+            runner.RequestFrameSnapshot();
+            System.Threading.Thread.Sleep(400);
+
+            byte[]? bgra = runner.CaptureLastFrameBgra();
+            if (bgra is null) { Log("保存帧失败：还没有采到画面"); return; }
+
+            var (w, h) = runner.LastFrameSize;
+            if (w <= 0 || h <= 0) { Log("保存帧失败：尺寸无效"); return; }
+
+            string outPath = Path.Combine(OptionsStore.ConfigDirectory,
+                $"frame-{DateTime.Now:HHmmss}-{w}x{h}.png");
+
+            using var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h),
+                System.Drawing.Imaging.ImageLockMode.WriteOnly,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            System.Runtime.InteropServices.Marshal.Copy(bgra, 0, data.Scan0, bgra.Length);
+            bmp.UnlockBits(data);
+            bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+
+            Log($"已保存当前帧: {outPath}");
+        }
+        catch (Exception ex)
+        {
+            Log($"保存帧失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 调试用开关（**开关式**：文件存在 = 开，删掉文件 = 关）：
+    ///   %ProgramData%\ScreenLink\simulate-blank.flag      → 假装屏幕采集全黑
+    ///   %ProgramData%\ScreenLink\simulate-nonsecure.flag  → 假装不在安全桌面上
+    ///
+    /// 用来复现 2026-12-02 的断链：屏幕黑 → 改抓窗口 → 切到「Windows 登录」窗口
+    /// → 那个窗口在安全桌面上抓不到画面 → 一帧都发不出去 → 平板画面永久冻结。
+    ///
+    /// 验证方法：把两个 flag 都放上，**平板画面应该继续流畅**（而不是冻结），
+    /// 而且日志里应该只出现一次"不切换采集目标"（因为登录界面窗口被拒绝了）。
+    /// </summary>
+    private static void TrySimulateFlags(LinkSessionRunner runner)
+    {
+        string dir = OptionsStore.ConfigDirectory;
+
+        bool blank = File.Exists(Path.Combine(dir, "simulate-blank.flag"));
+        bool nonSecure = File.Exists(Path.Combine(dir, "simulate-nonsecure.flag"));
+
+        if (blank != runner.SimulateBlankCapture)
+        {
+            runner.SimulateBlankCapture = blank;
+            Log($"调试: 「假装屏幕采集全黑」已{(blank ? "开启" : "关闭")}");
+        }
+        if (nonSecure != runner.SimulateNonSecureDesktop)
+        {
+            runner.SimulateNonSecureDesktop = nonSecure;
+            Log($"调试: 「假装不在安全桌面上」已{(nonSecure ? "开启" : "关闭")}");
+        }
+    }
+
+    /// <summary>命令行里有没有这个开关（无值的开关）。</summary>
+    private static bool HasArg(string[] args, string name)
+    {
+        foreach (string a in args)
+            if (a == name) return true;
+        return false;
+    }
+    private static string? GetArg(string[] args, string name)    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == name) return args[i + 1];
+        return null;
+    }
+
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint ProcessIdToSessionId(uint pid, out uint sid);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+
+    private static int GetCurrentSessionId()
+    {
+        uint sid;
+        return ProcessIdToSessionId(GetCurrentProcessId(), out sid) == 0 ? -1 : (int)sid;
+    }
+}

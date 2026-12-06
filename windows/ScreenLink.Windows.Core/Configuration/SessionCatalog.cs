@@ -1,0 +1,344 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ScreenLink.Windows.Core.Protocol;
+
+namespace ScreenLink.Windows.Core.Configuration;
+
+/// <summary>
+/// 服务与代理之间的"会话目录"共享文件。
+///
+/// 服务（Session 0）是唯一能枚举所有 Windows 会话的进程；
+/// 代理（交互式会话）连着平板，需要把会话列表转给平板，
+/// 并把平板的切换请求带回服务。
+///
+/// 两个文件：
+///   sessions.json         服务写：当前可投屏的会话列表
+///   selected-session.txt  代理写：平板请求切换到的会话 id
+/// </summary>
+public static class SessionCatalog
+{
+    /// <summary>会话目录文件名。</summary>
+    public const string SessionsFileName = "sessions.json";
+
+    /// <summary>会话切换请求文件名。</summary>
+    public const string SelectedFileName = "selected-session.txt";
+
+    /// <summary>代理健康状态文件名（代理写、服务读）。</summary>
+    public const string HealthFileName = "agent-health.txt";
+
+    /// <summary>Ctrl+Alt+Del 请求文件名（代理写、服务读）。</summary>
+    public const string CadRequestFileName = "cad-request.txt";
+
+    /// <summary>"登录成功后清理自动登录配置"的请求文件名。</summary>
+    public const string AutoLogonCleanupFileName = "autologon-cleanup.txt";
+
+    /// <summary>会话目录完整路径。</summary>
+    public static string SessionsPath => Path.Combine(OptionsStore.ConfigDirectory, SessionsFileName);
+
+    /// <summary>会话切换请求完整路径。</summary>
+    public static string SelectedPath => Path.Combine(OptionsStore.ConfigDirectory, SelectedFileName);
+
+    /// <summary>代理健康状态完整路径。</summary>
+    public static string HealthPath => Path.Combine(OptionsStore.ConfigDirectory, HealthFileName);
+
+    /// <summary>Ctrl+Alt+Del 请求完整路径。</summary>
+    public static string CadRequestPath => Path.Combine(OptionsStore.ConfigDirectory, CadRequestFileName);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    };
+
+    /// <summary>会话目录内容。</summary>
+    public sealed class Catalog
+    {
+        /// <summary>当前正在投屏的会话 id（0 = 无）。</summary>
+        public int Current { get; set; }
+
+        /// <summary>可投屏的会话列表。</summary>
+        public List<SessionInfo> Sessions { get; set; } = new();
+    }
+
+    /// <summary>写入会话目录。</summary>
+    public static void WriteSessions(int currentSessionId, IReadOnlyList<SessionInfo> sessions)
+    {
+        try
+        {
+            Directory.CreateDirectory(OptionsStore.ConfigDirectory);
+            var catalog = new Catalog { Current = currentSessionId, Sessions = sessions.ToList() };
+            File.WriteAllText(SessionsPath, JsonSerializer.Serialize(catalog, JsonOptions));
+        }
+        catch { /* 目录不可写时忽略 */ }
+    }
+
+    /// <summary>读取会话目录；文件不存在时返回空。</summary>
+    public static Catalog ReadSessions()
+    {
+        try
+        {
+            if (File.Exists(SessionsPath))
+            {
+                string json = File.ReadAllText(SessionsPath);
+                return JsonSerializer.Deserialize<Catalog>(json, JsonOptions) ?? new Catalog();
+            }
+        }
+        catch { /* 解析失败按空处理 */ }
+        return new Catalog();
+    }
+
+    /// <summary>记录平板请求切换到的会话 id。</summary>
+    public static void RequestSession(int sessionId)
+    {
+        try
+        {
+            Directory.CreateDirectory(OptionsStore.ConfigDirectory);
+            File.WriteAllText(SelectedPath, sessionId.ToString());
+        }
+        catch { /* 忽略 */ }
+    }
+
+    /// <summary>
+    /// 读取平板请求切换到的会话 id；没有请求时返回 -1。
+    /// 读取后不会清除（由服务在真正切换后清除）。
+    /// </summary>
+    public static int ReadRequestedSession()
+    {
+        try
+        {
+            if (File.Exists(SelectedPath))
+            {
+                string text = File.ReadAllText(SelectedPath).Trim();
+                if (int.TryParse(text, out int id) && id > 0) return id;
+            }
+        }
+        catch { /* 忽略 */ }
+        return -1;
+    }
+
+    /// <summary>清除切换请求。</summary>
+    public static void ClearRequestedSession()
+    {
+        try { if (File.Exists(SelectedPath)) File.Delete(SelectedPath); } catch { }
+    }
+
+    // ---------- 代理健康状态 ----------
+
+    /// <summary>代理健康状态。</summary>
+    public sealed class Health
+    {
+        /// <summary>代理所在会话 id。</summary>
+        public int SessionId { get; set; }
+
+        /// <summary>是否已经采到过画面。</summary>
+        public bool HasFrames { get; set; }
+
+        /// <summary>Unix 毫秒时间戳（判断是否过期）。</summary>
+        public long Stamp { get; set; }
+
+        /// <summary>备注（出错原因等）。</summary>
+        public string Note { get; set; } = "";
+
+        // ---- 推流统计（给设置窗口显示实时数据用） ----
+
+        /// <summary>实际帧率。</summary>
+        public double Fps { get; set; }
+
+        /// <summary>推流宽度（0 = 还没开始）。</summary>
+        public int Width { get; set; }
+
+        /// <summary>推流高度。</summary>
+        public int Height { get; set; }
+
+        /// <summary>编码器名称。</summary>
+        public string Encoder { get; set; } = "";
+
+        /// <summary>已发送帧数。</summary>
+        public long FramesSent { get; set; }
+
+        /// <summary>平板的名字（"小米平板 6S Pro"）—— 不要只给序列号。</summary>
+        public string DeviceName { get; set; } = "";
+
+        /// <summary>当前是不是停在 Windows 登录界面（安全桌面）。</summary>
+        public bool OnSecureDesktop { get; set; }
+
+        /// <summary>虚拟 HID 驱动是否可用（可用才能点/打安全桌面）。</summary>
+        public bool HidAvailable { get; set; }
+
+        /// <summary>
+        /// 平板是否**试过**注入输入（一次都没点过 → 无从判断能不能点）。
+        /// </summary>
+        public bool InjectionTried { get; set; }
+
+        /// <summary>
+        /// 输入注入是否**实测生效**（成功过，且成功次数 ≥ 失败次数）。
+        ///
+        /// ⚠️ 「停在登录界面点不动」那个警告必须看这个，不能只看
+        ///    <see cref="OnSecureDesktop"/> —— 后者只是推测。
+        ///    实测（2026-12-06）SendInput 在登录界面上照样生效（偏差 1px），
+        ///    只看安全桌面会误报「点不动」。
+        /// </summary>
+        public bool InjectionWorks { get; set; }
+
+        /// <summary>
+        /// 当前实际用的链路："usb" / "wifi" / ""（没连）。
+        ///
+        /// 用户最容易困惑的是"我拔了线怎么画面还在"——
+        /// 显示出来就清楚了（说明自动切到 WiFi 了）。
+        /// </summary>
+        public string Transport { get; set; } = "";
+
+        /// <summary>
+        /// 控制台会话（物理屏）当前的显示模式，如 "1920x1080@60Hz"。
+        /// 不在控制台会话时为空（那个会话看到的显示器不是物理屏）。
+        /// </summary>
+        public string DisplayMode { get; set; } = "";
+
+        /// <summary>
+        /// 物理屏**可用**的显示模式列表（由显示器 EDID 决定）。
+        /// 设置窗口用它填「显示分辨率」下拉框 —— 必须是代理在控制台会话里枚举，
+        /// 界面自己（在 RDP 会话里）枚举到的是远程显示适配器，没用。
+        /// </summary>
+        public List<string> DisplayModes { get; set; } = new();
+
+        /// <summary>
+        /// 当前实际用的编码器**是不是硬件编码**。
+        ///
+        /// ⚠️ 为什么需要这个字段：配置里写着 <c>Encoder: hardware</c> 时，
+        ///    硬件编码器**可能根本用不了**（本机实测：Intel QSV 的 MFT 全部返回
+        ///    MF_E_TRANSFORM_ASYNC_LOCKED，驱动初始化不了设备），
+        ///    程序会**静默退回软件编码器**。用户看「编码器」名字只知道现在用的什么，
+        ///    不知道"我明明选了硬件却没用上"—— 所以把这个事实也报出来。
+        /// </summary>
+        public bool EncoderHardware { get; set; }
+    }
+
+    /// <summary>
+    /// 代理写健康状态。
+    ///
+    /// 服务用它判断"控制台会话到底有没有画面"——
+    /// 控制台没人登录、也没接显示器时，采集会一直是黑的，
+    /// 这时服务可以自动退回交互式会话，而不是让平板一直黑屏。
+    ///
+    /// 设置窗口也用它显示实时状态（分辨率/帧率/编码器/平板名字）——
+    /// 这样即使推流是由**代理**（服务拉起的那个进程）做的，
+    /// 窗口里也能看到真实数据，而不是一排"—"。
+    /// </summary>
+    public static void WriteHealth(int sessionId, bool hasFrames, string note = "",
+                                    double fps = 0, int width = 0, int height = 0,
+                                    string encoder = "", long framesSent = 0, string deviceName = "",
+                                    bool onSecureDesktop = false, bool hidAvailable = false,
+                                    string transport = "",
+                                    string displayMode = "", List<string>? displayModes = null,
+                                    bool encoderHardware = false,
+                                    bool injectionTried = false, bool injectionWorks = false)
+    {
+        try
+        {
+            Directory.CreateDirectory(OptionsStore.ConfigDirectory);
+            var h = new Health
+            {
+                SessionId = sessionId,
+                HasFrames = hasFrames,
+                Stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Note = note ?? "",
+                Fps = fps,
+                Width = width,
+                Height = height,
+                Encoder = encoder ?? "",
+                FramesSent = framesSent,
+                DeviceName = deviceName ?? "",
+                OnSecureDesktop = onSecureDesktop,
+                HidAvailable = hidAvailable,
+                InjectionTried = injectionTried,
+                InjectionWorks = injectionWorks,
+                Transport = transport ?? "",
+                DisplayMode = displayMode ?? "",
+                DisplayModes = displayModes ?? new List<string>(),
+                EncoderHardware = encoderHardware,
+            };
+            File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
+        }
+        catch { /* 忽略 */ }
+    }
+
+    /// <summary>读健康状态；没有或已过期返回 null。</summary>
+    public static Health? ReadHealth(int maxAgeMs = 30_000)
+    {
+        try
+        {
+            if (!File.Exists(HealthPath)) return null;
+            string json = File.ReadAllText(HealthPath);
+            var h = JsonSerializer.Deserialize<Health>(json, JsonOptions);
+            if (h is null) return null;
+
+            long age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - h.Stamp;
+            if (age > maxAgeMs) return null;   // 代理已经不在了，状态作废
+            return h;
+        }
+        catch { return null; }
+    }
+
+    // ---------- Ctrl+Alt+Del 请求 ----------
+
+    /// <summary>
+    /// 记录一个 Ctrl+Alt+Del 请求，让 Session 0 的服务去发。
+    ///
+    /// 为什么需要服务来做：
+    /// `sas.dll!SendSAS(FALSE)`（发到**物理控制台会话**）
+    /// **只允许 Session 0 的 SYSTEM 进程调用** —— TigerVNC 的服务模式就是这么做的。
+    /// </summary>
+    public static void RequestCtrlAltDel()
+    {
+        try
+        {
+            Directory.CreateDirectory(OptionsStore.ConfigDirectory);
+            File.WriteAllText(CadRequestPath, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+        }
+        catch { /* 忽略 */ }
+    }
+
+    /// <summary>读取并清除 Ctrl+Alt+Del 请求；没有请求返回 false。</summary>
+    public static bool ConsumeCtrlAltDel()
+    {
+        try
+        {
+            if (!File.Exists(CadRequestPath)) return false;
+            File.Delete(CadRequestPath);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // ---------- 自动登录配置的清理 ----------
+
+    /// <summary>自动登录配置清理请求的完整路径。</summary>
+    public static string AutoLogonCleanupPath =>
+        Path.Combine(OptionsStore.ConfigDirectory, AutoLogonCleanupFileName);
+
+    /// <summary>请求服务：登录成功后清掉注册表里的自动登录配置（含明文密码）。</summary>
+    public static void RequestAutoLogonCleanup()
+    {
+        try
+        {
+            Directory.CreateDirectory(OptionsStore.ConfigDirectory);
+            File.WriteAllText(AutoLogonCleanupPath, "1");
+        }
+        catch { }
+    }
+
+    /// <summary>有没有待处理的清理请求。</summary>
+    public static bool HasAutoLogonCleanupRequest()
+    {
+        try { return File.Exists(AutoLogonCleanupPath); }
+        catch { return false; }
+    }
+
+    /// <summary>清掉清理请求标记。</summary>
+    public static void ClearAutoLogonCleanup()
+    {
+        try { if (File.Exists(AutoLogonCleanupPath)) File.Delete(AutoLogonCleanupPath); }
+        catch { }
+    }
+}

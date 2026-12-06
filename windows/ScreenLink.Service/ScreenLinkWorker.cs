@@ -1,0 +1,505 @@
+using System.Diagnostics;
+using System.Text;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using ScreenLink.Windows.Core;
+using ScreenLink.Windows.Core.Capture;
+using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Core.Protocol;
+using ScreenLink.Windows.Core.Transport;
+
+namespace ScreenLink.Service;
+
+/// <summary>
+/// 服务主循环。
+///
+/// 职责：
+///   1. 加载配置（screenlink.json）；
+///   2. 监控用户登录状态，在交互式会话中拉起 Agent；
+///   3. Agent 意外退出时重新拉起；
+///   4. 把日志写到 %ProgramData%\ScreenLink\logs。
+///
+/// 采集与编码都在 Agent 里完成（服务在 Session 0 无法访问桌面，见 SessionAgentManager 注释）。
+/// </summary>
+public sealed class ScreenLinkWorker : BackgroundService
+{
+    /// <summary>
+    /// 当前生效的配置。
+    ///
+    /// ⚠️ 以前是 <c>readonly ServiceOptions _options</c> —— 进程内**只读一次**，
+    ///    于是用户在主界面改「启用/停用投屏」「投哪个会话」「锁不锁会话」「日志目录」，
+    ///    服务端**一概不理会**（Agent 每 10 秒热读，所以画质那部分能生效，
+    ///    但服务自己管的那几项全部冻结在启动那一刻）。<c>Program.cs</c> 里那句
+    ///    <c>reloadOnChange: true</c> 是死配置 —— 整个 Service 没有任何 IConfiguration 消费者。
+    ///
+    ///    现在每 5 秒重读一次；<c>Source</c> 这类影响运行形态的字段变了会记日志。
+    /// </summary>
+    private ServiceOptions _options;
+    private readonly ILogger<ScreenLinkWorker> _logger;
+    private readonly SessionAgentManager _agents;
+    private DemoWindow? _demoWindow;
+
+    /// <summary>演示窗口的 HWND（目标程序自己知道自己的句柄，最可靠）。</summary>
+    private IntPtr _demoHwnd = IntPtr.Zero;
+    private FileStream? _logFile;
+    private StreamWriter? _logWriter;
+
+    public ScreenLinkWorker(ServiceOptions options, ILogger<ScreenLinkWorker> logger)
+    {
+        _options = options;
+        _logger = logger;
+        _agents = new SessionAgentManager(
+            ResolveAgentPath(options),
+            OptionsStore.ConfigPath,
+            msg => WriteLog(msg),
+            // console = TigerVNC 服务模式：投物理控制台的画面，不投远程桌面
+            preferConsole: options.AgentSession.Equals("console", StringComparison.OrdinalIgnoreCase),
+            // 锁定后绝不许切到 RDP 远程桌面
+            lockSession: options.LockSession);
+    }
+
+    /// <summary>
+    /// 重新读一遍配置文件（每 5 秒一次）。
+    ///
+    /// 只更新服务自己管的那几项；画质/链路那部分由 Agent 各自热读，
+    /// 不用服务转发。读失败就保持旧值 —— 配置写坏不应该让服务停摆。
+    /// </summary>
+    private void ReloadOptions()
+    {
+        ServiceOptions fresh;
+        try
+        {
+            fresh = OptionsStore.Load();
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"重读配置失败，继续用旧配置: {ex.Message}");
+            return;
+        }
+
+        var old = _options;
+        if (old.Enabled != fresh.Enabled)
+            WriteLog($"配置变更：Enabled {old.Enabled} → {fresh.Enabled}");
+        if (old.AutoLaunchAgent != fresh.AutoLaunchAgent)
+            WriteLog($"配置变更：AutoLaunchAgent {old.AutoLaunchAgent} → {fresh.AutoLaunchAgent}");
+        if (!old.Source.Equals(fresh.Source, StringComparison.OrdinalIgnoreCase))
+            WriteLog($"配置变更：Source {old.Source} → {fresh.Source}"
+                      + "（运行形态变了，需要重启服务才完全生效）");
+
+        _options = fresh;
+
+        // ⚠️ LockSession / AgentSession 是 SessionAgentManager 构造时就定死的，
+        //    热改这里只能改发布行为；真要改"投哪个会话/锁不锁"，仍然需要重启服务。
+        //    至少把变化记到日志里，别让用户以为改了没用。
+        if (old.LockSession != fresh.LockSession)
+            WriteLog($"配置变更：LockSession {old.LockSession} → {fresh.LockSession}"
+                      + "（需重启服务才生效）");
+        if (!old.AgentSession.Equals(fresh.AgentSession, StringComparison.OrdinalIgnoreCase))
+            WriteLog($"配置变更：AgentSession {old.AgentSession} → {fresh.AgentSession}"
+                      + "（需重启服务才生效）");
+    }
+
+    private static string ResolveAgentPath(ServiceOptions options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.AgentPath))
+            return options.AgentPath;
+
+        string exeDir = AppContext.BaseDirectory;
+        return Path.Combine(exeDir, "ScreenLink.Agent.exe");
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        SetupFileLog();
+
+        try
+        {
+            await RunAsync(stoppingToken);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            // 顶层兜底：任何未预期的异常都不该让服务反复崩溃重启
+            WriteLog($"服务主循环异常退出: {ex}");
+        }
+        finally
+        {
+            try { _agents.StopAgent(); } catch { }
+            try { _demoWindow?.Dispose(); } catch { }
+            WriteLog("ScreenLink 服务已停止");
+            CloseFileLog();
+        }
+    }
+
+    private async Task RunAsync(CancellationToken stoppingToken)
+    {
+        SetupFileLog();
+
+        WriteLog($"ScreenLink 服务启动 (Session {Environment.ProcessId})");
+        WriteLog($"配置文件: {OptionsStore.ConfigPath}");
+
+        // 开启"软件生成 SAS"策略 ——
+        // 没有它，SendSAS(FALSE) 返回成功但**没有任何效果**
+        // （Windows 默认只允许物理键盘产生安全注意序列）。
+        // 这条策略是"从平板远程唤醒 Windows 登录界面"的前提。
+        WriteLog(Win32.EnableSoftwareSas()
+            ? "已开启 SoftwareSASGeneration=3（允许软件生成 SAS）"
+            : "开启 SoftwareSASGeneration 失败（SendSAS 可能不生效）");
+
+        // 清理上一次残留的代理进程。
+        // 服务被强杀（Stop-Service -Force）时它来不及回收子进程，
+        // 残留的代理会和新拉起的抢平板连接，导致画面异常。
+        KillOrphanAgents();
+
+        if (!_options.Enabled)
+        {
+            WriteLog("配置中 Enabled=false，服务保持运行但不启动投屏。");
+        }
+
+        // 诊断：首轮启动前先跑一次启动矩阵，定位 Agent 启动失败的原因
+        if (Environment.GetEnvironmentVariable("SCREENLINK_DIAG") == "1")
+        {
+            try
+            {
+                LaunchDiagnostics.Run(4, ResolveAgentPath(_options), WriteLog);
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"启动诊断失败: {ex.Message}");
+            }
+        }
+
+        // ===== session0 模式：服务自己抓 Session 0 的桌面 =====
+        //
+        // 服务本来就跑在 Session 0，把采集线程绑到 Session 0 的
+        // WinSta0\Default 就能抓到"以服务运行的程序"的画面 ——
+        // 不需要跨会话、不需要用户登录。
+        // （Session 0 无 DWM，所以只能用 GDI 采集。）
+        if (_options.Enabled && _options.Source.Equals("session0", StringComparison.OrdinalIgnoreCase))
+        {
+            await RunSession0ModeAsync(stoppingToken);
+            return;
+        }
+
+        // 每秒检查一次 Agent 状态与用户会话
+        // （TigerVNC 的服务也是 1 秒一轮：控制台会话变了要立刻把服务器搬过去）
+        int tick = 0;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (_options.Enabled && _options.AutoLaunchAgent)
+                {
+                    _agents.EnsureAgent();
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"检查 Agent 失败: {ex.Message}");
+            }
+
+            // Ctrl+Alt+Del：只有 Session 0 的 SYSTEM 进程能用
+            // sas.dll!SendSAS(FALSE) 发到物理控制台会话
+            if (SessionCatalog.ConsumeCtrlAltDel())
+            {
+                bool ok = Win32.SendSecureAttentionSequence(asUser: false, out string detail);
+                WriteLog($"Ctrl+Alt+Del（控制台会话）: {detail}");
+            }
+
+            // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
+            if (SessionCatalog.HasAutoLogonCleanupRequest())
+            {
+                SessionCatalog.ClearAutoLogonCleanup();
+                int console = (int)Win32.WTSGetActiveConsoleSessionId();
+                string consoleUser = Win32.GetSessionUserName(console);
+                if (!string.IsNullOrEmpty(consoleUser))
+                {
+                    Win32.ClearAutoLogon();
+                    WriteLog($"远程登录成功（控制台会话已有用户 {consoleUser}），已清除自动登录配置里的密码");
+                }
+            }
+
+            // 发布会话目录：代理会把它转给平板端，平板端据此选择投哪个会话
+            // （每 5 秒一次就够了，不用每秒写文件）
+            if (++tick % 5 == 0)
+            {
+                // 配置热重载：用户在主界面改了「启用/停用」「锁不锁会话」等服务端的项，
+                // 以前要重启服务才生效（实际是永远不生效）。
+                ReloadOptions();
+
+                try
+                {
+                    var sessions = SessionAgentManager.EnumerateSessions();
+
+                    // 锁定时只发布当前这一个会话 ——
+                    // 平板上就不会出现"切换会话"的入口，也就没有误切到 RDP 的机会。
+                    if (_options.LockSession)
+                    {
+                        int current = _agents.CurrentSessionId;
+                        sessions = sessions.Count > 0 && current > 0
+                            ? sessions.Where(s => s.Id == current).ToList()
+                            : sessions.Take(1).ToList();
+                    }
+
+                    SessionCatalog.WriteSessions(_agents.CurrentSessionId, sessions);
+                }
+                catch (Exception ex)
+                {
+                    WriteLog($"发布会话列表失败: {ex.Message}");
+                }
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _agents.Dispose();
+        await base.StopAsync(cancellationToken);
+    }
+
+    // ---------- 文件日志 ----------
+
+    /// <summary>
+    /// session0 模式：服务自己采集 Session 0 的桌面并推流。
+    ///
+    /// 流程：
+    ///   1. 绑定到 Session 0 的 WinSta0\Default（OpenWindowStation →
+    ///      SetProcessWindowStation → OpenDesktop → SetThreadDesktop）；
+    ///   2. 建立 ADB 隧道；
+    ///   3. 采集 → H.264 编码 → 推给平板；
+    ///   4. 触摸/键盘直接注入到 Session 0 的窗口（PostMessage/SendInput）。
+    /// </summary>
+    private async Task RunSession0ModeAsync(CancellationToken stoppingToken)
+    {
+        WriteLog("=== session0 模式：在 Session 0 内直接采集并推流 ===");
+
+        // 1) 绑定桌面
+        if (!Win32.AttachToWindowStationAndDesktop("WinSta0", "Default", out string detail))
+        {
+            WriteLog($"绑定 Session 0 桌面失败: {detail}");
+            WriteLog("无法在 Session 0 采集，改用会话代理模式");
+            return;
+        }
+        WriteLog(detail);
+
+        // 演示窗口：示范"服务如何在 Session 0 的 WinSta0\Default 上开窗口"，
+        // 也是 Session 0 采集链路的自检目标。
+        if (_options.ShowDemoWindow)
+        {
+            _demoWindow = new DemoWindow
+            {
+                OnError = WriteLog,
+                // 窗口创建后直接把 HWND 交给采集端 ——
+                // 不用靠 EnumWindows 去找（Session 0 的桌面枚举在别的线程上不可靠）。
+                OnCreated = hwnd =>
+                {
+                    WriteLog($"演示窗口 HWND={hwnd}");
+                    _demoHwnd = hwnd;
+                },
+            };
+            _demoWindow.Start();
+            WriteLog("已在 Session 0 的 WinSta0\\Default 上创建演示窗口");
+        }
+
+        // 诊断：Session 0 的桌面尺寸与窗口列表
+        try
+        {
+            var (vx, vy, vw, vh) = ScreenCapture.GetVirtualScreen();
+            WriteLog($"Session 0 虚拟桌面: {vw}×{vh} @ ({vx},{vy})");
+
+            var wins = ScreenCapture.ListWindows();
+            WriteLog($"Session 0 可见窗口 {wins.Count} 个: " +
+                     string.Join(" | ", wins.Take(8).Select(w => $"{w.Title}[{w.ProcessName} {w.Width}×{w.Height}]")));
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"Session 0 诊断失败: {ex.Message}");
+        }
+
+        // 2) 采集目标
+        CaptureTarget? picked = null;
+        if (!string.IsNullOrWhiteSpace(_options.Session0WindowTitle))
+        {
+            var win = ScreenCapture.ListWindows().FirstOrDefault(w =>
+                w.Title.Contains(_options.Session0WindowTitle, StringComparison.OrdinalIgnoreCase));
+            if (win is null)
+            {
+                WriteLog($"Session 0 里没找到标题包含「{_options.Session0WindowTitle}」的窗口，" +
+                         "暂时抓整个 Session 0 桌面");
+            }
+            else
+            {
+                WriteLog($"采集 Session 0 窗口: {win.Title} ({win.Width}×{win.Height})");
+                picked = new CaptureTarget
+                {
+                    Kind = SourceKind.Window,
+                    WindowHandle = win.Handle,
+                    X = win.Left,
+                    Y = win.Top,
+                    Width = win.Width,
+                    Height = win.Height,
+                    Title = win.Title,
+                };
+            }
+        }
+
+        CaptureTarget target = picked ?? CaptureTarget.VirtualScreen();
+
+        // 3) 推流
+        string? adbPath = AdbTunnel.FindAdb();
+        if (adbPath is null)
+        {
+            WriteLog("找不到 adb.exe，无法建立 USB 隧道");
+            return;
+        }
+
+        using var adb = new AdbTunnel(adbPath);
+        // 服务也没有控制台 —— AdbTunnel 的诊断要转发到服务日志
+        adb.Log += WriteLog;
+        var runner = new LinkSessionRunner(adb)
+        {
+            Fps = _options.Fps,
+            Bitrate = _options.Bitrate,
+            Sharpen = _options.Sharpen,
+            MaxWidth = _options.MaxWidth,
+            MaxHeight = _options.MaxHeight,
+            TouchReturn = _options.TouchReturn,
+            Target = target,
+            AndroidPackage = _options.AndroidPackage,
+            AndroidActivity = _options.AndroidActivity,
+        };
+
+        runner.Log += WriteLog;
+        runner.StateChanged += s => WriteLog($"链路状态: {s}");
+        runner.StatsReceived += (fps, ms) => WriteLog($"平板端: {fps} fps, 延迟 {ms:F1} ms");
+
+        WriteLog("开始推流（Session 0 画面）…");
+        runner.Start();
+
+        // 演示窗口可能刚创建好，把它的 HWND 交给采集端
+        if (_demoHwnd != IntPtr.Zero)
+        {
+            runner.Target = new CaptureTarget
+            {
+                Kind = SourceKind.Window,
+                WindowHandle = _demoHwnd,
+                Width = 640,
+                Height = 400,
+                Title = "ScreenLink - Session 0 演示窗口",
+            };
+            WriteLog($"开始采集演示窗口 hwnd={_demoHwnd}");
+        }
+
+        try
+        {
+            var lastTargetTitle = "";
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                await Task.Delay(1000, stoppingToken);
+
+                // 目标窗口可能稍后才出现（服务刚启动、别的服务刚起），
+                // 所以周期性重新解析，而不是只在启动时定一次。
+                if (!string.IsNullOrWhiteSpace(_options.Session0WindowTitle))
+                {
+                    var win = ScreenCapture.ListWindows().FirstOrDefault(w =>
+                        w.Title.Contains(_options.Session0WindowTitle, StringComparison.OrdinalIgnoreCase));
+                    if (win is not null && win.Title != lastTargetTitle)
+                    {
+                        lastTargetTitle = win.Title;
+                        WriteLog($"采集 Session 0 窗口: {win.Title} ({win.Width}×{win.Height})");
+                        runner.Target = new CaptureTarget
+                        {
+                            Kind = SourceKind.Window,
+                            WindowHandle = win.Handle,
+                            X = win.Left,
+                            Y = win.Top,
+                            Width = win.Width,
+                            Height = win.Height,
+                            Title = win.Title,
+                        };
+                    }
+                }
+
+                WriteLog($"统计: {runner.MeasuredFps:F1} fps @ {runner.VideoSize.Width}x{runner.VideoSize.Height}" +
+                         $" | 采集 {runner.LastCaptureMs:F1} ms, 编码 {runner.LastEncodeMs:F1} ms" +
+                         $" | 链路往返(RTT) {runner.LinkRttMs:F1} ms");
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            try { await runner.StopAsync(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 杀掉残留的代理进程（服务上次被强杀时留下的）。
+    /// </summary>
+    private void KillOrphanAgents()
+    {
+        try
+        {
+            var orphans = Process.GetProcessesByName("ScreenLink.Agent");
+            int killed = 0;
+            foreach (var p in orphans)
+            {
+                try
+                {
+                    p.Kill(entireProcessTree: true);
+                    killed++;
+                }
+                catch { /* 可能已经退出 */ }
+                finally { p.Dispose(); }
+            }
+            if (killed > 0) WriteLog($"已清理 {killed} 个残留的代理进程");
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"清理残留代理失败: {ex.Message}");
+        }
+    }
+
+    private void SetupFileLog()
+    {
+        try
+        {
+            string dir = string.IsNullOrWhiteSpace(_options.LogDirectory)
+                ? Path.Combine(OptionsStore.ConfigDirectory, "logs")
+                : _options.LogDirectory;
+
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, $"screenlink-{DateTime.Now:yyyyMMdd}.log");
+            _logFile = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+            _logWriter = new StreamWriter(_logFile, new UTF8Encoding(false)) { AutoFlush = true };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "无法创建文件日志");
+        }
+    }
+
+    private void WriteLog(string message)
+    {
+        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
+        _logger.LogInformation("{Message}", message);
+        // 多线程（服务主循环 + 演示窗口线程）会并发写，加锁避免丢行/串行
+        lock (_logLock)
+        {
+            try { _logWriter?.WriteLine(line); } catch { }
+        }
+    }
+
+    /// <summary>日志写入锁。</summary>
+    private readonly object _logLock = new();
+
+    private void CloseFileLog()
+    {
+        try { _logWriter?.Flush(); _logWriter?.Dispose(); } catch { }
+        try { _logFile?.Dispose(); } catch { }
+        _logWriter = null;
+        _logFile = null;
+    }
+}

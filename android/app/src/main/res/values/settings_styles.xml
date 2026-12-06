@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    设置浮层里用的样式。
+
+    平板横屏的面板是两列的，所以每个选项都是"一行"：
+    左边标题 + 说明，右边开关 —— 和 PC 上设置窗口的排版一致。
+-->
+<resources>
+
+    <!-- 分组标题（投屏 / 交互与显示 / 系统操作 …） -->
+    <style name="SettingsGroupTitle">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">#FFDDE1EA</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:paddingTop">2dp</item>
+        <item name="android:paddingBottom">6dp</item>
+    </style>
+
+    <!-- 一个选项行：标题 + 说明 + 右侧控件 -->
+    <style name="SettingsRow">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:paddingTop">7dp</item>
+        <item name="android:paddingBottom">7dp</item>
+    </style>
+
+    <!-- 选项标题 -->
+    <style name="SettingsRowTitle">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">#FFE4E6EB</item>
+        <item name="android:textSize">14sp</item>
+    </style>
+
+    <!-- 选项说明（小字灰色） -->
+    <style name="SettingsRowDesc">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textColor">#FF8A909E</item>
+        <item name="android:textSize">11sp</item>
+        <item name="android:lineSpacingExtra">2dp</item>
+    </style>
+
+</resources>

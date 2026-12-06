@@ -1,0 +1,1039 @@
+<Window x:Class="ScreenLink.Windows.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ScreenLink — Windows → 安卓 副屏"
+        Width="980" Height="820"
+        MinWidth="860" MinHeight="620"
+        Background="#15171B"
+        Foreground="#E6E8EE"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display"
+        WindowStartupLocation="CenterScreen">
+
+    <Window.Resources>
+
+        <!--
+            快捷键用的命令。
+            ⚠️ 千万别写成 `<KeyBinding Command="RefreshDevicesCommand"/>`：
+               `Command` 是 ICommand 类型，XAML 会拿字符串去喂 `CommandConverter`，
+               而它只认 ApplicationCommands / NavigationCommands 那些**内置命令名**，
+               认不出来的直接抛 NotSupportedException → BAML 解析失败 → 进程当场崩。
+               同理 `Modifiers="None"` 也不合法（ModifierKeysConverter 不认 "None"），
+               不写 Modifiers 属性本身就是 None。
+            所以这里用 RoutedUICommand 当资源，CommandBinding 用 StaticResource 引用。
+        -->
+        <RoutedUICommand x:Key="RefreshDevicesCommand" Text="重新扫描设备"/>
+        <RoutedUICommand x:Key="ToggleLogCommand" Text="展开/折叠日志区"/>
+
+        <!-- ============ 卡片 ============ -->
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="#1E2127"/>
+            <Setter Property="BorderBrush" Value="#2C313A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="Padding" Value="16,14"/>
+            <Setter Property="Margin" Value="0,0,0,12"/>
+        </Style>
+
+        <!-- 卡片里的小标题 -->
+        <Style x:Key="CardTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#DDE1EA"/>
+            <Setter Property="Margin" Value="0,0,0,2"/>
+        </Style>
+
+        <!-- 卡片里的说明文字 -->
+        <Style x:Key="CardHint" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="#79808E"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="LineHeight" Value="17"/>
+        </Style>
+
+        <!-- 字段名（滑块/输入框左边） -->
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#9AA1AE"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Width" Value="66"/>
+        </Style>
+
+        <!-- 滑块右边的数值徽标 -->
+        <Style x:Key="ValueBadge" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#DCE0E8"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="HorizontalAlignment" Value="Right"/>
+            <Setter Property="Width" Value="74"/>
+            <Setter Property="TextAlignment" Value="Right"/>
+        </Style>
+
+        <!-- 状态面板里的"名 → 值" -->
+        <Style x:Key="StatusKey" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#79808E"/>
+            <Setter Property="FontSize" Value="11.5"/>
+        </Style>
+        <Style x:Key="StatusValue" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Margin" Value="0,1,0,0"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+
+        <!-- 总览页的"名 → 值"：和上面一样，但名字右边留一截，
+             不然「连接方式自动（USB 优先）」会连在一起看不清哪是名哪是值 -->
+        <Style x:Key="OvKey" TargetType="TextBlock" BasedOn="{StaticResource StatusKey}">
+            <Setter Property="Margin" Value="0,0,10,0"/>
+        </Style>
+
+        <!-- ============ 基础控件 ============ -->
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+        </Style>
+
+        <!-- 折叠区（高级设置）—— 深色主题下自绘的 Expander -->
+        <Style x:Key="FoldCard" TargetType="Expander">
+            <Setter Property="Foreground" Value="#DDE1EA"/>
+            <Setter Property="Margin" Value="0,0,0,12"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <Border Background="#1E2127" BorderBrush="#2C313A" BorderThickness="1"
+                                CornerRadius="10" Padding="16,12">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <ToggleButton Grid.Row="0" x:Name="PART_Toggle" Background="Transparent"
+                                              BorderThickness="0" Padding="0" Cursor="Hand"
+                                              HorizontalContentAlignment="Left">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" x:Name="Arrow" Text="▸"
+                                                   Foreground="#8A909C" FontSize="11" VerticalAlignment="Center"
+                                                   Margin="0,0,9,0"/>
+                                        <TextBlock Grid.Column="1" Text="{TemplateBinding Header}"
+                                                   FontSize="14" FontWeight="SemiBold" Foreground="#DDE1EA"/>
+                                    </Grid>
+                                </ToggleButton>
+                                <ContentPresenter Grid.Row="1" x:Name="PART_Content" Margin="0,10,0,0"
+                                                  Visibility="Collapsed"/>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="PART_Content" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Arrow" Property="Text" Value="▾"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#2A2E36"/>
+            <Setter Property="Foreground" Value="#DCE0E8"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="BorderBrush" Value="#363B45"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#343945"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3C4250"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 中性按钮（禁用态/次要操作用）—— 不做成主按钮那种蓝色，
+             否则禁用的按钮看着还是像能点 -->
+        <Style x:Key="NeutralButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#262A31"/>
+            <Setter Property="Foreground" Value="#9AA1AE"/>
+            <Setter Property="BorderBrush" Value="#31363F"/>
+        </Style>
+
+        <!-- 主按钮 -->
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">            <Setter Property="Background" Value="#2F7AD6"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#2F7AD6"/>
+            <Setter Property="Padding" Value="20,9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3A8BE8"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2768B8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 停止/危险按钮 -->
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#3A2A2E"/>
+            <Setter Property="Foreground" Value="#F2A0A6"/>
+            <Setter Property="BorderBrush" Value="#5A3A40"/>
+        </Style>
+
+        <!--
+            ComboBox：默认模板是系统浅色样式，放在深色界面里非常突兀
+            （下拉列表是白底 + 浅灰字，基本看不清）。这里自己画一个深色的。
+        -->
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="Padding" Value="9,6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#313743"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2A3B52"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="Background" Value="#262A31"/>
+            <Setter Property="BorderBrush" Value="#333944"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8"/>
+                            <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent"/>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="12,0,32,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <TextBlock x:Name="Arrow" Text="▾" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                       Margin="0,0,11,0" Foreground="#8A909C" FontSize="11"/>
+                            <Popup x:Name="PART_Popup" AllowsTransparency="True" Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}" PopupAnimation="Fade"
+                                   Focusable="False">
+                                <Border Background="#262A31" BorderBrush="#333944" BorderThickness="1" CornerRadius="8"
+                                        Padding="4" MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#3E4553"/>
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#3D8AE0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#20242B"/>
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="BorderBrush" Value="#333944"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="7,5"/>
+            <Setter Property="MinHeight" Value="28"/>
+        </Style>
+
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#DDE1EA"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+
+        <Style TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#DDE1EA"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,3"/>
+        </Style>
+
+        <!-- ============ 滑块（自绘，浅色轨道在深色背景上很难看） ============ -->
+        <Style TargetType="Slider">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="IsSnapToTickEnabled" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center">
+                            <Track x:Name="PART_Track">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Background="#3D8AE0" Height="4" CornerRadius="2" VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Background="#31363F" Height="4" CornerRadius="2" VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Grid>
+                                                    <Ellipse Width="14" Height="14" Fill="#F2F4F8" Stroke="#15171B" StrokeThickness="1.5"/>
+                                                    <Ellipse Width="5" Height="5" Fill="#3D8AE0"/>
+                                                </Grid>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+    </Window.Resources>
+
+    <!--
+        快捷键（只有窗口可见时有效）：
+          F5       重新扫描设备
+          Ctrl+L   展开 / 折叠日志区
+
+        ⚠️ 必须放在 Window.Resources **之后** —— 下面的 StaticResource 要能解析到上面那两个命令。
+
+        ⚠️ 原来还有个 Ctrl+D「把窗口从托盘叫回来」，**删掉了**：窗口 Hide() 之后
+           进程根本没有键盘焦点，任何按键都到不了它，这个快捷键永远触发不了。
+           唤回窗口只有两条路：托盘图标双击 / 任务栏图标。
+    -->
+    <Window.CommandBindings>
+        <CommandBinding Command="{StaticResource RefreshDevicesCommand}"
+                        Executed="OnRefreshDevicesExecuted"
+                        CanExecute="OnCommandAlwaysCanExecute"/>
+        <CommandBinding Command="{StaticResource ToggleLogCommand}"
+                        Executed="OnToggleLogExecuted"
+                        CanExecute="OnCommandAlwaysCanExecute"/>
+    </Window.CommandBindings>
+
+    <Window.InputBindings>
+        <KeyBinding Key="F5" Command="{StaticResource RefreshDevicesCommand}"/>
+        <KeyBinding Key="L" Modifiers="Control" Command="{StaticResource ToggleLogCommand}"/>
+    </Window.InputBindings>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="240"/>
+            <RowDefinition Height="6" x:Name="LogSplitterRow"/>
+            <RowDefinition Height="190" MinHeight="70" x:Name="LogRow"/>
+        </Grid.RowDefinitions>
+
+        <!-- ==================== 顶栏 ==================== -->
+        <Border Grid.Row="0" Background="#1B1E24" BorderBrush="#2C313A" BorderThickness="0,0,0,1" Padding="20,13">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Width="34" Height="34" CornerRadius="8" Background="#20242B"
+                        VerticalAlignment="Center">
+                    <Image x:Name="AppIcon" Width="26" Height="26" Stretch="Uniform"/>
+                </Border>
+
+                <StackPanel Grid.Column="1" Margin="11,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="ScreenLink" FontSize="16" FontWeight="Bold" Foreground="#E9ECF3"/>
+                    <TextBlock Text="Windows → 安卓平板 副屏" FontSize="11.5" Foreground="#79808E"/>
+                </StackPanel>
+
+                <!-- 状态胶囊 -->
+                <Border Grid.Column="2" x:Name="StatusPill" HorizontalAlignment="Left" VerticalAlignment="Center"
+                        Background="#22262E" BorderBrush="#343A45" BorderThickness="1" CornerRadius="13"
+                        Padding="11,5" Margin="18,0,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#79808E" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                        <TextBlock x:Name="StatusPillText" Text="未连接" FontSize="12.5" Foreground="#C3C9D4" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="HelpButton" Content="帮助" Click="OnHelp"
+                            Margin="0,0,10,0" ToolTip="使用帮助：怎么开始、各设置项含义、常见问题"/>
+                    <Button x:Name="AboutButton" Content="关于" Click="OnAbout"
+                            Margin="0,0,10,0" ToolTip="项目介绍 / 作者 / 联系方式 / 捐赠"/>
+                    <!-- 翻页：概览（当前配置） ⟷ 设置 -->
+                    <Button x:Name="SettingsToggle" Content="设置" Click="OnToggleSettingsPage"
+                            Margin="0,0,10,0" ToolTip="翻到「设置」页"/>                    <Button x:Name="ToggleButton" Content="开始自动连接"
+                            Style="{StaticResource PrimaryButton}" Click="OnToggle"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== 主体 ==================== -->
+        <Grid Grid.Row="1" Margin="20,16,20,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="14"/>
+                <ColumnDefinition Width="320"/>
+            </Grid.ColumnDefinitions>
+
+            <!--
+                左：书 —— 一叠纸页（书脊在左边）。
+                · 第 1 页「当前配置」：默认打开，一眼看清现在在投什么
+                · 后面几页是设置：连接方式 / 采集源 / 画质 / 更多设置
+                顶栏点「设置」翻过去；底部页码条可以在页之间跳。
+                翻页动画在代码里做（FlipToBookPage），这里只负责摆版面。
+            -->
+            <Grid Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" x:Name="BookHost" ClipToBounds="True">
+
+                    <Grid x:Name="BookPages" Margin="7,0,0,0">
+
+                        <!-- ==================== 第 1 页：当前配置 ==================== -->
+                        <Grid x:Name="BookPage0" RenderTransformOrigin="0,0.5" Opacity="0" IsHitTestVisible="False">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                <StackPanel>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="正在投的内容" Style="{StaticResource CardTitle}"/>
+                                            <TextBlock x:Name="OvSource" Text="—" FontSize="22" FontWeight="SemiBold"
+                                                       Foreground="#E9ECF3" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="OvSourceDetail" Style="{StaticResource CardHint}" Margin="0,4,0,0"/>
+
+                                            <Grid Margin="0,14,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <StackPanel Grid.Column="0">
+                                                    <TextBlock Text="分辨率上限" Style="{StaticResource StatusKey}"/>
+                                                    <TextBlock x:Name="OvMaxRes" Text="—" FontSize="13.5" Foreground="#E6E8EE"
+                                                               Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="帧率" Style="{StaticResource StatusKey}"/>
+                                                    <TextBlock x:Name="OvFps" Text="—" FontSize="13.5" Foreground="#E6E8EE" Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="2">
+                                                    <TextBlock Text="码率" Style="{StaticResource StatusKey}"/>
+                                                    <TextBlock x:Name="OvBitrate" Text="—" FontSize="13.5" Foreground="#E6E8EE" Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="3">
+                                                    <TextBlock Text="编码器" Style="{StaticResource StatusKey}"/>
+                                                    <TextBlock x:Name="OvEncoder" Text="—" FontSize="13.5" Foreground="#E6E8EE"
+                                                               Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="配置明细" Style="{StaticResource CardTitle}" Margin="0,0,0,10"/>
+
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+
+                                                <TextBlock Grid.Row="0" Grid.Column="0" Text="连接方式" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="0" Grid.Column="1" x:Name="OvLinkMode" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                                                <TextBlock Grid.Row="0" Grid.Column="2" Text="画质预设" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="0" Grid.Column="3" x:Name="OvPreset" Text="—" Style="{StaticResource StatusValue}"/>
+
+                                                <TextBlock Grid.Row="1" Grid.Column="0" Text="码率控制" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="1" Grid.Column="1" x:Name="OvRateControl" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                                                <TextBlock Grid.Row="1" Grid.Column="2" Text="触摸回传" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="1" Grid.Column="3" x:Name="OvTouch" Text="—" Style="{StaticResource StatusValue}"/>
+
+                                                <TextBlock Grid.Row="2" Grid.Column="0" Text="平板地址" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="2" Grid.Column="1" x:Name="OvWifiHost" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                                                <TextBlock Grid.Row="2" Grid.Column="2" Text="物理屏" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="2" Grid.Column="3" x:Name="OvDisplayMode" Text="—" Style="{StaticResource StatusValue}"/>
+
+                                                <TextBlock Grid.Row="3" Grid.Column="0" Text="窗口标题" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" x:Name="OvWindowTitle" Text="—" Style="{StaticResource StatusValue}"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Style="{StaticResource CardHint}"
+                                                       Text="要改参数？点顶栏的「设置」，或者翻到后面的页。"/>
+                                            <Button Content="去设置" HorizontalAlignment="Left" Margin="0,10,0,0"
+                                                    Click="OnOpenSettings" Padding="16,8"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+
+                        <!-- ==================== 第 2 页：连接方式 ==================== -->
+                        <Grid x:Name="BookPage1" RenderTransformOrigin="0,0.5" Opacity="0" IsHitTestVisible="False">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                <StackPanel>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="连接方式" Style="{StaticResource CardTitle}"/>
+
+                                            <ComboBox x:Name="LinkModeCombo" Width="260" HorizontalAlignment="Left"
+                                                      SelectionChanged="OnLinkModeChanged" Margin="0,8,0,0"/>
+
+                                            <TextBlock x:Name="LinkModeHint" Style="{StaticResource CardHint}" Margin="0,8,0,0"/>
+
+                                            <!-- 只有 WiFi 才需要地址；手填之后不依赖路由器广播 -->
+                                            <Grid x:Name="WifiBox" Margin="0,12,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+
+                                                <TextBlock Grid.Row="0" Grid.Column="0" Text="平板地址"
+                                                           Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Grid.Row="0" Grid.Column="1" x:Name="WifiHostBox" Width="160"
+                                                         Margin="0,0,8,0" LostFocus="OnWifiHostChanged"
+                                                         ToolTip="留空 = 自动发现（需要平板和这台机器在同一个 WiFi）"/>
+                                                <Button Grid.Row="0" Grid.Column="2" x:Name="WifiDetectButton" Content="自动发现"
+                                                        Height="30" Padding="12,0" Click="OnDetectTablet"/>
+
+                                                <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3"
+                                                           x:Name="WifiHint" Style="{StaticResource CardHint}" Margin="0,6,0,0"/>
+
+                                                <TextBlock Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3"
+                                                           x:Name="LocalIpHint" Style="{StaticResource CardHint}"
+                                                           Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+
+                        <!-- ==================== 第 3 页：采集源 ==================== -->
+                        <Grid x:Name="BookPage2" RenderTransformOrigin="0,0.5" Opacity="0" IsHitTestVisible="False">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                <StackPanel>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="采集什么" Style="{StaticResource CardTitle}"/>
+                                            <TextBlock Text="投到平板上的内容。默认整个桌面；只想投一个窗口或一块区域就选下面。"
+                                                       Style="{StaticResource CardHint}" Margin="0,0,0,12"/>
+
+                                            <RadioButton x:Name="RbWholeScreen" GroupName="Source" Content="整个桌面"
+                                                         IsChecked="True" Checked="OnSourceChanged"/>
+                                            <RadioButton x:Name="RbWindow" GroupName="Source" Content="某个窗口"
+                                                         Checked="OnSourceChanged"/>
+
+                                            <!-- 只在选中"某个窗口"时显示，避免一堆用不上的控件 -->
+                                            <ComboBox x:Name="WindowList" Height="32" Margin="26,6,0,8"
+                                                      SelectionChanged="OnWindowSelected" DisplayMemberPath="Display"/>
+
+                                            <RadioButton x:Name="RbRegion" GroupName="Source" Content="一块区域（像素坐标）"
+                                                         Checked="OnSourceChanged"/>
+
+                                            <!-- 某块显示器（主屏 / 副屏） -->
+                                            <RadioButton x:Name="RbDisplay" GroupName="Source" Content="某块显示器（主屏 / 副屏）"
+                                                         Checked="OnSourceChanged"/>
+
+                                            <ComboBox x:Name="DisplayCombo" Height="32" Margin="26,6,0,8"
+                                                      SelectionChanged="OnDisplaySelected" DisplayMemberPath="Display"/>
+
+                                            <TextBlock x:Name="DisplayHint" Style="{StaticResource CardHint}" Margin="26,0,0,0"
+                                                       TextWrapping="Wrap"/>
+
+                                            <Grid x:Name="RegionBox" Margin="26,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+
+                                                <TextBlock Grid.Row="0" Grid.Column="0" Text="X" Style="{StaticResource FieldLabel}" Width="34"/>
+                                                <TextBox  Grid.Row="0" Grid.Column="1" x:Name="RegionX" Width="76" Text="0" Margin="0,0,12,6"/>
+                                                <TextBlock Grid.Row="0" Grid.Column="2" Text="Y" Style="{StaticResource FieldLabel}" Width="34"/>
+                                                <TextBox  Grid.Row="0" Grid.Column="3" x:Name="RegionY" Width="76" Text="0" Margin="0,0,12,6"/>
+
+                                                <TextBlock Grid.Row="1" Grid.Column="0" Text="宽" Style="{StaticResource FieldLabel}" Width="34"/>
+                                                <TextBox  Grid.Row="1" Grid.Column="1" x:Name="RegionW" Width="76" Text="1280" Margin="0,0,12,6"/>
+                                                <TextBlock Grid.Row="1" Grid.Column="2" Text="高" Style="{StaticResource FieldLabel}" Width="34"/>
+                                                <TextBox  Grid.Row="1" Grid.Column="3" x:Name="RegionH" Width="76" Text="720" Margin="0,0,12,6"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+
+                        <!-- ==================== 第 4 页：画质 ==================== -->
+                        <Grid x:Name="BookPage3" RenderTransformOrigin="0,0.5" Opacity="0" IsHitTestVisible="False">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                <StackPanel>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="画质" Style="{StaticResource CardTitle}"/>
+
+                                            <!-- 预设：大多数人只想选一个档，不想调三个滑块 -->
+                                            <Grid Margin="0,8,0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="预设" Style="{StaticResource FieldLabel}"/>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                    <ComboBox x:Name="PresetCombo" Width="150" SelectionChanged="OnPresetChanged"/>
+                                                    <TextBlock x:Name="PresetHint" Style="{StaticResource CardHint}" Margin="12,0,0,0"
+                                                               VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="帧率" Style="{StaticResource FieldLabel}"/>
+                                                <Slider   Grid.Column="1" x:Name="FpsSlider" Minimum="5" Maximum="60" Value="30"
+                                                          TickFrequency="5" ValueChanged="OnFpsChanged" Margin="0,0,14,0"/>
+                                                <TextBlock Grid.Column="2" x:Name="FpsText" Text="30 fps" Style="{StaticResource ValueBadge}"/>
+                                            </Grid>
+
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="码率" Style="{StaticResource FieldLabel}"/>
+                                                <Slider   Grid.Column="1" x:Name="BitrateSlider" Minimum="1" Maximum="50" Value="6"
+                                                          TickFrequency="1" ValueChanged="OnBitrateChanged" Margin="0,0,14,0"/>
+                                                <TextBlock Grid.Column="2" x:Name="BitrateText" Text="6 Mbps" Style="{StaticResource ValueBadge}"/>
+                                            </Grid>
+
+                                            <Grid Margin="0,4,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="分辨率上限" Style="{StaticResource FieldLabel}"/>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                    <ComboBox x:Name="MaxResCombo" Width="168" SelectionChanged="OnMaxResChanged"/>
+                                                    <TextBlock x:Name="MaxResHint" Style="{StaticResource CardHint}" Margin="12,0,0,0"
+                                                               VerticalAlignment="Center"/>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <TextBlock Style="{StaticResource CardHint}" Margin="66,6,0,0"
+                                                       Text="上限只是「不超过多少像素」：实际清晰度由源桌面的分辨率决定，采集端不会放大。"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+
+                        <!-- ==================== 第 5 页：更多设置 ==================== -->
+                        <Grid x:Name="BookPage4" RenderTransformOrigin="0,0.5" Opacity="0" IsHitTestVisible="False">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+                                <StackPanel>
+
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="更多设置" Style="{StaticResource CardTitle}"/>
+                                            <TextBlock Text="编码器、物理屏分辨率、触摸回传 —— 低频 / 高级选项，平时用不上。"
+                                                       Style="{StaticResource CardHint}" Margin="0,0,0,12"/>
+
+                                            <!-- 编码器 -->
+                                            <Grid Margin="0,0,0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="编码器" Style="{StaticResource FieldLabel}"/>
+                                                <StackPanel Grid.Column="1">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <ComboBox x:Name="EncoderCombo" Width="150" SelectionChanged="OnEncoderChanged"/>
+                                                        <ComboBox x:Name="RateControlCombo" Width="130" Margin="10,0,0,0"
+                                                                  SelectionChanged="OnRateControlChanged"/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="EncoderHint" Style="{StaticResource CardHint}" Margin="0,6,0,0"/>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <!-- 物理屏分辨率 -->
+                                            <Grid Margin="0,14,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="物理屏" Style="{StaticResource FieldLabel}"/>
+                                                <StackPanel Grid.Column="1">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <ComboBox x:Name="DisplayModeCombo" Width="190"/>
+                                                        <Button x:Name="DisplayModeApply" Content="应用" Height="30" Padding="14,0"
+                                                                Margin="10,0,0,0" Click="OnApplyDisplayMode"/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="DisplayModeHint" Style="{StaticResource CardHint}" Margin="0,6,0,0"
+                                                               TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Grid>
+                                            <TextBlock x:Name="DisplayModeText" Text="—" Visibility="Collapsed"/>
+
+                                            <!-- 触摸回传 -->
+                                            <Grid Margin="0,14,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="触摸回传" Style="{StaticResource FieldLabel}"/>
+                                                <StackPanel Grid.Column="1">
+                                                    <CheckBox x:Name="TouchCheck" Content="把平板的触摸回传成 Windows 的鼠标点击"
+                                                              IsChecked="True" Checked="OnTouchChanged" Unchecked="OnTouchChanged"/>
+                                                    <TextBlock Style="{StaticResource CardHint}" Margin="22,4,0,0"
+                                                               Text="打开后平板就是一块可触控的副屏；关掉则只能看，不能点。"/>
+                                                </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+
+                    </Grid>
+
+                    <!-- 书脊：装订边。放在最后 = 画在最上层，翻起来的纸从它后面过。 -->
+                    <Border x:Name="BookSpine" Width="9" HorizontalAlignment="Left" IsHitTestVisible="False">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="#0D0F12" Offset="0"/>
+                                <GradientStop Color="#39404A" Offset="0.5"/>
+                                <GradientStop Color="#0D0F12" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+
+                    <!-- 翻页时压在装订线上的投影 -->
+                    <Border x:Name="BookShadow" Width="46" HorizontalAlignment="Left" IsHitTestVisible="False" Opacity="0">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <!-- 半透明黑：alpha 写进十六进制（GradientStop 没有 StopOpacity 属性） -->
+                                <GradientStop Color="#99000000" Offset="0"/>
+                                <GradientStop Color="#00000000" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                </Grid>
+
+                <!-- 页码条：像书页的页签，直接跳到某一页 -->
+                <Grid Grid.Row="1" Margin="7,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button Grid.Column="0" x:Name="BookPrev" Content="‹" Width="28" Height="26" Padding="0" Margin="0,0,8,0"
+                            Click="OnBookPrev" ToolTip="上一页"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" x:Name="BookTabBar"/>
+                    <Button Grid.Column="2" x:Name="BookNext" Content="›" Width="28" Height="26" Padding="0" Margin="8,0,0,0"
+                            Click="OnBookNext" ToolTip="下一页"/>
+                </Grid>
+            </Grid>
+
+            <!-- 右：状态 -->
+            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+            <StackPanel>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="运行状态" Style="{StaticResource CardTitle}" Margin="0,0,0,10"/>
+
+                        <!-- 安全桌面警告：只在**实测注入失败**时才显示（见 MainWindow.xaml.cs）。
+                             ⚠️ 不能只看"是不是安全桌面"——实测 SendInput 在登录界面照样生效，
+                             只看桌面会把"其实能点"误报成"点不动"。 -->
+                        <Border x:Name="SecureWarnBox" Background="#3A2418" BorderBrush="#6B4028"
+                                BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,0,0,10"
+                                Visibility="Collapsed">
+                            <StackPanel>
+                                <TextBlock Text="⚠ 平板点击没有传到 Windows" Foreground="#F0B27A"
+                                           FontSize="12.5" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="SecureWarnText" Style="{StaticResource CardHint}"
+                                           Foreground="#C99A72" Margin="0,3,0,0" TextWrapping="Wrap"
+                                           Text="检测到输入注入失败（鼠标能移动但点不动）。"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!--
+                            状态用**两列网格**摆，不是竖着一长条。
+                            竖排 8 项要占掉大半屏，还得往下滚才看得到日志；
+                            两列网格同样的信息只占三分之一高度。
+                        -->
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="连接" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" x:Name="StatusText" Text="未连接" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="链路" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="3" x:Name="TransportText" Text="—" Style="{StaticResource StatusValue}"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="平板" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="PeerNameText" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                            <TextBlock Grid.Row="1" Grid.Column="2" Text="编码器" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="3" x:Name="EncoderText" Text="—" Style="{StaticResource StatusValue}"/>
+
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="分辨率" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="ResolutionText" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                            <TextBlock Grid.Row="2" Grid.Column="2" Text="帧率" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="3" x:Name="PeerText" Text="—" Style="{StaticResource StatusValue}"/>
+
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="会话" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="SessionText" Text="—" Style="{StaticResource StatusValue}" Margin="0,0,14,0"/>
+
+                            <TextBlock Grid.Row="3" Grid.Column="2" Text="触摸回传" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Row="3" Grid.Column="3" x:Name="TouchReturnText" Text="—" Style="{StaticResource StatusValue}"/>
+                        </Grid>
+
+                        <!--
+                            选了硬件编码、实际却退回软件时，在这里明说。
+                            （硬件编码器初始化失败会静默退回软件；只看「编码器」那行
+                              的小字（软件）不够明显，用户根本不会意识到
+                              自己选的硬件编码没生效 —— 码率/QP/GOP 全成了摆设。）
+                        -->
+                        <Border x:Name="EncoderWarnBox" Background="#3A2E18" BorderBrush="#6B5428"
+                                BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,10,0,0"
+                                Visibility="Collapsed">
+                            <TextBlock x:Name="EncoderWarnText" Style="{StaticResource CardHint}"
+                                       Foreground="#D9B571" TextWrapping="Wrap"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="设备" Style="{StaticResource CardTitle}"/>
+                        <TextBlock x:Name="DeviceText" Text="正在检测…" FontSize="15" Foreground="#E6E8EE"
+                                   TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        <TextBlock x:Name="AdbText" Text="" Style="{StaticResource CardHint}" Margin="0,3,0,0"/>
+
+                        <!-- 多台平板时能选是哪一台（显示名字，不显示序列号） -->
+                        <ComboBox x:Name="DeviceCombo" Height="54" Margin="0,10,0,0"
+                                  Visibility="Collapsed"
+                                  SelectionChanged="OnDeviceSelected">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="0,4">
+                                        <TextBlock Text="{Binding DisplayName}" Foreground="#E6E8EE" FontSize="13"/>
+                                        <TextBlock Text="{Binding Detail}" Foreground="#79808E" FontSize="11"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+
+                        <Button Content="重新检测设备" Click="OnRefreshDevices" HorizontalAlignment="Left" Margin="0,10,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="输入注入" Style="{StaticResource CardTitle}"/>
+
+                        <!--
+                            虚拟 HID 的状态放这里 —— 用户最常问的就是
+                            "为什么登录界面点不动"，答案就在这一行。
+                        -->
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="虚拟 HID" Style="{StaticResource StatusKey}"/>
+                            <TextBlock Grid.Column="1" x:Name="VirtualHidText" Text="检测中…" Style="{StaticResource StatusValue}"/>
+                        </Grid>
+
+                        <TextBlock x:Name="VirtualHidHint" Style="{StaticResource CardHint}" Margin="0,6,0,0"
+                                   TextWrapping="Wrap"
+                                   Text="没装驱动时用 SendInput 注入，普通桌面完全够用。登录界面 / UAC 弹窗上如果点不动或打不了字，再装虚拟 HID 驱动。"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- ==================== 分隔条 ==================== -->
+        <GridSplitter Grid.Row="2" x:Name="LogSplitter" Height="6" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                      Background="Transparent" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"/>
+
+        <!-- ==================== 日志 ==================== -->
+        <!--
+            日志区**默认折叠**。
+
+            之前它固定占 190px（窗口的 1/4），而设置区要滚动才能看完 ——
+            日常配个参数得在两个滚动条之间来回拉。
+            折叠成一条以后：标题栏上直接显示**最后一条日志**，
+            出问题时一眼就知道发生了什么，想细看再展开。
+        -->
+        <Border Grid.Row="3" Background="#1E2127" BorderBrush="#2C313A" BorderThickness="0,1,0,0" Padding="16,10,16,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*" x:Name="LogContentRow"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button Grid.Column="0" x:Name="LogToggle" Content="▾" Width="26" Height="24"
+                            Padding="0" Margin="0,0,8,0" Click="OnToggleLog"
+                            ToolTip="展开 / 折叠日志区"/>
+                    <TextBlock Grid.Column="0" Text="运行日志" FontSize="13" FontWeight="SemiBold" Foreground="#DDE1EA"
+                               VerticalAlignment="Center" Margin="34,0,0,0"/>
+
+                    <!-- 折叠时显示最后一条日志，展开时藏起来 -->
+                    <TextBlock Grid.Column="1" x:Name="LogLastLine" Style="{StaticResource CardHint}"
+                               Margin="12,2,0,0" TextTrimming="CharacterEllipsis" Text="（暂无日志）"/>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                        <CheckBox x:Name="LogAutoScrollCheck" Content="自动滚动" IsChecked="True"
+                                  VerticalAlignment="Center" Margin="0,0,12,0"
+                                  ToolTip="新日志到达时自动滚到底部"/>
+                        <Button Content="打开日志目录" Click="OnOpenLogFolder" Padding="11,5" Margin="0,0,8,0"/>
+                        <Button Content="复制" Click="OnCopyLog" Padding="11,5" Margin="0,0,8,0"/>
+                        <Button Content="清空" Click="OnClearLog" Padding="11,5"/>
+                    </StackPanel>
+                </Grid>
+
+                <Border Grid.Row="1" x:Name="LogContent" Background="#191C21" CornerRadius="7" Padding="10,8">
+                    <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto">
+                        <TextBlock x:Name="LogText" TextWrapping="Wrap" Foreground="#98A0AE"
+                                   FontFamily="Cascadia Mono, Consolas" FontSize="11.5" LineHeight="17"/>
+                    </ScrollViewer>
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

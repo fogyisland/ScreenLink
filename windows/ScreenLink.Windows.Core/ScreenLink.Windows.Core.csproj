@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!--
+        ⚠️ 故意**不带** Windows SDK 版本号（不是 net8.0-windows10.0.19041.0）。
+
+        带版本号会让 MSBuild 自动引入 CsWinRT 投影包，产出
+        Microsoft.Windows.SDK.NET.dll —— **24 MB**。而本项目一个 WinRT API 都没用
+        （采集走 P/Invoke + Vortice.DirectX，编码走 Media Foundation）。
+        去掉后单个程序从 27 MB 降到 3 MB。
+
+        实测（2026-12-06，三件套一起发布）：
+          3×单文件 + 带版本号   = 85.8 MB
+          共享目录 + 不带版本号 = 6.5 MB
+
+        DPI 感知由 app.manifest 显式声明（PerMonitorV2），不受 TFM 影响。
+        真要再用 WinRT API，就得把版本号加回来。
+    -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RootNamespace>ScreenLink.Windows.Core</RootNamespace>
+    <AssemblyName>ScreenLink.Windows.Core</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 托盘图标要从 PNG 生成 .ico（System.Drawing） -->
+    <PackageReference Include="System.Drawing.Common" Version="8.0.10" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <!--
+        应用图标（多尺寸 .ico）**嵌进程序集**。
+
+        之前托盘图标靠"从 exe 目录往上找 5 层找 android.png"，
+        换个发布目录就找不到（任务栏/通知区就没图标了）。
+        嵌入资源没这个问题。
+    -->
+    <EmbeddedResource Include="Assets\screenlink.ico" />
+    <!-- png 给 WPF 的窗口图标 / 顶栏小图标用 -->
+    <EmbeddedResource Include="Assets\screenlink.png" />
+    <!--
+        微信收款码（「关于」窗口里的捐赠区）。
+
+        ⚠️ 同样**嵌进程序集**，不要去磁盘上找 —— 换了发布目录 / 别人只拷了 exe
+        就显示不出来了（托盘图标踩过这个坑）。
+        原始文件在仓库根 receiveMark.jpg。
+    -->
+    <EmbeddedResource Include="Assets\receiveMark.jpg" />
+  </ItemGroup>
+</Project>
