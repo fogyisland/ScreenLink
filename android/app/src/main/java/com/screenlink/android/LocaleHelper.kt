@@ -28,7 +28,7 @@ import java.util.Locale
  * ## 资源回退
  *
  * `res/values/` 是中文（默认），`res/values-en/` 是英文。
- * 偏好为 [LANG_SYSTEM] 时原样返回 base context：
+ * 偏好为 [LANG_SYSTEM] 时按**系统**语言列表重建 Context：
  * 系统是英文 → 英文；系统是中文或**其它任何语言** → 回退到默认（中文）。
  */
 object LocaleHelper {
@@ -73,18 +73,28 @@ object LocaleHelper {
     }
 
     /**
-     * 返回按当前偏好覆盖过语言的 Context（跟随系统时原样返回）。
+     * 返回按当前偏好覆盖过语言的 Context。
      *
      * 每次都重新读偏好并新建 Configuration —— 服务端就是这么在**运行时**
      * 跟上语言切换的（它不会随 Activity 一起重建）。
+     *
+     * ⚠️ 「跟随系统」时**不能**原样返回 `context`：服务的 base context 在创建时
+     * 就按当时的偏好固定了语言，从 English 切回「跟随系统」后直接用它会拿回旧的英文
+     * （实测：底部状态消息和通知栏都还停在英文）。所以要显式按**系统**语言列表重建。
      */
     fun wrap(context: Context): Context {
-        val locale = localeOf(savedLanguage(context)) ?: return context
         return try {
             val config = Configuration(context.resources.configuration)
-            // minSdk = 24 = N，LocaleList / setLocales 可直接用
-            config.setLocales(LocaleList(locale))
-            config.setLayoutDirection(locale)
+            val locale = localeOf(savedLanguage(context))
+            if (locale != null) {
+                // minSdk = 24 = N，LocaleList / setLocales 可直接用
+                config.setLocales(LocaleList(locale))
+                config.setLayoutDirection(locale)
+            } else {
+                val sys = LocaleList.getDefault()
+                config.setLocales(sys)
+                if (!sys.isEmpty) config.setLayoutDirection(sys[0])
+            }
             context.createConfigurationContext(config)
         } catch (e: Exception) {
             // 极少数 ROM 上 createConfigurationContext 会抛 —— 宁可退回系统语言也别崩

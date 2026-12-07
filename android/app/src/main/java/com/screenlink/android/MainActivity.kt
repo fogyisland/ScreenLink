@@ -1832,6 +1832,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     // 状态栏
     // ------------------------------------------------------------------
 
+    /**
+     * 采集源标题（底部信息行里的「源: …」）。
+     *
+     * ⚠️ Windows 端 Core 把「整个桌面」**写死成中文**发过来（`CaptureTarget.VirtualScreen().Title`）——
+     *    Core 是服务 / 代理 / 界面共用的、没有多语言，英文界面下会直接露出中文，
+     *    所以这里按当前语言换成本地化文案。
+     *    其它标题（窗口标题、显示器名）是用户 / 系统数据，原样显示。
+     */
+    private fun localizedSourceTitle(raw: String): String =
+        if (raw == "整个桌面") getString(R.string.display_whole_desktop) else raw
+
     override fun onLinkState(state: LinkState) {
         applyWaitingHint(state)
         updateDisconnectButton()
@@ -1877,7 +1888,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             "-"
         }
         val remote = if (state.remote.isNotEmpty()) state.remote else "-"
-        val title = if (state.title.isNotEmpty()) state.title else "-"
+        val title = if (state.title.isNotEmpty()) localizedSourceTitle(state.title) else "-"
         txtInfo.text = getString(R.string.info_line, remote, bitrateText, state.gopSeconds, title)
 
         // 第二行：设备名与提示信息

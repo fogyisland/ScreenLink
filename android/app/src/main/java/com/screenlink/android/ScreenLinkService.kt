@@ -1124,6 +1124,15 @@ class ScreenLinkService : Service() {
     @Volatile
     private var lastState: LinkState? = null
 
+    /**
+     * 上一条状态的消息是不是**显式**传进来的（不是 `currentMessage()` 按阶段派生的）。
+     *
+     * 切换语言时要靠它决定能不能重发：按阶段派生的消息可以重新按新语言生成，
+     * 显式消息（连接失败、编解码器错误之类）已经在旧语言下拼好了，重发只会丢掉详情。
+     */
+    @Volatile
+    private var lastMessageExplicit = false
+
     private fun publishState(
         phase: LinkState.Phase,
         message: String? = null,
@@ -1131,6 +1140,7 @@ class ScreenLinkService : Service() {
         width: Int? = null,
         height: Int? = null
     ) {
+        lastMessageExplicit = message != null
         val state = LinkState(
             phase = phase,
             deviceName = deviceName,
@@ -1238,12 +1248,19 @@ class ScreenLinkService : Service() {
     /**
      * 按当前语言重发一次前台通知（设置面板里切换语言后由 Activity 调用）。
      *
-     * ⚠️ 只能换掉**通知本身**的文案；`createNotificationChannel` 对已存在的渠道
-     * 是**空操作**，所以渠道名/描述要等重装（或系统清掉渠道）才会变成新语言。
+     * `createNotificationChannel` 对**已存在**的渠道并不是空操作 —— 渠道名/描述会被更新
+     * （实测：中文下建的渠道，切到 English 后 `mName` 变成 `Casting service`）。
+     * 只有用户手动改过的项（重要程度、声音等）才锁住。
+     *
+     * 顺手把**状态**也重发一次：状态消息（底部第二行）是按语言生成的，
+     * 不重发的话界面要等下一次状态更新才跟上（监听状态下可能要等很久）。
      */
     fun refreshNotification() {
         Log.i(TAG, "按当前语言刷新前台通知")
         startForegroundCompat()
+        // ⚠️ 只在上一条消息是「按阶段派生」时重发 —— 显式传进来的消息（错误详情之类）
+        //    已经在旧语言下生成，重发会被阶段消息覆盖、丢掉详情。
+        if (!lastMessageExplicit) publishState(phase = currentPhase())
     }
 
     private fun buildNotification(): Notification {

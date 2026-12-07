@@ -502,7 +502,18 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   `onDestroy` 里 `if (!isChangingConfigurations) stopService(...)` 保证重建时不停服务。
 - ⚠️ `protocol/Protocol.kt` 里的 `display()` 是 **UI 文案却放在 protocol 包**，而且被
   `DisplayListTest.kt` 断言了中文字符串 —— 改它必须同步改测试。
-- ⚠️ 通知渠道名/描述：已安装的设备上 `createNotificationChannel` **不会更新已有渠道**。
+- ✅ 通知渠道名/描述：`createNotificationChannel` 对**已存在**的渠道**会**更新（实测：中文下建的渠道，
+  切到 English 后 `mName` 变成 `Casting service`，切回中文又变回 `投屏服务`）；只有用户手动改过的项
+  （重要程度、声音…）才锁住。**别再照抄"不会更新"那句旧结论**。
+- ⚠️ `LocaleHelper.wrap()` 在「跟随系统」时**不能**原样返回传入的 context：服务的 base context 在创建时
+  就按当时的偏好固定了语言（服务不随切换重建），从 English 切回「跟随系统」会拿回旧英文。
+  → 现在按 `LocaleList.getDefault()` 重建（实测：切回后底部状态消息和通知都回到中文）。
+- ⚠️ 状态消息（底部第二行）是**服务**用 `str()` 生成的，切语言时要在 `refreshNotification()` 里顺带
+  `publishState(phase = currentPhase())` 重发一次，否则界面要等下一次状态更新（监听状态下可能很久）；
+  显式传进来的消息（错误详情）不重发，免得丢详情（`lastMessageExplicit`）。
+- ⚠️ **Windows Core 写死的「整个桌面」**（`CaptureTarget.VirtualScreen().Title`）会通过协议发到平板，
+  英文界面下露出中文 → 平板端 `localizedSourceTitle()` 映射到 `R.string.display_whole_desktop`
+  （和 Windows 端「序列号」是同一类问题：Core 没有多语言，界面层自己拼）。
 
 ### 英文比中文长：会撑破的地方（实测）
 
@@ -514,6 +525,7 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
 | 右列「运行状态」 | 名和值连成一片（`ConnectionService running`） | `StatusKey` 样式加 `Margin="0,0,8,0"`；右列 320 → 340 |
 | 「关于」窗口（960×540 固定） | 英文右列超出 11px → 冒出滚动条 | 缩短英文文案（须知 / 微信说明各压到 2 行 / 1 行），不要动布局 |
 | 帮助窗口导航列 | `Quality & performance` 被裁 | 导航列 176 → 200 |
+| 平板设置面板（760dp 两列） | 英文换行多 → 左列被撑高，`Language` 行被挤出屏幕 | 面板本身是 `ScrollView`（`settingsPanel`），能滚到底；实测滚到底能看到 `Language  English ▾` |
 
 其它两个坑：
 
@@ -541,3 +553,30 @@ $p = Join-Path $env:LOCALAPPDATA 'ScreenLink\ui.json'
 ⚠️ 这些脚本**故意写成纯 ASCII** —— PowerShell 5.1 读无 BOM 的中文会按 ANSI 解码，脚本直接解析坏。
 
 改完文案记得跑 `tools\build-up.ps1`（嵌入资源要重编，`UP\Windows` 才会更新）。
+
+### 安卓真机验证（2026-12-07 实测，平板 30481af8 / HyperOS V816 / Android 16）
+
+**装包**：`adb install` 和 `pm install` 都会走 MIUI 的 `verifyInstallFromShell` → 弹
+`com.miui.permcenter.install.AdbInstallActivity`。它一旦自己判拒绝，**25 毫秒**就 `finish`
+（logcat 里 `START … AdbInstallActivity` → `deliverResultForFinishActivity`），报
+`INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` —— 屏幕上**看不到任何弹窗**，
+极易误判成"签名不对"。排查顺序：
+
+1. `adb logcat -c` → 装包 → `adb logcat -d -v threadtime | grep -i AdbInstall` 看对话框活了多久；
+2. 设备必须**已解锁 + 屏幕亮着**（`dumpsys power | grep mWakefulness`、`dumpsys window | grep isKeyguardShowing`）；
+   熄屏/锁屏时 MIUI 直接判拒绝。`adb shell input keyevent 224` + `input swipe 1524 1950 1524 300 300` 能解锁（无密码时）；
+3. 开发者选项里的「**USB安装**」「**USB调试（安全设置）**」状态（`am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS` 后 dump）；
+4. **别**用 `am start -a android.intent.action.VIEW -d file:///…apk` 装包 —— MIUI 会把你导到开发者选项页。
+
+**驱动界面**：
+
+- 投屏中 `uiautomator dump` 会 `ERROR: could not get idle state.`（画面一直在刷）→ 改用
+  **截图 + 裁剪量坐标**（`crop.ps1`，`System.Drawing`）。屏幕 3048×2032、400dpi → **1dp = 2.5px**，
+  面板 760dp = **1900px**（x ≈ 574…2474）。
+- 下拉弹窗的位置规律：贴着 Spinner 上方，**最后一项在 Spinner 上方约 85px、项间距约 120px**。
+- 面板是 `ScrollView`：滑动时用**右列**（x≈2000，没有下拉框）最安全；起点落在左列的 Spinner 上会
+  直接被当成"选了下拉项"，把语言改了（踩过）。
+- release 包**不能 `run-as`** → 读不到 prefs，只能靠 UI + logcat（`切换界面语言: xx`）判断。
+- 切语言后解码器会重建 → 画面黑一下、fps 掉到 0（等关键帧），几秒内恢复；**服务不会重启**
+  （`dumpsys activity services com.screenlink.android` 的 `ServiceRecord` / `createTime` 不变）。
+- 全新安装会弹系统通知权限框（系统语言，**不**随应用内语言变）。
