@@ -1,0 +1,14 @@
+{
+  "Tray_Tip_Default": "ScreenLink screen casting",
+  "Tray_Tip_Status": "ScreenLink · {0}",
+
+  "Tray_Status_Starting": "Starting…",
+
+  "Tray_Menu_ShowMain": "Show main window (settings + logs)",
+  "Tray_Menu_OpenLogs": "Open log folder",
+  "Tray_Menu_AutoStart": "Start with Windows (stay in the tray after sign-in)",
+  "Tray_Menu_Install": "Install service…",
+  "Tray_Menu_StartSvc": "Start service",
+  "Tray_Menu_StopSvc": "Stop service",
+  "Tray_Menu_Exit": "Exit"
+}

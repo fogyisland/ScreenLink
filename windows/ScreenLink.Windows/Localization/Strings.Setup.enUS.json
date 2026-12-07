@@ -1,0 +1,31 @@
+{
+  "Setup_Title": "ScreenLink — Install service",
+  "Setup_Header": "The background service needs to be installed",
+  "Setup_Subtitle": "ScreenLink runs as a Windows service so it can start with Windows and begin casting as soon as you sign in.",
+
+  "Setup_Label_ServiceName": "Service name",
+  "Setup_Label_DisplayName": "Display name",
+  "Setup_Label_InstallDir": "Program folder",
+  "Setup_Label_ServiceExe": "Service binary",
+  "Setup_Label_ConfigFile": "Config file",
+  "Setup_Label_LogDir": "Log folder",
+
+  "Setup_Progress_Pending": "What will happen",
+  "Setup_Progress_CannotInstall": "Cannot install",
+  "Setup_Progress_Installing": "Installing…",
+  "Setup_Progress_Done": "Installation complete",
+  "Setup_Progress_Failed": "Installation failed",
+
+  "Setup_Chk_DontAsk": "Don't ask again (install automatically)",
+  "Setup_Btn_Exit": "Exit",
+  "Setup_Btn_Install": "Install and start service",
+  "Setup_Btn_Finish": "Done",
+
+  "Setup_Log_ServiceExeMissing": "Service program not found:\n  {0}\n\nCopy the whole program folder, not just ScreenLink.exe.\n(The published build is under UP\\Windows\\, or install from the setup package.)",
+  "Setup_Plan_1": "1. Register the Windows service (auto-start, restarts 5 s after a crash)",
+  "Setup_Plan_2": "2. Create the config and log folders (existing files are kept)",
+  "Setup_Plan_3": "3. Start the service",
+  "Setup_Plan_Elevation": "Administrator rights are required — a UAC prompt appears after you click \"Install\".",
+  "Setup_Log_ServiceStarted": "The service is running. The app will refresh its status automatically.",
+  "Setup_Log_ElevationHint": "Clicking \"Install\" brings up the UAC elevation prompt."
+}

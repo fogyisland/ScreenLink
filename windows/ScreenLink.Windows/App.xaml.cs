@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using ScreenLink.Windows.Localization;
 
 namespace ScreenLink.Windows;
 
@@ -31,6 +32,10 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // ---- 多语言：必须在建窗口之前定好语言 ----
+        // （StartupUri 是在 OnStartup 返回后才建 MainWindow 的，所以放这里正好）
+        Loc.Initialize();
+
         foreach (string arg in e.Args)
         {
             if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))

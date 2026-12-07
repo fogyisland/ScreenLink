@@ -61,7 +61,7 @@
                 android:textSize="14sp"
                 android:singleLine="true"
                 android:ellipsize="end"
-                android:text="正在启动 ScreenLink 服务…" />
+                android:text="@string/status_starting" />
 
             <!--
                 键盘按钮：弹出软键盘，把输入转发到 Windows。
@@ -82,7 +82,7 @@
                 android:text="⌨"
                 android:textColor="#FFE4E6EB"
                 android:textSize="16sp"
-                android:contentDescription="键盘" />
+                android:contentDescription="@string/cd_keyboard" />
 
             <!--
                 1:1 原始像素显示开关。
@@ -106,7 +106,7 @@
                 android:text="1:1"
                 android:textColor="#FFE4E6EB"
                 android:textSize="12sp"
-                android:contentDescription="切换 1:1 原始分辨率显示" />
+                android:contentDescription="@string/cd_native_scale" />
 
 
             <!--
@@ -126,11 +126,11 @@
                 android:background="#3355AA22"
                 android:paddingLeft="10dp"
                 android:paddingRight="10dp"
-                android:text="副屏"
+                android:text="@string/btn_secondary"
                 android:textColor="#FFE4E6EB"
                 android:textSize="12sp"
                 android:enabled="false"
-                android:contentDescription="切换到 Windows 副屏" />
+                android:contentDescription="@string/cd_secondary" />
 
             <!--
                 Ctrl+Alt+Del 按钮：放在顶部状态栏里。
@@ -150,7 +150,7 @@
                 android:text="C-A-D"
                 android:textColor="#FFE4E6EB"
                 android:textSize="12sp"
-                android:contentDescription="发送 Ctrl+Alt+Del" />
+                android:contentDescription="@string/cd_cad" />
 
             <!--
                 全屏按钮：隐藏顶栏 + 底部详情栏，让画面占满整屏。
@@ -168,7 +168,7 @@
                 android:text="⛶"
                 android:textColor="#FFE4E6EB"
                 android:textSize="15sp"
-                android:contentDescription="全屏" />
+                android:contentDescription="@string/cd_fullscreen" />
 
             <!-- 齿轮：打开设置浮层 -->
             <ImageButton
@@ -177,7 +177,7 @@
                 android:layout_height="40dp"
                 android:layout_marginLeft="4dp"
                 android:background="@android:color/transparent"
-                android:contentDescription="设置"
+                android:contentDescription="@string/cd_settings"
                 android:padding="8dp"
                 android:src="@drawable/ic_settings" />
             </LinearLayout>
@@ -269,7 +269,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="正在等待 Windows 端连接"
+                    android:text="@string/waiting_title"
                     android:textColor="#FFE4E6EB"
                     android:textSize="17sp"
                     android:textStyle="bold" />
@@ -278,7 +278,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="服务已就绪 · 监听 127.0.0.1:5000"
+                    android:text="@string/waiting_ready"
                     android:textColor="#FF8A909E"
                     android:textSize="12sp" />
 
@@ -292,7 +292,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="18dp"
-                    android:text="请在电脑上启动 ScreenLink（服务或程序均可）"
+                    android:text="@string/waiting_start_pc"
                     android:textColor="#FFB0B0B0"
                     android:textSize="13sp" />
 
@@ -300,7 +300,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="1. 平板开启「开发者选项 → USB 调试」\n2. 用 USB 连接电脑并允许调试\n3. 电脑上启动 ScreenLink 后自动投屏"
+                    android:text="@string/waiting_steps"
                     android:textColor="#FF7A7F8C"
                     android:textSize="12sp"
                     android:lineSpacingExtra="4dp"
@@ -315,7 +315,7 @@
                     android:paddingRight="22dp"
                     android:background="#3A3D44"
                     android:textColor="#FFE4E6EB"
-                    android:text="设置" />
+                    android:text="@string/action_settings" />
             </LinearLayout>
         </FrameLayout>
 
@@ -339,7 +339,7 @@
                 android:textSize="12sp"
                 android:singleLine="true"
                 android:ellipsize="end"
-                android:text="等待连接…" />
+                android:text="@string/info_waiting" />
 
             <TextView
                 android:id="@+id/txtDetail"
@@ -348,7 +348,7 @@
                 android:layout_marginTop="3dp"
                 android:textColor="#FF7A7F8C"
                 android:textSize="11sp"
-                android:text="设备: -" />
+                android:text="@string/detail_initial" />
         </LinearLayout>
     </LinearLayout>
 
@@ -385,7 +385,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="设置"
+                    android:text="@string/action_settings"
                     android:textColor="#FFE4E6EB"
                     android:textSize="18sp"
                     android:textStyle="bold" />
@@ -397,7 +397,7 @@
                     android:background="#3A3D44"
                     android:paddingLeft="18dp"
                     android:paddingRight="18dp"
-                    android:text="关闭"
+                    android:text="@string/action_close"
                     android:textColor="#FFE4E6EB"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -429,7 +429,7 @@
 
                     <TextView
                         style="@style/SettingsGroupTitle"
-                        android:text="连接方式" />
+                        android:text="@string/group_connection" />
 
                     <!-- 网络模式开关：默认关（USB） -->
                     <LinearLayout
@@ -444,12 +444,12 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="网络模式（WiFi）" />
+                                android:text="@string/net_mode_title" />
 
                             <TextView
                                 android:id="@+id/tvNetworkModeDesc"
                                 style="@style/SettingsRowDesc"
-                                android:text="关：只接受 USB 线连接（默认，更安全）" />
+                                android:text="@string/net_mode_desc_off" />
                         </LinearLayout>
 
                         <Switch
@@ -461,7 +461,7 @@
                     <TextView
                         style="@style/SettingsRowDesc"
                         android:layout_marginBottom="6dp"
-                        android:text="打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。" />
+                        android:text="@string/net_mode_hint" />
 
                     <!-- 手动连接：平板主动连 Windows（广播被禁 / 平板不可被访问时用） -->
                     <!-- 只在网络模式下显示：USB 模式下平板没法主动拨到 Windows -->
@@ -475,12 +475,12 @@
                     <TextView
                         style="@style/SettingsGroupTitle"
                         android:layout_marginTop="12dp"
-                        android:text="手动连接 Windows" />
+                        android:text="@string/manual_title" />
 
                     <TextView
                         style="@style/SettingsRowDesc"
                         android:layout_marginBottom="6dp"
-                        android:text="路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的 IP，平板直接连过去（端口 5000）。" />
+                        android:text="@string/manual_desc" />
 
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -496,7 +496,7 @@
                             android:background="#FF1E2026"
                             android:paddingLeft="10dp"
                             android:paddingRight="10dp"
-                            android:hint="Windows 的 IP，如 192.168.31.193"
+                            android:hint="@string/manual_ip_hint"
                             android:textColor="#FFE4E6EB"
                             android:textColorHint="#FF7A808C"
                             android:textSize="13sp"
@@ -512,7 +512,7 @@
                             android:background="#332288FF"
                             android:paddingLeft="16dp"
                             android:paddingRight="16dp"
-                            android:text="连接"
+                            android:text="@string/action_connect"
                             android:textColor="#FFE4E6EB"
                             android:textSize="13sp" />
 
@@ -524,7 +524,7 @@
                             android:background="#33AA8833"
                             android:paddingLeft="14dp"
                             android:paddingRight="14dp"
-                            android:text="断开"
+                            android:text="@string/action_disconnect"
                             android:textColor="#FFE4E6EB"
                             android:textSize="13sp" />
                     </LinearLayout>
@@ -539,7 +539,7 @@
                     <TextView
                         style="@style/SettingsGroupTitle"
                         android:layout_marginTop="14dp"
-                        android:text="投屏" />
+                        android:text="@string/group_cast" />
 
                     <!-- 触摸回传 -->
                     <LinearLayout
@@ -554,11 +554,11 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="触摸回传" />
+                                android:text="@string/touch_return_title" />
 
                             <TextView
                                 style="@style/SettingsRowDesc"
-                                android:text="在平板上点击/滑动，操作 Windows 桌面" />
+                                android:text="@string/touch_return_desc" />
                         </LinearLayout>
 
                         <Switch
@@ -582,12 +582,12 @@
 
                         <TextView
                             style="@style/SettingsRowTitle"
-                            android:text="触摸校准（点不准时微调）" />
+                            android:text="@string/calib_title" />
 
                         <TextView
                             style="@style/SettingsRowDesc"
                             android:id="@+id/tvCalibDesc"
-                            android:text="横向 0.0% / 纵向 0.0%" />
+                            android:text="@string/calib_desc_initial" />
 
                         <LinearLayout
                             android:layout_width="match_parent"
@@ -628,12 +628,12 @@
 
                                 <TextView
                                     style="@style/SettingsRowTitle"
-                                    android:text="投屏源" />
+                                    android:text="@string/display_source_title" />
 
                                 <TextView
                                     android:id="@+id/tvDisplayDesc"
                                     style="@style/SettingsRowDesc"
-                                    android:text="正在获取 Windows 的显示器…" />
+                                    android:text="@string/display_source_loading" />
                             </LinearLayout>
 
                             <!--
@@ -660,11 +660,11 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="原始分辨率" />
+                                android:text="@string/native_scale_title" />
 
                             <TextView
                                 style="@style/SettingsRowDesc"
-                                android:text="1:1 显示不放大，文字更锐利（四周留黑边）" />
+                                android:text="@string/native_scale_desc" />
                         </LinearLayout>
 
                         <Switch
@@ -686,11 +686,11 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="中文由 Windows 组合" />
+                                android:text="@string/win_ime_title" />
 
                             <TextView
                                 style="@style/SettingsRowDesc"
-                                android:text="只把拼音按键推给 Windows，由 Windows 自己的输入法上屏（Windows 需装中文输入法）；关掉则由平板输入法组合后直送中文" />
+                                android:text="@string/win_ime_desc" />
                         </LinearLayout>
 
                         <Switch
@@ -703,7 +703,7 @@
                     <TextView
                         style="@style/SettingsGroupTitle"
                         android:layout_marginTop="14dp"
-                        android:text="交互与显示" />
+                        android:text="@string/group_interaction" />
 
                     <!-- 屏幕常亮 -->
                     <LinearLayout
@@ -718,11 +718,11 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="屏幕常亮" />
+                                android:text="@string/keep_on_title" />
 
                             <TextView
                                 style="@style/SettingsRowDesc"
-                                android:text="投屏时保持屏幕点亮" />
+                                android:text="@string/keep_on_desc" />
                         </LinearLayout>
 
                         <Switch
@@ -744,11 +744,11 @@
 
                             <TextView
                                 style="@style/SettingsRowTitle"
-                                android:text="显示连接信息" />
+                                android:text="@string/show_detail_title" />
 
                             <TextView
                                 style="@style/SettingsRowDesc"
-                                android:text="关闭后隐藏底部详情栏（也可点顶部栏切换）" />
+                                android:text="@string/show_detail_desc" />
                         </LinearLayout>
 
                         <Switch
@@ -756,6 +756,26 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:checked="true" />
+                    </LinearLayout>
+
+                    <!--
+                        界面语言：跟随系统 / 中文 / English。
+                        切换后写 prefs 并 recreate()（选择会被记住）。
+                        ⚠️ 面板宽度固定 760dp、两列结构不变 —— 这一行只是左列末尾多一行。
+                    -->
+                    <LinearLayout
+                        style="@style/SettingsRow">
+
+                        <TextView
+                            style="@style/SettingsRowTitle"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:text="@string/lang_title" />
+
+                        <Spinner
+                            android:id="@+id/spLanguage"
+                            android:layout_width="150dp"
+                            android:layout_height="wrap_content" />
                     </LinearLayout>
                 </LinearLayout>
 
@@ -770,19 +790,19 @@
 
                     <TextView
                         style="@style/SettingsGroupTitle"
-                        android:text="系统操作" />
+                        android:text="@string/group_system" />
 
                     <TextView
                         style="@style/SettingsRowDesc"
                         android:layout_marginBottom="8dp"
-                        android:text="安全注意序列（SAS）：Windows 会把它送到物理控制台会话，锁屏时用来弹出登录/安全选项界面" />
+                        android:text="@string/cad_desc" />
 
                     <Button
                         android:id="@+id/btnCadPanel"
                         android:layout_width="match_parent"
                         android:layout_height="44dp"
                         android:background="#332288FF"
-                        android:text="发送 Ctrl+Alt+Del"
+                        android:text="@string/btn_send_cad"
                         android:textColor="#FFE4E6EB"
                         android:textSize="14sp" />
 
@@ -792,20 +812,20 @@
                         android:layout_height="44dp"
                         android:layout_marginTop="6dp"
                         android:background="#3322AA55"
-                        android:text="远程登录 Windows（输账号密码）"
+                        android:text="@string/btn_remote_logon"
                         android:textColor="#FFE4E6EB"
                         android:textSize="14sp" />
 
                     <TextView
                         style="@style/SettingsGroupTitle"
                         android:layout_marginTop="14dp"
-                        android:text="投屏会话" />
+                        android:text="@string/group_sessions" />
 
                     <TextView
                         android:id="@+id/tvSessionHint"
                         style="@style/SettingsRowDesc"
                         android:layout_marginBottom="6dp"
-                        android:text="等待 Windows 端上报会话…" />
+                        android:text="@string/sessions_waiting" />
 
                     <LinearLayout
                         android:id="@+id/sessionList"
@@ -816,12 +836,12 @@
                     <TextView
                         style="@style/SettingsGroupTitle"
                         android:layout_marginTop="14dp"
-                        android:text="退出程序" />
+                        android:text="@string/group_exit" />
 
                     <TextView
                         style="@style/SettingsRowDesc"
                         android:layout_marginBottom="8dp"
-                        android:text="停止投屏服务、断开 Windows 连接并撤下常驻通知（之后可从桌面图标重新打开）" />
+                        android:text="@string/exit_desc" />
 
                     <!--
                         彻底退出程序。
@@ -836,7 +856,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="44dp"
                         android:background="#33AA3333"
-                        android:text="完全退出 ScreenLink"
+                        android:text="@string/btn_exit"
                         android:textColor="#FFE4E6EB"
                         android:textSize="14sp" />
 
@@ -849,22 +869,22 @@
 
                     <TextView
                         style="@style/SettingsGroupTitle"
-                        android:text="关于" />
+                        android:text="@string/group_about" />
 
                     <TextView
                         style="@style/SettingsRowDesc"
-                        android:text="ScreenLink — 把 Windows 物理控制台投到安卓平板，并支持触摸回传。" />
+                        android:text="@string/about_text" />
 
                     <!-- 连接方式：告诉用户平板现在能被谁连上、走的是哪条路 -->
                     <TextView
                         android:id="@+id/tvNetworkMode"
                         style="@style/SettingsRowDesc"
                         android:layout_marginTop="10dp"
-                        android:text="连接方式：正在读取…" />
+                        android:text="@string/net_info_loading" />
                     <TextView
                         style="@style/SettingsRowDesc"
                         android:layout_marginTop="8dp"
-                        android:text="提示：画面发虚多半是被放大了，点顶栏的「1:1」按原始像素显示；锁屏时点不动是 Windows 安全机制，需要虚拟 HID 驱动。" />
+                        android:text="@string/about_tip" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>

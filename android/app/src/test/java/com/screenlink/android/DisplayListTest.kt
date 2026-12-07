@@ -49,7 +49,8 @@ class DisplayListTest {
         assertEquals(1080, d.height)
         assertTrue(d.isPrimary)
         assertEquals(name, d.deviceName)
-        assertEquals("主屏 · 1920×1080", d.display())
+        // display() 是**语言无关**的日志串（界面文案在 MainActivity 里用资源拼）
+        assertEquals("primary · 1920×1080", d.display())
     }
 
     @Test
@@ -72,9 +73,9 @@ class DisplayListTest {
         val list = parseDisplayList(payload)
         assertEquals(2, list.size)
         assertTrue(list[0].isPrimary)
-        assertEquals("主屏 · 1920×1080", list[0].display())
+        assertEquals("primary · 1920×1080", list[0].display())
         assertTrue(!list[1].isPrimary)
-        assertEquals("副屏 · 2560×1440", list[1].display())
+        assertEquals("secondary · 2560×1440", list[1].display())
         assertEquals(1920, list[1].left)
         assertEquals(-200, list[1].top)
         assertEquals("\\\\.\\DISPLAY2", list[1].deviceName)

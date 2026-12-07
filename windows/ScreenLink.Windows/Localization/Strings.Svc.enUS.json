@@ -1,0 +1,37 @@
+{
+  "Svc_Description": "Streams the Windows desktop to an Android tablet; touch input on the tablet is sent back to Windows.",
+
+  "Svc_Err_ServiceExeMissing": "Service program not found: {0}",
+  "Svc_Say_ServiceExe": "Service program: {0}",
+  "Svc_Say_RemoveOld": "An existing service was found — stopping and removing the old one…",
+  "Svc_Say_ConfigDir": "Config folder: {0}",
+  "Svc_Err_ConfigDirFailed": "Failed to create the config folder: {0}",
+  "Svc_Say_Register": "Registering the service (auto-start / auto-restart on crash)…",
+  "Svc_Err_AccessDenied": "Access denied (administrator rights required)",
+  "Svc_Err_AlreadyExists": "The service already exists (the previous one may not be fully removed — wait a few seconds and retry)",
+  "Svc_Err_CreateFailed": "Failed to create the service (exit code {0}): {1}",
+  "Svc_Say_Start": "Starting the service…",
+  "Svc_Err_StartFailed": "The service was registered but failed to start (exit code {0}): {1}",
+  "Svc_Err_StartFailedHint": "You can start it manually from the Services console, or check the log folder.",
+  "Svc_Say_ServiceState": "Service state: {0}",
+  "Svc_Ok_Installed": "The service is installed and running",
+
+  "Svc_Err_NotInstalled": "The service is not installed",
+  "Svc_Err_StartFailedShort": "Failed to start (exit code {0}): {1}",
+  "Svc_Ok_Started": "The service has started",
+
+  "Svc_Ok_NotInstalled": "The service is not installed — nothing to uninstall",
+  "Svc_Ok_Uninstalled": "The service has been uninstalled",
+  "Svc_Err_UninstallFailed": "Uninstall failed (exit code {0}): {1}",
+
+  "Svc_Err_NoProcessPath": "Couldn't determine the path of the running program",
+  "Svc_Err_UacCancelled": "Cancelled (UAC elevation was declined)",
+  "Svc_Err_LaunchWorkerFailed": "Failed to launch the elevated process: {0}",
+  "Svc_Err_LaunchWorkerFailedPlain": "Failed to launch the elevated process",
+  "Svc_Say_UacPrompt": "A UAC elevation prompt appeared — click \"Yes\" in the system dialog…",
+  "Svc_Err_WorkerExit": "The install process exited abnormally (exit code {0})",
+  "Svc_Ok_Done": "Installation complete",
+  "Svc_Err_Failed": "Installation failed",
+  "Svc_Err_Unhandled": "Unhandled exception: {0}",
+  "Svc_Err_ScLaunchFailed": "Failed to launch sc.exe"
+}

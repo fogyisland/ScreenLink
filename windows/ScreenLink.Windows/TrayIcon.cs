@@ -4,6 +4,8 @@
 // 免得 System.Windows.Forms 的隐式 using 把 Application / LinkState / Color 变成二义的。
 using Drawing = System.Drawing;
 
+using ScreenLink.Windows.Localization;
+
 namespace ScreenLink.Windows;
 
 /// <summary>
@@ -17,12 +19,33 @@ namespace ScreenLink.Windows;
 /// 实现说明：用 WinForms 的 <see cref="NotifyIcon"/>。
 /// 它内部建了一个隐藏窗口，靠**线程的消息循环**收回调 ——
 /// WPF 的 Dispatcher 正好在泵消息，所以能正常工作（不需要另起 WinForms 消息循环）。
+///
+/// ⚠️ 多语言：菜单项不是绑定（ToolStripItem 不支持），所以切换语言时靠
+///    订阅 <see cref="Loc.LanguageChanged"/> 手工刷一遍文字。
+///    另外**绝不能拿菜单项的 Text 做逻辑判断**（翻译后字符串比较会全废）——
+///    服务三项现在直接持有字段引用。
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
+    /// <summary>
+    /// <see cref="NotifyIcon.Text"/> 的硬上限（Win32 NOTIFYICONDATA.szTip 是 64 字节含结尾 0）。
+    /// 超过会**直接抛 ArgumentOutOfRangeException** —— 所以拼完之后必须截断。
+    /// </summary>
+    private const int MaxTipLength = 63;
+
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _showItem;
+    private readonly ToolStripMenuItem _logItem;
     private readonly ToolStripMenuItem _autoStartItem;
+    private readonly ToolStripMenuItem _installItem;
+    private readonly ToolStripMenuItem _startItem;
+    private readonly ToolStripMenuItem _stopItem;
+    private readonly ToolStripMenuItem _exitItem;
+
+    /// <summary>当前状态原文（语言切换时要重新拼悬停提示，所以得留着）。</summary>
+    private string _status;
+
     private bool _disposed;
 
     /// <summary>双击图标 / 点击菜单「显示主窗口」时触发。</summary>
@@ -42,27 +65,29 @@ public sealed class TrayIcon : IDisposable
 
     public TrayIcon()
     {
-        _statusItem = new ToolStripMenuItem("正在启动…") { Enabled = false };
+        _status = Loc.Get("Tray_Status_Starting");
 
-        var showItem = new ToolStripMenuItem("显示主窗口（设置 + 日志）");
-        showItem.Click += (_, _) => ShowRequested?.Invoke();
+        _statusItem = new ToolStripMenuItem(_status) { Enabled = false };
 
-        var logItem = new ToolStripMenuItem("打开日志目录");
-        logItem.Click += (_, _) => OpenLogFolderRequested?.Invoke();
+        _showItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_ShowMain"));
+        _showItem.Click += (_, _) => ShowRequested?.Invoke();
 
-        var installItem = new ToolStripMenuItem("安装服务…");
-        installItem.Click += (_, _) => InstallServiceRequested?.Invoke();
+        _logItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_OpenLogs"));
+        _logItem.Click += (_, _) => OpenLogFolderRequested?.Invoke();
 
-        var svcItem = new ToolStripMenuItem("启动服务");
-        svcItem.Click += (_, _) => ToggleServiceRequested?.Invoke(true);
+        _installItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Install"));
+        _installItem.Click += (_, _) => InstallServiceRequested?.Invoke();
 
-        var stopItem = new ToolStripMenuItem("停止服务");
-        stopItem.Click += (_, _) => ToggleServiceRequested?.Invoke(false);
+        _startItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_StartSvc"));
+        _startItem.Click += (_, _) => ToggleServiceRequested?.Invoke(true);
 
-        var exitItem = new ToolStripMenuItem("退出");
-        exitItem.Click += (_, _) => ExitRequested?.Invoke();
+        _stopItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_StopSvc"));
+        _stopItem.Click += (_, _) => ToggleServiceRequested?.Invoke(false);
 
-        _autoStartItem = new ToolStripMenuItem("开机自启（登录后自动驻留托盘）")
+        _exitItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Exit"));
+        _exitItem.Click += (_, _) => ExitRequested?.Invoke();
+
+        _autoStartItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_AutoStart"))
         {
             CheckOnClick = false,
             Checked = GetAutoStart(),
@@ -77,20 +102,20 @@ public sealed class TrayIcon : IDisposable
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(showItem);
-        menu.Items.Add(logItem);
+        menu.Items.Add(_showItem);
+        menu.Items.Add(_logItem);
         menu.Items.Add(_autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(installItem);
-        menu.Items.Add(svcItem);
-        menu.Items.Add(stopItem);
+        menu.Items.Add(_installItem);
+        menu.Items.Add(_startItem);
+        menu.Items.Add(_stopItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
+        menu.Items.Add(_exitItem);
 
         _icon = new NotifyIcon
         {
             Icon = ScreenLink.Windows.Core.Ui.TrayIconImage.Load(),
-            Text = "ScreenLink 投屏",
+            Text = Loc.Get("Tray_Tip_Default"),
             Visible = true,
             ContextMenuStrip = menu,
         };
@@ -106,50 +131,74 @@ public sealed class TrayIcon : IDisposable
         {
             if (e.Button == MouseButtons.Left) ShowRequested?.Invoke();
         };
+
+        // 菜单项不是绑定，切换语言得自己刷
+        Loc.LanguageChanged += OnLanguageChanged;
     }
 
     /// <summary>更新托盘上的状态文字（悬停提示 + 菜单第一项）。</summary>
     public void SetStatus(string status)
     {
         if (_disposed) return;
-        string tip = status.Length > 60 ? status[..60] : status;
-        _icon.Text = "ScreenLink · " + tip;
-        _statusItem.Text = status.Length > 50 ? status[..50] : status;
+        _status = status ?? "";
+        ApplyStatus();
+    }
+
+    private void ApplyStatus()
+    {
+        // 悬停提示 = 前缀 + 状态；⚠️ 拼完再统一截断（以前是先截状态再拼前缀，
+        // 状态一长就超过 63 → NotifyIcon.Text 直接抛异常）
+        string tip = Loc.Get("Tray_Tip_Status", _status);
+        if (tip.Length > MaxTipLength) tip = tip[..MaxTipLength];
+        _icon.Text = tip;
+
+        _statusItem.Text = _status.Length > 50 ? _status[..50] : _status;
+    }
+
+    private void OnLanguageChanged(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        try
+        {
+            _showItem.Text = Loc.Get("Tray_Menu_ShowMain");
+            _logItem.Text = Loc.Get("Tray_Menu_OpenLogs");
+            _autoStartItem.Text = Loc.Get("Tray_Menu_AutoStart");
+            _installItem.Text = Loc.Get("Tray_Menu_Install");
+            _startItem.Text = Loc.Get("Tray_Menu_StartSvc");
+            _stopItem.Text = Loc.Get("Tray_Menu_StopSvc");
+            _exitItem.Text = Loc.Get("Tray_Menu_Exit");
+            ApplyStatus();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("托盘菜单切换语言失败: " + ex.Message);
+        }
     }
 
     /// <summary>
     /// 设置菜单里服务相关三项的可用状态。
     ///   未安装 → 只留「安装服务…」
     ///   已安装 → 隐藏「安装服务…」，按运行状态启用 启动/停止
+    ///
+    /// ⚠️ 这里以前是遍历菜单项、拿 <c>mi.Text</c> 做字符串比较来定位的。
+    ///    翻译成英文之后那三个中文字符串永远匹配不上，三项的显隐/可用状态就全废了。
+    ///    现在直接用字段引用 —— 跟语言无关。
     /// </summary>
     public void SetServiceRunning(bool running)
     {
         if (_disposed) return;
-        var menu = _icon.ContextMenuStrip;
-        if (menu is null) return;
-        foreach (ToolStripItem item in menu.Items)
-        {
-            if (item is not ToolStripMenuItem mi) continue;
-            switch (mi.Text)
-            {
-                case "安装服务…":
-                    // 服务装好之后这一项就没意义了
-                    mi.Visible = !ServiceInstaller.IsInstalled();
-                    break;
-                case "启动服务":
-                    mi.Enabled = !running;
-                    break;
-                case "停止服务":
-                    mi.Enabled = running;
-                    break;
-            }
-        }
+
+        // 服务装好之后这一项就没意义了
+        _installItem.Visible = !ServiceInstaller.IsInstalled();
+        _startItem.Enabled = !running;
+        _stopItem.Enabled = running;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        Loc.LanguageChanged -= OnLanguageChanged;
         _icon.Visible = false;
         _icon.Dispose();
     }

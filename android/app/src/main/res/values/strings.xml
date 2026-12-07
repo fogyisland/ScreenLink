@@ -1,22 +1,227 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    界面文案（**默认 = 简体中文**）。
+
+    多语言约定：
+      * 本文件是**默认**资源 —— 系统语言既不是中文也不是英文时回退到这里（中文）。
+      * 英文在 `values-en/strings.xml`，**两份的 key 集合必须完全一致**
+        （改完用脚本比一遍，漏翻会退回中文而不是崩）。
+      * 平板桌面图标名另有 `values-sw600dp/`（中文）和 `values-en-sw600dp/`（英文）。
+      * 带占位符的条目一律用**位置**参数（%1$s / %2$d），别用 %s ——
+        翻译后参数顺序可能变。
+      * 文案里的字面 % 必须写成 %%；字面反斜杠写成 \\；英文里的 ' 要写成 \'
+      * 不翻的东西：功能键标签（Tab/Esc/方向键/Ctrl/Alt/Shift/Win）、
+        顶栏的符号按钮（⌨ / 1:1 / C-A-D / ⛶ / ○）、协议常量、prefs key、日志。
+
+    ⚠️ 应用内语言切换见 `LocaleHelper.kt` + `MainActivity.attachBaseContext`。
+-->
 <resources>
+
     <!--
         应用名。
-
-        ⚠️ 窄屏（手机）用这个默认名，宽屏（平板）用 values-sw600dp/strings.xml 里的
-        「ScreenLink 副屏 · 平板」。
-
-        为什么要在名字上区分：
-        平板和手机装的是**同一个 APK**（同一个包名 com.screenlink.android），
-        但它们的用法差很远 —— 平板是"第二块屏"，手机是"远程看机器"。
-        桌面上一眼分不清就容易装错、或者在错的设备上找图标。
-
-        为什么不拆成两个 APK：
-        Windows 端到处硬编码了包名（ServiceOptions.AndroidPackage、
-        AdbTunnel 的 quit.flag 路径、LaunchAndroidAppAsync 的默认参数），
-        拆两个包名就得让 Windows 端先探测装的是哪个 —— 多一套状态机，
-        而且用户得自己判断装哪个。
-        用资源限定符区分名字，一个包名两边都通。
+        窄屏（手机）用这个默认名，宽屏（平板）用 values-sw600dp/strings.xml 里的
+        「ScreenLink 副屏 · 平板」。同一个 APK 装两种设备，用资源限定符区分名字，
+        不拆包名（Windows 端到处硬编码了 com.screenlink.android）。
     -->
     <string name="app_name">ScreenLink 副屏</string>
+    <string name="about_text">ScreenLink — 把 Windows 物理控制台投到安卓平板，并支持触摸回传。</string>
+    <string name="about_tip">提示：画面发虚多半是被放大了，点顶栏的「1:1」按原始像素显示；锁屏时点不动是 Windows 安全机制，需要虚拟 HID 驱动。</string>
+
+    <!-- ================= 通用按钮 / 动作 ================= -->
+    <string name="action_settings">设置</string>
+    <string name="action_close">关闭</string>
+    <string name="action_connect">连接</string>
+    <string name="action_disconnect">断开</string>
+    <string name="action_resume_waiting">恢复等待</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_exit">退出</string>
+
+    <!-- ================= 无障碍描述（顶栏按钮） ================= -->
+    <string name="cd_keyboard">键盘</string>
+    <string name="cd_native_scale">切换 1:1 原始分辨率显示</string>
+    <string name="cd_secondary">切换到 Windows 副屏</string>
+    <string name="cd_cad">发送 Ctrl+Alt+Del</string>
+    <string name="cd_fullscreen">全屏</string>
+    <string name="cd_settings">设置</string>
+
+    <!-- ================= 顶栏 / 详情区状态 ================= -->
+    <string name="status_starting">正在启动 ScreenLink 服务…</string>
+    <!-- 圆点, 阶段, 分辨率, fps, 延迟ms, 登录界面标记 -->
+    <!-- ⚠️ 值整体加引号：否则 aapt 会把连续空格压成一个、首尾空格吃掉 -->
+    <string name="status_line">"%1$s %2$s  |  %3$s  |  %4$d fps  |  延迟 %5$d ms%6$s"</string>
+    <string name="status_login_mark">"  |  登录界面"</string>
+    <string name="info_waiting">等待连接…</string>
+    <!-- Windows 地址, 码率, GOP 秒, 源标题 -->
+    <string name="info_line">"Windows: %1$s   码率: %2$s   GOP: %3$ds   源: %4$s"</string>
+    <string name="detail_initial">设备: -</string>
+    <!-- 设备名, 服务端状态消息 -->
+    <string name="detail_line">"设备: %1$s   %2$s"</string>
+
+    <string name="phase_idle">未启动</string>
+    <string name="phase_listening">等待连接</string>
+    <string name="phase_connecting">正在连接…</string>
+    <string name="phase_connected">已连接</string>
+    <string name="phase_streaming">接收中</string>
+    <string name="phase_error">错误</string>
+
+    <!-- ================= 提示条（顶栏下面那一行） ================= -->
+    <string name="hint_small_window">当前是小窗模式：点此切换为全屏显示</string>
+    <string name="hint_no_picture">Windows 端采集不到画面：控制台会话里没有已登录的用户</string>
+    <string name="hint_input_unavailable">Windows 会话已断开，点击平板暂时没反应</string>
+    <string name="hint_upscale">画面被放大 %1$.1f× → 点此切 1:1，文字才清晰</string>
+    <string name="hint_upscale_appended">" ｜ 画面被放大 %1$.1f× → 点此切 1:1，文字才清晰"</string>
+
+    <!-- ================= 等待连接的引导页 ================= -->
+    <string name="waiting_title">正在等待 Windows 端连接</string>
+    <string name="waiting_ready">服务已就绪 · 监听 127.0.0.1:5000</string>
+    <string name="waiting_start_pc">请在电脑上启动 ScreenLink（服务或程序均可）</string>
+    <string name="waiting_steps">1. 平板开启「开发者选项 → USB 调试」\n2. 用 USB 连接电脑并允许调试\n3. 电脑上启动 ScreenLink 后自动投屏</string>
+
+    <!-- ================= Toast ================= -->
+    <string name="toast_native_on">已按 1:1 原始像素显示（文字最清晰，画面较小）</string>
+    <string name="toast_native_off">已铺满显示（画面更大，文字会因放大而发虚）</string>
+    <string name="toast_cad_sent">已发送 Ctrl+Alt+Del</string>
+    <string name="toast_cad_delivered">已向目标会话发送 Ctrl+Alt+Del</string>
+    <string name="toast_cad_failed">Ctrl+Alt+Del 送达失败：目标会话没有登录用户</string>
+    <string name="toast_small_window_fail">无法自动退出小窗，请点最近任务里的「全屏」按钮</string>
+    <string name="toast_no_secondary">Windows 只有一块屏幕，没有副屏可切。\n接一个副显示器（或 HDMI 欺骗器）后就能用了。</string>
+    <string name="toast_switching_session">正在切换到 %1$s</string>
+    <string name="toast_not_connected">尚未连接到 Windows 端</string>
+
+    <!-- ================= 设置面板：分组标题 ================= -->
+    <string name="group_connection">连接方式</string>
+    <string name="group_cast">投屏</string>
+    <string name="group_interaction">交互与显示</string>
+    <string name="group_system">系统操作</string>
+    <string name="group_sessions">投屏会话</string>
+    <string name="group_exit">退出程序</string>
+    <string name="group_about">关于</string>
+
+    <!-- ================= 设置面板：连接方式 ================= -->
+    <string name="net_mode_title">网络模式（WiFi）</string>
+    <string name="net_mode_desc_on">开：允许 Windows 通过同一个 WiFi 直连，不用插线</string>
+    <string name="net_mode_desc_off">关：只接受 USB 线连接（默认，更安全）</string>
+    <string name="net_mode_hint">打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。</string>
+
+    <string name="manual_title">手动连接 Windows</string>
+    <string name="manual_desc">路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的 IP，平板直接连过去（端口 5000）。</string>
+    <string name="manual_ip_hint">Windows 的 IP，如 192.168.31.193</string>
+    <string name="manual_need_ip">先填 Windows 的 IP（Windows 设置窗口的「连接方式」里能看到）</string>
+    <string name="manual_already_connected">已经连上了 —— 要换机器请先点「断开当前连接」</string>
+    <string name="manual_connecting">正在连接 %1$s …</string>
+    <string name="manual_busy">当前已有连接，先断开再连</string>
+    <string name="manual_resumed">已恢复等待连接</string>
+    <string name="manual_disconnected">已断开并暂停接受连接 —— 点「恢复等待」可继续</string>
+    <string name="manual_paused_no_conn">当前没有连接，已暂停接受新连接</string>
+    <string name="svc_not_started">服务还没启动</string>
+    <string name="svc_not_started_retry">服务还没启动，稍后再试</string>
+
+    <!-- ================= 设置面板：投屏 ================= -->
+    <string name="touch_return_title">触摸回传</string>
+    <string name="touch_return_desc">在平板上点击/滑动，操作 Windows 桌面</string>
+    <string name="calib_title">触摸校准（点不准时微调）</string>
+    <string name="calib_desc_initial">横向 0.0% / 纵向 0.0%</string>
+    <string name="calib_desc">横向 %1$+.1f%% / 纵向 %2$+.1f%%（点不准就往偏差方向调）</string>
+
+    <string name="display_source_title">投屏源</string>
+    <string name="display_source_loading">正在获取 Windows 的显示器…</string>
+    <string name="display_source_current">选 Windows 的哪块屏幕投过来（当前：%1$s）</string>
+    <string name="display_whole_desktop">整个桌面</string>
+    <string name="display_primary">主屏</string>
+    <string name="display_secondary">副屏</string>
+    <!-- 主屏/副屏, 宽, 高 -->
+    <string name="display_item">%1$s · %2$d×%3$d</string>
+    <string name="display_none_reported">Windows 端没有上报显示器（只有一个屏幕时直接投整个桌面）</string>
+    <string name="display_only_one">Windows 只接了一块屏（%1$d×%2$d），没有副屏可切。\n接一个副显示器后这里会出现「副屏」选项。</string>
+
+    <string name="native_scale_title">原始分辨率</string>
+    <string name="native_scale_desc">1:1 显示不放大，文字更锐利（四周留黑边）</string>
+    <string name="win_ime_title">中文由 Windows 组合</string>
+    <string name="win_ime_desc">只把拼音按键推给 Windows，由 Windows 自己的输入法上屏（Windows 需装中文输入法）；关掉则由平板输入法组合后直送中文</string>
+
+    <!-- ================= 设置面板：交互与显示 ================= -->
+    <string name="keep_on_title">屏幕常亮</string>
+    <string name="keep_on_desc">投屏时保持屏幕点亮</string>
+    <string name="show_detail_title">显示连接信息</string>
+    <string name="show_detail_desc">关闭后隐藏底部详情栏（也可点顶部栏切换）</string>
+
+    <!-- ================= 设置面板：界面语言 ================= -->
+    <string name="lang_title">界面语言</string>
+    <string name="lang_system">跟随系统</string>
+    <!-- 语言名一律用母语写，英文环境下也认得 -->
+    <string name="lang_zh">中文</string>
+    <string name="lang_en">English</string>
+
+    <!-- ================= 设置面板：系统操作 ================= -->
+    <string name="cad_desc">安全注意序列（SAS）：Windows 会把它送到物理控制台会话，锁屏时用来弹出登录/安全选项界面</string>
+    <string name="btn_send_cad">发送 Ctrl+Alt+Del</string>
+    <string name="btn_remote_logon">远程登录 Windows（输账号密码）</string>
+
+    <!-- ================= 远程登录对话框 ================= -->
+    <string name="logon_title">远程登录 Windows</string>
+    <string name="logon_message">Windows 正停在登录界面（安全桌面），系统不允许远程注入输入。\n在这里输入账号密码，Windows 会用它自动登录。</string>
+    <string name="logon_user_hint">用户名（可写 域\\用户）</string>
+    <string name="logon_pwd_hint">密码</string>
+    <string name="logon_ok">登录</string>
+    <string name="logon_submitted">已提交，正在登录…</string>
+    <string name="logon_failed">提交失败（未连接）</string>
+
+    <!-- ================= 设置面板：投屏会话 ================= -->
+    <string name="sessions_waiting">等待 Windows 端上报会话…</string>
+    <string name="sessions_hint">点一下切换要投屏的 Windows 会话</string>
+    <!-- 会话号, 用户名, 控制台后缀（可为空串） -->
+    <string name="session_item">会话 %1$d · %2$s%3$s</string>
+    <string name="session_console_suffix">（控制台）</string>
+
+    <!-- ================= 设置面板：退出程序 ================= -->
+    <string name="exit_desc">停止投屏服务、断开 Windows 连接并撤下常驻通知（之后可从桌面图标重新打开）</string>
+    <string name="btn_exit">完全退出 ScreenLink</string>
+    <string name="exit_confirm_title">完全退出 ScreenLink？</string>
+    <string name="exit_confirm_message">会停止投屏服务、断开 Windows 连接，并撤下常驻通知。\n之后可以从桌面图标重新打开。</string>
+
+    <!-- ================= 设置面板底部：连接方式说明 ================= -->
+    <string name="net_info_loading">连接方式：正在读取…</string>
+    <string name="net_info_failed">连接方式：读取失败（%1$s）</string>
+    <string name="net_line_mode_wifi">连接方式：网络模式（WiFi / 局域网）</string>
+    <string name="net_line_local_addr">本机地址：%1$s:%2$d</string>
+    <string name="net_line_autodiscover">Windows 端可自动发现，也可手动填这个 IP。</string>
+    <string name="net_line_interface">网络：%1$s</string>
+    <string name="net_line_no_addr">未检测到局域网地址 —— 请先连上 WiFi。</string>
+    <string name="net_line_mode_usb">连接方式：USB 模式（默认）</string>
+    <string name="net_line_usb_only">端口只对 USB 开放，局域网里的设备连不进来。</string>
+    <string name="net_line_wifi_connected">已连 WiFi（%1$s），打开上面的开关即可改用网络连接。</string>
+    <string name="net_line_current_conn">当前连接：%1$s</string>
+
+    <!-- ================= 顶栏「副屏」按钮（带分辨率） ================= -->
+    <string name="btn_secondary">副屏</string>
+    <string name="btn_secondary_size">副屏·%1$d×%2$d</string>
+
+    <!-- ================= 服务端状态消息（显示在详情区第二行） ================= -->
+    <string name="svc_wait_usb">USB 模式：用数据线把平板连到 Windows（插上即自动投屏）</string>
+    <string name="svc_wait_net_addr">网络模式：等待 Windows 连接（%1$s:%2$d）</string>
+    <string name="svc_wait_net_noaddr">网络模式：未检测到局域网地址，检查 WiFi 是否已连接</string>
+    <string name="svc_connected_wait_hello">已连接，等待握手</string>
+    <string name="svc_handshake_done">握手完成，等待码流</string>
+    <string name="svc_connecting">正在连接 %1$s:%2$d …</string>
+    <string name="svc_connect_failed">连不上 %1$s:%2$d —— 确认 Windows 端正在运行、IP 没填错，且 Windows 防火墙放行了该端口</string>
+    <string name="svc_paused">已暂停接受连接（点「恢复等待」继续）</string>
+    <string name="svc_error">服务异常: %1$s</string>
+    <string name="svc_timeout">接收超时，已断开</string>
+    <string name="svc_decoder_error">解码错误: %1$s</string>
+    <string name="svc_decoder_create_failed">创建解码器失败: %1$s</string>
+    <string name="svc_decoder_stalled">解码器卡住（%1$d ms 无进展），正在重建…</string>
+    <string name="svc_decoder_rebuild_failed">解码器重建失败: %1$s</string>
+
+    <!-- ================= 前台通知 ================= -->
+    <!--
+        ⚠️ 渠道 ID 固定为 screenlink_service（别改）。
+        已安装的设备上 createNotificationChannel **不会**更新已有渠道的名字/描述 ——
+        渠道名要等重装（或系统清掉渠道）才会变成新语言。
+    -->
+    <string name="notif_channel_name">投屏服务</string>
+    <string name="notif_channel_desc">ScreenLink 副屏投屏服务运行状态</string>
+    <string name="notif_title">ScreenLink 副屏投屏</string>
+    <string name="notif_text">正在等待 Windows 连接（USB 或同一 WiFi）</string>
+    <string name="notif_action_exit">退出</string>
+
 </resources>

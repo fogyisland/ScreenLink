@@ -1,0 +1,14 @@
+{
+  "Tray_Tip_Default": "ScreenLink 投屏",
+  "Tray_Tip_Status": "ScreenLink · {0}",
+
+  "Tray_Status_Starting": "正在启动…",
+
+  "Tray_Menu_ShowMain": "显示主窗口（设置 + 日志）",
+  "Tray_Menu_OpenLogs": "打开日志目录",
+  "Tray_Menu_AutoStart": "开机自启（登录后自动驻留托盘）",
+  "Tray_Menu_Install": "安装服务…",
+  "Tray_Menu_StartSvc": "启动服务",
+  "Tray_Menu_StopSvc": "停止服务",
+  "Tray_Menu_Exit": "退出"
+}

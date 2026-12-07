@@ -1,0 +1,16 @@
+{
+  "UI_Lang_System": "System default",
+  "UI_Language_ToolTip": "Interface language: applies immediately and is remembered next launch",
+
+  "Common_Close": "Close",
+  "Common_Cancel": "Cancel",
+  "Common_OK": "OK",
+  "Common_Yes": "Yes",
+  "Common_No": "No",
+  "Common_Retry": "Retry",
+  "Common_Warning": "Warning",
+  "Common_Error": "Error",
+  "Common_Apply": "Apply",
+  "Common_Copy": "Copy",
+  "Common_Clear": "Clear"
+}

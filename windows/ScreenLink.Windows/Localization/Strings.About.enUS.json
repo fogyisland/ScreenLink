@@ -1,0 +1,26 @@
+{
+  "About_Title": "About ScreenLink",
+  "About_Version": "Version {0}",
+  "About_Version_Unknown": "Version —",
+
+  "About_Intro_Title": "About the project",
+  "About_Intro": "ScreenLink casts your Windows desktop to an Android tablet, turning it into a second screen with touch and keyboard input sent back.\n\nPipeline: screen capture → H.264 encoding → USB / WiFi transport → decoded and shown on the tablet; touches and key presses on the tablet go back to Windows.\n\nOn Windows it runs as a service and starts casting automatically once you sign in.",
+
+  "About_Label_Author": "Author",
+  "About_Label_Mail": "Email",
+  "About_Label_Url": "Project",
+  "About_Tip_Mail": "Click to send an email with your mail client",
+  "About_Tip_Url": "Click to open in your browser",
+  "About_StarHint": "If you find it helpful, please star it on GitHub",
+
+  "About_Donate_Title": "Support this project",
+  "About_Donate_Subtitle": "If it helped you, feel free to buy the author a coffee ☕",
+  "About_Wechat_Title": "WeChat Pay",
+  "About_Wechat_Body": "Scan the QR code with WeChat.",
+  "About_Paypal_ComingSoon": "USD payments — coming soon",
+  "About_Paypal_Link": "Click here to support via PayPal (USD)",
+  "About_Notice_Title": "Before you donate",
+  "About_Notice_Body": "Small donations only: CNY 100 or less.\nFor larger amounts, contact the author (email above).",
+
+  "About_OpenUrl_Failed": "Couldn't open the link:\n{0}\n\n{1}"
+}

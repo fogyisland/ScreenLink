@@ -1,0 +1,37 @@
+{
+  "Svc_Description": "把 Windows 画面投送到安卓平板；平板触摸可回传操作 Windows。",
+
+  "Svc_Err_ServiceExeMissing": "找不到服务程序：{0}",
+  "Svc_Say_ServiceExe": "服务程序：{0}",
+  "Svc_Say_RemoveOld": "检测到已安装的服务，先停止并删除旧的…",
+  "Svc_Say_ConfigDir": "配置目录：{0}",
+  "Svc_Err_ConfigDirFailed": "创建配置目录失败：{0}",
+  "Svc_Say_Register": "注册服务（自动启动 / 崩溃后自动重启）…",
+  "Svc_Err_AccessDenied": "拒绝访问（需要管理员权限）",
+  "Svc_Err_AlreadyExists": "服务已存在（可能是上一个还没删干净，等几秒重试）",
+  "Svc_Err_CreateFailed": "创建服务失败（退出码 {0}）：{1}",
+  "Svc_Say_Start": "启动服务…",
+  "Svc_Err_StartFailed": "服务已注册但启动失败（退出码 {0}）：{1}",
+  "Svc_Err_StartFailedHint": "可在「服务」管理器里手动启动，或查看日志目录。",
+  "Svc_Say_ServiceState": "服务状态：{0}",
+  "Svc_Ok_Installed": "服务已安装并启动",
+
+  "Svc_Err_NotInstalled": "服务未安装",
+  "Svc_Err_StartFailedShort": "启动失败（退出码 {0}）：{1}",
+  "Svc_Ok_Started": "服务已启动",
+
+  "Svc_Ok_NotInstalled": "服务未安装，无需卸载",
+  "Svc_Ok_Uninstalled": "服务已卸载",
+  "Svc_Err_UninstallFailed": "卸载失败（退出码 {0}）：{1}",
+
+  "Svc_Err_NoProcessPath": "取不到当前程序路径",
+  "Svc_Err_UacCancelled": "已取消（UAC 提权被拒绝）",
+  "Svc_Err_LaunchWorkerFailed": "启动提权进程失败：{0}",
+  "Svc_Err_LaunchWorkerFailedPlain": "启动提权进程失败",
+  "Svc_Say_UacPrompt": "已弹出 UAC 提权确认框，请在系统弹窗里点「是」…",
+  "Svc_Err_WorkerExit": "安装进程异常退出（退出码 {0}）",
+  "Svc_Ok_Done": "安装完成",
+  "Svc_Err_Failed": "安装失败",
+  "Svc_Err_Unhandled": "未处理的异常：{0}",
+  "Svc_Err_ScLaunchFailed": "sc.exe 启动失败"
+}

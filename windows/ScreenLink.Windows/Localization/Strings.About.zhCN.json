@@ -1,0 +1,26 @@
+{
+  "About_Title": "关于 ScreenLink",
+  "About_Version": "版本 {0}",
+  "About_Version_Unknown": "版本 —",
+
+  "About_Intro_Title": "项目介绍",
+  "About_Intro": "ScreenLink 把 Windows 桌面投到安卓平板，平板当第二块屏，支持触摸与键盘回传。\n\n链路：屏幕采集 → H.264 编码 → USB / WiFi 传输 → 平板解码显示；平板上的触摸、按键再回传到 Windows。\n\nWindows 端以服务方式常驻，用户登录后自动开始投屏。",
+
+  "About_Label_Author": "作者",
+  "About_Label_Mail": "邮箱",
+  "About_Label_Url": "项目地址",
+  "About_Tip_Mail": "点击用邮件客户端发邮件",
+  "About_Tip_Url": "点击在浏览器里打开",
+  "About_StarHint": "如果你觉得很有帮助，记得去 GitHub Star 一下",
+
+  "About_Donate_Title": "支持这个项目",
+  "About_Donate_Subtitle": "如果它帮到了你，欢迎请作者喝杯咖啡 ☕",
+  "About_Wechat_Title": "微信支付",
+  "About_Wechat_Body": "用微信扫左侧二维码即可。",
+  "About_Paypal_ComingSoon": "支持美元支付，即将开放",
+  "About_Paypal_Link": "点击这里通过 PayPal 支持（美元）",
+  "About_Notice_Title": "捐赠须知",
+  "About_Notice_Body": "仅支持 100 元（含）以下的小额捐赠。\n大额捐赠请直接联系作者（邮箱见上方）。",
+
+  "About_OpenUrl_Failed": "打不开链接：\n{0}\n\n{1}"
+}

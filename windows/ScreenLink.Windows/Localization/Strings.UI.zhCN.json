@@ -1,0 +1,16 @@
+{
+  "UI_Lang_System": "跟随系统",
+  "UI_Language_ToolTip": "界面语言：切换后立即生效，下次启动记住你的选择",
+
+  "Common_Close": "关闭",
+  "Common_Cancel": "取消",
+  "Common_OK": "确定",
+  "Common_Yes": "是",
+  "Common_No": "否",
+  "Common_Retry": "重试",
+  "Common_Warning": "警告",
+  "Common_Error": "错误",
+  "Common_Apply": "应用",
+  "Common_Copy": "复制",
+  "Common_Clear": "清空"
+}

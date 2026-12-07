@@ -1,5 +1,7 @@
 # ScreenLink — Windows → 安卓平板 副屏投屏
 
+**中文** | [English](README.en.md)
+
 把 Windows 上的窗口/桌面实时投到安卓平板，平板可当副屏使用；平板上的触摸会回传到 Windows，
 在平板上点一下就等于在 Windows 上点一下。
 
@@ -175,6 +177,14 @@ powershell -File tools\install-virtual-display.ps1 -Installer D:\dl\spacedeskDRI
 
 装好之后把 `Source` 改成 `"display"`、`DisplayName` 填那块屏的名字即可
 （代理启动时会把所有显示设备打印到日志里）。
+
+## 界面语言
+
+Windows 端和平板端都支持 **中文 / English**，默认跟随系统语言。
+
+- **Windows**：顶栏右侧的语言下拉框（跟随系统 / 中文 / English），切换**立即生效**；
+  选择记在 `%LOCALAPPDATA%\ScreenLink\ui.json`，下次启动沿用。
+- **平板**：设置面板里的「界面语言」，切换后界面重建，投屏服务不会断。
 
 ## 带界面版本（可选）
 

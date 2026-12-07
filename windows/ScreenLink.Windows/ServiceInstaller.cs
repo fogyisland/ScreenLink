@@ -3,6 +3,7 @@ using System.IO;
 using System.Security.Principal;
 using System.Text;
 using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Localization;
 
 namespace ScreenLink.Windows;
 
@@ -18,11 +19,24 @@ namespace ScreenLink.Windows;
 ///     拿不到它的输出，也没法在同一个进程里继续。
 ///   * 提权子进程用 **同一份 exe**（ScreenLink.exe --install-service-worker），
 ///     参数通过命令行传，输出走临时文件。不额外带一个 .bat。
+///
+/// ⚠️ 多语言：进度 / 结果文案走 <c>Loc.Get("Svc_*")</c>（Localization/Strings.Svc.*.json）。
+///    提权子进程也会读同一份语言偏好 —— App.OnStartup 里 <c>Loc.Initialize()</c> 在
+///    <c>--install-service-worker</c> 分支**之前**，所以子进程拿到的语言跟界面一致。
+///    唯一**故意不翻**的是 <see cref="DisplayName"/>（服务显示名），理由见下面的注释。
 /// </summary>
 public static class ServiceInstaller
 {
     public const string ServiceName = "ScreenLink";
+
+    /// <summary>
+    /// 服务显示名 —— **故意保持中文不变**。
+    /// 已经装过服务的机器上，服务的识别（以及用户按名字在「服务」管理器里找它、
+    /// 第三方工具按 DisplayName 匹配）都依赖这个字符串；翻译它会让老安装
+    /// 「看起来像另一个服务」。它是标识而不是界面文案，所以不进多语言。
+    /// </summary>
     public const string DisplayName = "ScreenLink 副屏投屏服务";
+
     private const string WorkerArg = "--install-service-worker";
 
     /// <summary>
@@ -119,14 +133,14 @@ public static class ServiceInstaller
         string configDir = OptionsStore.ConfigDirectory;
 
         if (!File.Exists(serviceExe))
-            return new InstallResult(false, $"找不到服务程序：{serviceExe}");
+            return new InstallResult(false, Loc.Get("Svc_Err_ServiceExeMissing", serviceExe));
 
-        Say($"服务程序：{serviceExe}");
+        Say(Loc.Get("Svc_Say_ServiceExe", serviceExe));
 
         // ---- 1. 停掉已在运行的旧服务（升级场景）----
         if (IsInstalled())
         {
-            Say("检测到已安装的服务，先停止并删除旧的…");
+            Say(Loc.Get("Svc_Say_RemoveOld"));
             RunSc("stop " + ServiceName);
             WaitServiceStop(TimeSpan.FromSeconds(20));
             RunSc("delete " + ServiceName);
@@ -134,7 +148,7 @@ public static class ServiceInstaller
         }
 
         // ---- 2. 建目录 ----
-        Say($"配置目录：{configDir}");
+        Say(Loc.Get("Svc_Say_ConfigDir", configDir));
         try
         {
             Directory.CreateDirectory(configDir);
@@ -142,11 +156,11 @@ public static class ServiceInstaller
         }
         catch (Exception ex)
         {
-            return new InstallResult(false, "创建配置目录失败：" + ex.Message);
+            return new InstallResult(false, Loc.Get("Svc_Err_ConfigDirFailed", ex.Message));
         }
 
         // ---- 3. 注册服务 ----
-        Say("注册服务（自动启动 / 崩溃后自动重启）…");
+        Say(Loc.Get("Svc_Say_Register"));
         var (code, output) = RunSc(
             $"create {ServiceName} binPath= \"\\\"{serviceExe}\\\"\" start= auto DisplayName= \"{DisplayName}\"");
 
@@ -154,56 +168,58 @@ public static class ServiceInstaller
         {
             string hint = code switch
             {
-                5 => "拒绝访问（需要管理员权限）",
-                1073 => "服务已存在（可能是上一个还没删干净，等几秒重试）",
+                5 => Loc.Get("Svc_Err_AccessDenied"),
+                1073 => Loc.Get("Svc_Err_AlreadyExists"),
                 _ => output.Trim(),
             };
-            return new InstallResult(false, $"创建服务失败（退出码 {code}）：{hint}",
+            return new InstallResult(false, Loc.Get("Svc_Err_CreateFailed", code, hint),
                 NeedElevation: code == 5);
         }
 
-        RunSc($"description {ServiceName} \"把 Windows 画面投送到安卓平板；平板触摸可回传操作 Windows。\"");
+        // 服务描述是写进 Windows「服务」管理器里的，用户看得见 → 跟着语言走
+        // （⚠️ 英文里别出现双引号：这里是拼进 sc.exe 命令行的）
+        RunSc($"description {ServiceName} \"{Loc.Get("Svc_Description")}\"");
         RunSc($"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000");
         RunSc($"config {ServiceName} start= auto");
 
         // ---- 4. 启动 ----
-        Say("启动服务…");
+        Say(Loc.Get("Svc_Say_Start"));
         var (startCode, startOut) = RunSc("start " + ServiceName);
         if (startCode != 0)
         {
             return new InstallResult(false,
-                $"服务已注册但启动失败（退出码 {startCode}）：{startOut.Trim()}\n" +
-                "可在「服务」管理器里手动启动，或查看日志目录。");
+                Loc.Get("Svc_Err_StartFailed", startCode, startOut.Trim()) + "\n"
+                + Loc.Get("Svc_Err_StartFailedHint"));
         }
 
-        Say("服务状态：" + QueryState());
-        return new InstallResult(true, "服务已安装并启动");
+        Say(Loc.Get("Svc_Say_ServiceState", QueryState()));
+        return new InstallResult(true, Loc.Get("Svc_Ok_Installed"));
     }
 
     /// <summary>启动已安装的服务（需要管理员）。</summary>
     public static InstallResult StartService()
     {
         if (!IsInstalled())
-            return new InstallResult(false, "服务未安装");
+            return new InstallResult(false, Loc.Get("Svc_Err_NotInstalled"));
 
         var (code, output) = RunSc("start " + ServiceName);
         if (code != 0)
-            return new InstallResult(false, $"启动失败（退出码 {code}）：{output.Trim()}",
+            return new InstallResult(false, Loc.Get("Svc_Err_StartFailedShort", code, output.Trim()),
                 NeedElevation: code == 5);
-        return new InstallResult(true, "服务已启动");
+        return new InstallResult(true, Loc.Get("Svc_Ok_Started"));
     }
 
     /// <summary>卸载服务（托盘菜单/命令行用）。</summary>
     public static InstallResult Uninstall()    {
         if (!IsInstalled())
-            return new InstallResult(true, "服务未安装，无需卸载");
+            return new InstallResult(true, Loc.Get("Svc_Ok_NotInstalled"));
 
         RunSc("stop " + ServiceName);
         WaitServiceStop(TimeSpan.FromSeconds(20));
         var (code, output) = RunSc("delete " + ServiceName);
         return code == 0
-            ? new InstallResult(true, "服务已卸载")
-            : new InstallResult(false, $"卸载失败（退出码 {code}）：{output.Trim()}");
+            ? new InstallResult(true, Loc.Get("Svc_Ok_Uninstalled"))
+            : new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", code, output.Trim()));
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -214,7 +230,7 @@ public static class ServiceInstaller
     {
         string exe = Environment.ProcessPath ?? "";
         if (exe.Length == 0)
-            return new InstallResult(false, "取不到当前程序路径");
+            return new InstallResult(false, Loc.Get("Svc_Err_NoProcessPath"));
 
         string outFile = Path.Combine(Path.GetTempPath(),
             "screenlink-install-" + Environment.ProcessId + ".txt");
@@ -237,23 +253,23 @@ public static class ServiceInstaller
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
             // 1223 = ERROR_CANCELLED，用户在 UAC 里点了「否」
-            return new InstallResult(false, "已取消（UAC 提权被拒绝）");
+            return new InstallResult(false, Loc.Get("Svc_Err_UacCancelled"));
         }
         catch (Exception ex)
         {
-            return new InstallResult(false, "启动提权进程失败：" + ex.Message);
+            return new InstallResult(false, Loc.Get("Svc_Err_LaunchWorkerFailed", ex.Message));
         }
 
         if (p is null)
-            return new InstallResult(false, "启动提权进程失败");
+            return new InstallResult(false, Loc.Get("Svc_Err_LaunchWorkerFailedPlain"));
 
-        progress?.Report("已弹出 UAC 提权确认框，请在系统弹窗里点「是」…");
+        progress?.Report(Loc.Get("Svc_Say_UacPrompt"));
 
         await p.WaitForExitAsync();
         if (p.ExitCode != 0)
         {
             return new InstallResult(false,
-                $"安装进程异常退出（退出码 {p.ExitCode}）");
+                Loc.Get("Svc_Err_WorkerExit", p.ExitCode));
         }
 
         // 子进程把每一行进度写进临时文件，这里回放到 UI
@@ -274,7 +290,8 @@ public static class ServiceInstaller
         bool ok = lines.Length > 0 && lines[0].Trim() == "OK";
         string message = string.Join("\n", lines.Skip(1)).Trim();
 
-        return new InstallResult(ok, message.Length > 0 ? message : (ok ? "安装完成" : "安装失败"));
+        return new InstallResult(ok,
+            message.Length > 0 ? message : (ok ? Loc.Get("Svc_Ok_Done") : Loc.Get("Svc_Err_Failed")));
     }
 
     /// <summary>
@@ -301,7 +318,7 @@ public static class ServiceInstaller
         }
         catch (Exception ex)
         {
-            result = new InstallResult(false, "未处理的异常：" + ex.Message);
+            result = new InstallResult(false, Loc.Get("Svc_Err_Unhandled", ex.Message));
         }
 
         // 写结果：第一行 OK/FAIL，后面是明细
@@ -347,7 +364,7 @@ public static class ServiceInstaller
                 RedirectStandardError = true,
             };
             using var p = Process.Start(psi);
-            if (p is null) return (-1, "sc.exe 启动失败");
+            if (p is null) return (-1, Loc.Get("Svc_Err_ScLaunchFailed"));
 
             string stdout = p.StandardOutput.ReadToEnd();
             string stderr = p.StandardError.ReadToEnd();

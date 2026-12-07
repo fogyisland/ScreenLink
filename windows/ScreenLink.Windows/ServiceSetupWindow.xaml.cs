@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Localization;
 
 namespace ScreenLink.Windows;
 
@@ -18,6 +19,10 @@ namespace ScreenLink.Windows;
 /// 这里做的其实就是 <c>tools/install-service.ps1</c> 里的那几步，
 /// 但**不重新发布程序**——程序已经在 installDir 里了（用户就是从那里启动的），
 /// 只需要注册服务 + 建配置目录。
+///
+/// ⚠️ 文案分工：XAML 里的初值走 loc:Loc 标记扩展（Setup_ 前缀）；
+///    代码里**会覆盖**的（进度标题、进度日志、按钮文字）用 <see cref="Loc.Get(string)"/>。
+///    两边都要本地化，别只改一处 —— 否则「初始文案是中文、点完按钮变英文」。
 /// </summary>
 public partial class ServiceSetupWindow : Window
 {
@@ -39,22 +44,19 @@ public partial class ServiceSetupWindow : Window
         // 服务程序不在 → 明显是「只拷了一个 exe 出来跑」，直接说清楚
         if (!File.Exists(_serviceExe))
         {
-            ProgressTitle.Text = "无法安装";
-            ProgressLog.Text =
-                $"找不到服务程序：\n  {_serviceExe}\n\n" +
-                "请把整个程序目录一起复制，不要只拷 ScreenLink.exe。\n" +
-                "（发布产物在 UP\\Windows\\ 下，或从安装包安装。）";
+            ProgressTitle.Text = Loc.Get("Setup_Progress_CannotInstall");
+            ProgressLog.Text = Loc.Get("Setup_Log_ServiceExeMissing", _serviceExe);
             BtnInstall.IsEnabled = false;
         }
         else
         {
             ProgressLog.Text = string.Join("\n", new[]
             {
-                "1. 注册 Windows 服务（自动启动、崩溃后 5 秒自动重启）",
-                "2. 创建配置目录和日志目录（已存在则保留原文件）",
-                "3. 启动服务",
+                Loc.Get("Setup_Plan_1"),
+                Loc.Get("Setup_Plan_2"),
+                Loc.Get("Setup_Plan_3"),
                 "",
-                "需要管理员权限 —— 点「安装」后会弹 UAC 确认框。",
+                Loc.Get("Setup_Plan_Elevation"),
             });
         }
     }
@@ -81,7 +83,7 @@ public partial class ServiceSetupWindow : Window
         BtnInstall.IsEnabled = false;
         BtnCancel.IsEnabled = false;
         ChkDontAsk.IsEnabled = false;
-        ProgressTitle.Text = "正在安装…";
+        ProgressTitle.Text = Loc.Get("Setup_Progress_Installing");
         ProgressLog.Text = "";
 
         try
@@ -100,9 +102,9 @@ public partial class ServiceSetupWindow : Window
                 if (ChkDontAsk.IsChecked == true)
                     ServiceInstaller.SkipPrompt = true;
 
-                ProgressTitle.Text = "安装完成";
-                ProgressLog.Text += "\n\n服务已启动。程序会自动刷新状态。";
-                BtnCancel.Content = "完成";
+                ProgressTitle.Text = Loc.Get("Setup_Progress_Done");
+                ProgressLog.Text += "\n\n" + Loc.Get("Setup_Log_ServiceStarted");
+                BtnCancel.Content = Loc.Get("Setup_Btn_Finish");
                 BtnCancel.IsEnabled = true;
                 // 一秒后自动关，让用户看到「完成」
                 await Task.Delay(900);
@@ -111,21 +113,21 @@ public partial class ServiceSetupWindow : Window
             }
             else
             {
-                ProgressTitle.Text = "安装失败";
+                ProgressTitle.Text = Loc.Get("Setup_Progress_Failed");
                 ProgressLog.Text += "\n\n" + result.Message;
                 if (result.NeedElevation)
                 {
-                    ProgressLog.Text += "\n\n点「安装」会弹 UAC 提权确认框。";
+                    ProgressLog.Text += "\n\n" + Loc.Get("Setup_Log_ElevationHint");
                 }
                 BtnInstall.IsEnabled = true;
-                BtnInstall.Content = "重试";
+                BtnInstall.Content = Loc.Get("Common_Retry");
                 BtnCancel.IsEnabled = true;
                 ChkDontAsk.IsEnabled = true;
             }
         }
         catch (Exception ex)
         {
-            ProgressTitle.Text = "安装失败";
+            ProgressTitle.Text = Loc.Get("Setup_Progress_Failed");
             ProgressLog.Text += "\n\n" + ex.Message;
             BtnInstall.IsEnabled = true;
             BtnCancel.IsEnabled = true;

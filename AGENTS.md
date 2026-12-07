@@ -459,3 +459,85 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
 - P0：`android/local.properties` 去机器依赖、RID 参数化（x64+arm64）、
   真正的安装器（MSI/EXE）、驱动 attestation 签名
 - P1：Windows 端「某块显示器」下拉要列**代理会话**的显示器（现在列错了，选了不生效）
+
+## 八、多语言（中英双语）
+
+两端都支持 **中文 / English**，默认**跟随系统语言**；界面里可以手动选，选择会被记住。
+
+### Windows 端
+
+设施全在 `windows/ScreenLink.Windows/Localization/`：
+
+| 文件 | 作用 |
+|---|---|
+| `Loc.cs` | 核心。`Loc.Get("Key")`、`Loc.Get("Key", arg0)`；内部是 `INotifyPropertyChanged` + **索引器**，切换语言时所有绑定自动刷新 |
+| `LocExtension.cs` | XAML 标记扩展：`Text="{loc:Loc Key=About_Title}"`（根元素要声明 `xmlns:loc="clr-namespace:ScreenLink.Windows.Localization"`） |
+| `UiSettings.cs` | 语言偏好存 `%LOCALAPPDATA%\ScreenLink\ui.json`（**故意不写服务的 `screenlink.json`** —— 那是服务在管，两边抢同一份文件会互相丢字段） |
+| `Strings.<区域>.zhCN.json` / `.enUS.json` | 文案本体，**嵌入程序集**（改了要重编）。按区域拆文件，各块界面各改各的，`Loc` 会把同语言的所有文件合并 |
+
+**⚠️ 语言段必须写成 `zhCN` / `enUS`，不能写 `zh-CN` / `en-US`！**
+实测踩了很久：SDK 的 `AssignCulture` 会把文件名里能被 `CultureInfo` 解析的段当成「带区域性的资源」
+→ 走卫星程序集那条路 → **主程序集里根本没有这些 json**。症状极具迷惑性：
+`dotnet msbuild -getItem:EmbeddedResource` 看得到项、`GetManifestResourceNames()` 查不到。
+`zhCN` 解析不出区域性就正常了。csproj 里还显式给了 `ManifestResourceName`，不依赖 SDK 的命名推断。
+
+其它约定：
+
+- **Key 只能用字母数字下划线**，不能有 `.` `[` `]` —— 索引器绑定路径会解析失败。命名用 `区域_用途`（`Main_Status_Running`）。
+- 缺 key 时：先退回中文 → 再退回 key 本身，并在 Debug 输出里报一次（漏翻译一眼能看出来）。
+- **动态列表不刷新**：下拉框项、页签按钮这些不是绑定，切换语言不会自动变 → 订阅 `Loc.LanguageChanged`，
+  在回调里用 `Dispatcher.Invoke` 重建并保持选中项。
+- **翻译后的字符串绝不能拿来做逻辑判断**（哨兵值、菜单项匹配）—— 改成字段引用 / `Tag` / 下标。
+- 坑：`Loc` 里曾经有个 `public const string System` 把 `System.*` 命名空间遮住了（编译直接报错）
+  → 已改名 `FollowSystem`；`UseWindowsForms=true` 让裸写 `Binding` 二义 → 用 `global::System.Windows.Data.Binding`。
+- 语言下拉在主窗口顶栏（`LanguageCombo`）：跟随系统 / 中文 / English。
+
+### Android 端
+
+- `res/values/strings.xml`（**默认 = 中文**）+ `res/values-en/strings.xml`；
+  平板图标名有 `values-sw600dp/` 和 `values-en-sw600dp/` 两份 `app_name`。
+- 应用内切换走 prefs + `attachBaseContext`/`createConfigurationContext`（`MainActivity` 是
+  `android.app.Activity`，**没有 androidx**，用不了 `AppCompatDelegate.setApplicationLocales`）。
+- Manifest 的 `configChanges` **不含 `locale`** → 系统语言变化会重建 Activity；
+  `onDestroy` 里 `if (!isChangingConfigurations) stopService(...)` 保证重建时不停服务。
+- ⚠️ `protocol/Protocol.kt` 里的 `display()` 是 **UI 文案却放在 protocol 包**，而且被
+  `DisplayListTest.kt` 断言了中文字符串 —— 改它必须同步改测试。
+- ⚠️ 通知渠道名/描述：已安装的设备上 `createNotificationChannel` **不会更新已有渠道**。
+
+### 英文比中文长：会撑破的地方（实测）
+
+中文 2~4 个字能说完的，英文要 8~15 个字母。固定尺寸的界面在英文下会出问题，**改完一定要切英文截图看**：
+
+| 位置 | 症状 | 修法 |
+|---|---|---|
+| 主窗口顶栏 | 状态胶囊被裁得只剩一个绿点 | 英文胶囊/副标题/主按钮文案缩短；`StatusPillText` 和副标题加 `TextTrimming="CharacterEllipsis"` 兜底 |
+| 右列「运行状态」 | 名和值连成一片（`ConnectionService running`） | `StatusKey` 样式加 `Margin="0,0,8,0"`；右列 320 → 340 |
+| 「关于」窗口（960×540 固定） | 英文右列超出 11px → 冒出滚动条 | 缩短英文文案（须知 / 微信说明各压到 2 行 / 1 行），不要动布局 |
+| 帮助窗口导航列 | `Quality & performance` 被裁 | 导航列 176 → 200 |
+
+其它两个坑：
+
+- **`RoutedUICommand.Text` 不是 DependencyProperty** —— 写 `Text="{loc:Loc Key=...}"` **编译能过、启动即 `XamlParseException`**。
+  只能手工刷（`ApplyCommandTexts()`，建窗口和切语言各一次）。`Button.Content` / `ToolTip` / `TextBlock.Text` /
+  `Window.Title` 都是真 DP，可以放心用绑定。
+- **Core 里写死的中文会在英文界面露出来**（如 `AdbDeviceInfo.Detail` 里的「序列号」）。
+  Core 是服务 / 代理 / 界面共用的、没有多语言 → 界面层自己拼（`BuildDeviceDetail()` + `Main_Device_Serial` key）。
+
+验证手段：`verify-i18n.ps1`（中英各截主窗口/关于/帮助，并扫界面上残留的 `Area_Key` 原文 = 漏翻译）、
+`dump-about.ps1`（量每个元素的坐标，算出溢出多少像素）。
+
+### 怎么验证（实测过的方法）
+
+```powershell
+# 1) 预置语言再启动（验证读取 + 绑定）
+$p = Join-Path $env:LOCALAPPDATA 'ScreenLink\ui.json'
+[System.IO.File]::WriteAllText($p, "{`n  `"language`": `"en-US`"`n}`n", (New-Object System.Text.UTF8Encoding($false)))
+
+# 2) 运行时切换（验证绑定自动刷新 + 持久化）：UIA 展开 LanguageCombo，选中第 3 项
+```
+
+现成脚本在 `%LOCALAPPDATA%\Temp\opencode\`：`shot-main.ps1`（启动+截图+读下拉框）、
+`switch-lang.ps1`（默认 → 运行时切英文）、`dump-about.ps1`（量每个元素的坐标，用来查溢出）。
+⚠️ 这些脚本**故意写成纯 ASCII** —— PowerShell 5.1 读无 BOM 的中文会按 ANSI 解码，脚本直接解析坏。
+
+改完文案记得跑 `tools\build-up.ps1`（嵌入资源要重编，`UP\Windows` 才会更新）。

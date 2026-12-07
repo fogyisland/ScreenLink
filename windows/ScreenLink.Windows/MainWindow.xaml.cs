@@ -10,6 +10,7 @@ using ScreenLink.Windows.Core.Capture;
 using ScreenLink.Windows.Core.Protocol;
 using ScreenLink.Windows.Core.Transport;
 using ScreenLink.Windows.Core.Input;
+using ScreenLink.Windows.Localization;
 
 namespace ScreenLink.Windows;
 
@@ -69,7 +70,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             // async void 的异常没人接 → WPF 未处理异常 → 进程崩。这里兜住。
-            AppendLog("扫描设备失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_ScanFailed", ex.Message));
         }
         finally
         {
@@ -97,12 +98,12 @@ public partial class MainWindow : Window
         {
             _adb = new AdbTunnel();
             _adb.Log += AppendLog;
-            AppendLog($"已找到 adb: {_adb.AdbPath}");
+            AppendLog(Loc.Get("Main_Log_AdbFound", _adb.AdbPath));
         }
         catch (Exception ex)
         {
             _adb = null;
-            AppendLog("错误: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_Error", ex.Message));
         }
 
         Loaded += OnLoaded;
@@ -134,7 +135,7 @@ public partial class MainWindow : Window
         {
             if (ShowServiceSetup())
             {
-                AppendLog("服务已安装并启动");
+                AppendLog(Loc.Get("Main_Log_ServiceInstalled"));
                 RefreshServiceDependentUi();
             }
         };
@@ -145,11 +146,17 @@ public partial class MainWindow : Window
             System.Windows.Application.Current.Shutdown();
         };
 
-        _tray.SetStatus(ServiceRunning() ? "服务运行中（由代理推流）" : "未启动");
         _tray.SetServiceRunning(ServiceRunning());
+        ApplyTrayStatus();
 
-        AppendLog("托盘图标已启动：关窗口/最小化都会缩到通知区，双击图标可打开本窗口");
+        AppendLog(Loc.Get("Main_Log_TrayStarted"));
     }
+
+    /// <summary>托盘图标的悬停文字（跟随当前语言）。</summary>
+    private void ApplyTrayStatus()
+        => _tray?.SetStatus(ServiceRunning()
+            ? Loc.Get("Main_Tray_ServiceRunning")
+            : Loc.Get("Main_Tray_NotStarted"));
 
     /// <summary>从托盘拉出主窗口。</summary>
     public void ShowFromTray()
@@ -185,7 +192,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("打开日志目录失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_OpenLogFolderFailed", ex.Message));
         }
     }
 
@@ -207,25 +214,25 @@ public partial class MainWindow : Window
             {
                 if (!ServiceInstaller.IsInstalled())
                 {
-                    AppendLog("服务还没安装，先安装服务");
+                    AppendLog(Loc.Get("Main_Log_ServiceNotInstalled"));
                     ShowServiceSetup();
                     return;
                 }
 
                 var r = ServiceInstaller.StartService();
                 if (r.Success)
-                    AppendLog("已启动 ScreenLink 服务");
+                    AppendLog(Loc.Get("Main_Log_ServiceStarted"));
                 else if (r.NeedElevation)
-                    AppendLog("启动服务需要管理员权限：" + r.Message);
+                    AppendLog(Loc.Get("Main_Log_ServiceNeedAdmin", r.Message));
                 else
-                    AppendLog("启动服务失败：" + r.Message);
+                    AppendLog(Loc.Get("Main_Log_ServiceStartFailed", r.Message));
             }
             else
             {
                 var (code, output) = RunScVerbose("stop " + ServiceInstaller.ServiceName);
                 AppendLog(code == 0
-                    ? "已停止 ScreenLink 服务"
-                    : $"停止服务失败（退出码 {code}）：{output}");
+                    ? Loc.Get("Main_Log_ServiceStopped")
+                    : Loc.Get("Main_Log_ServiceStopFailed", code, output));
             }
 
             _tray?.SetServiceRunning(ServiceRunning());
@@ -233,7 +240,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("操作服务失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_ServiceOpFailed", ex.Message));
         }
     }
 
@@ -253,7 +260,7 @@ public partial class MainWindow : Window
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             });
-            if (p is null) return (-1, "sc.exe 启动失败");
+            if (p is null) return (-1, Loc.Get("Main_Log_ScStartFailed"));
 
             string stdout = p.StandardOutput.ReadToEnd();
             string stderr = p.StandardError.ReadToEnd();
@@ -333,14 +340,314 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("设置窗口图标失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_IconFailed", ex.Message));
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  界面语言（顶栏下拉框）
+    // ══════════════════════════════════════════════════════════════
+
+    /// <summary>下拉框已经填好了 —— 填的时候触发的 SelectionChanged 不算用户操作。</summary>
+    private bool _langComboReady;
+
+    private void InitLanguageCombo()
+    {
+        try
+        {
+            _langComboReady = false;
+            LanguageCombo.ItemsSource = Loc.AvailableLanguages;
+            LanguageCombo.DisplayMemberPath = nameof(LanguageOption.DisplayName);
+            SelectLanguageItem(Loc.Preference);
+        }
+        finally
+        {
+            _langComboReady = true;
+        }
+
+        // 「跟随系统」这一项的文案本身也要跟着语言变 → 切换后重建一次列表
+        Loc.LanguageChanged += OnLocLanguageChanged;
+    }
+
+    private void OnLocLanguageChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _langComboReady = false;
+            try
+            {
+                // 先清空再填：DisplayName 不是通知属性，重建 ItemsSource 才会重新取值
+                LanguageCombo.ItemsSource = null;
+                LanguageCombo.ItemsSource = Loc.AvailableLanguages;
+                LanguageCombo.DisplayMemberPath = nameof(LanguageOption.DisplayName);
+                SelectLanguageItem(Loc.Preference);
+            }
+            finally
+            {
+                _langComboReady = true;
+            }
+        });
+    }
+
+    private void SelectLanguageItem(string code)
+    {
+        foreach (var item in Loc.AvailableLanguages)
+        {
+            if (string.Equals(item.Code, code, StringComparison.OrdinalIgnoreCase))
+            {
+                LanguageCombo.SelectedItem = item;
+                return;
+            }
+        }
+        LanguageCombo.SelectedIndex = 0;
+    }
+
+    private void OnLanguageChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_langComboReady) return;
+        if (LanguageCombo.SelectedItem is not LanguageOption opt) return;
+        if (string.Equals(opt.Code, Loc.Preference, StringComparison.OrdinalIgnoreCase)) return;
+
+        // 立即生效（Loc 的索引器绑定会自动刷新所有 {loc:Loc Key=...}）+ 写进用户配置
+        Loc.SetLanguage(opt.Code);
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    //  语言切换：重建动态列表 + 重新上屏"按 key 存着的"文案
+    //
+    //  ⚠️ 这里**只管主窗口自己的东西**，语言下拉框由 OnLocLanguageChanged 负责。
+    //
+    //  两类文案要处理：
+    //    1) 不是绑定的**动态列表**（下拉框项、页签按钮）→ 必须重建；
+    //    2) 代码里按 key 拼出来的**状态文案**（状态胶囊、主按钮、设备行…）
+    //       → 记下 key，切换时按新语言重新上屏。
+    // ══════════════════════════════════════════════════════════════
+
+    /// <summary>Loc.LanguageChanged 只订阅一次（Loaded 可能触发多次）。</summary>
+    private bool _locHooked;
+
+    private void OnMainLanguageChanged(object? sender, EventArgs e)
+    {
+        if (!IsLoaded) return;
+
+        Dispatcher.Invoke(() =>
+        {
+            // 重建期间不能让 SelectionChanged 触发保存 / 套用
+            bool prev = _uiReady;
+            _uiReady = false;
+            try
+            {
+                RebuildPresetCombo();
+                RebuildMaxResCombo();
+                RebuildComboItems(EncoderCombo, EncoderOptions);
+                RebuildComboItems(RateControlCombo, RateControlOptions);
+                RebuildComboItems(LinkModeCombo, LinkModeOptions);
+                InitDisplayCombo((DisplayCombo?.SelectedItem as DisplayChoice)?.Index);
+                RebuildDisplayModeItems();
+                BuildBookTabs();
+            }
+            finally
+            {
+                _uiReady = prev;
+            }
+
+            // 文案（不是列表）—— 有几个方法要求 _uiReady 为 true，所以放在恢复之后
+            UpdatePresetHint();
+            UpdateMaxResHint();
+            UpdateEncoderHint();
+            UpdateLinkModeUi();
+            UpdateSourceHint();
+            UpdateVirtualHidUi();
+            ApplyStatusPill();
+            ApplyStatusText();
+            ApplyToggleTexts();
+            ApplyDeviceTexts();
+            ApplyDisplayModeHint();
+            ApplyWifiHint();
+            ApplyLogCollapsed();
+            UpdateLogLastLine();
+            UpdateBookTabHighlight();
+            UpdateOverviewUi();
+            // 「运行状态」里那些 2 秒轮询出来的行（链路/分辨率/编码器/会话/帧率…）
+            // 也顺手刷一次，不然要等下一轮轮询才换语言
+            RefreshRemoteStatus();
+            ApplyTrayStatus();
+            ApplyCommandTexts();
+        });
+    }
+
+    /// <summary>
+    /// 快捷键命令的显示文字。
+    ///
+    /// ⚠️ <see cref="RoutedUICommand.Text"/> 是普通 CLR 属性（不是 DependencyProperty），
+    ///    XAML 里写 <c>{loc:Loc Key=...}</c> 会在运行时抛 XamlParseException ——
+    ///    所以只能在这里手工刷（切换语言时也要再刷一次）。
+    /// </summary>
+    private void ApplyCommandTexts()
+    {
+        if (Resources["RefreshDevicesCommand"] is System.Windows.Input.RoutedUICommand refresh)
+            refresh.Text = Loc.Get("Main_Cmd_RefreshDevices");
+        if (Resources["ToggleLogCommand"] is System.Windows.Input.RoutedUICommand toggleLog)
+            toggleLog.Text = Loc.Get("Main_Cmd_ToggleLog");
+    }
+
+    // ---------- 按 key 存着的状态文案 ----------
+
+    /// <summary>「运行状态 → 连接」那一行的文案 key。</summary>
+    private string _statusTextKey = "Main_Status_NotConnected";
+
+    private void SetStatusText(string key)
+    {
+        _statusTextKey = key;
+        ApplyStatusText();
+    }
+
+    private void ApplyStatusText()
+        => SetText(StatusText, Loc.Get(_statusTextKey));
+
+    /// <summary>主按钮的文案 key + 悬停提示 key（null = 没有提示）。</summary>
+    private string _toggleContentKey = "Main_Btn_StartAuto";
+    private string? _toggleTipKey;
+
+    private void SetToggleTexts(string contentKey, string? tipKey)
+    {
+        _toggleContentKey = contentKey;
+        _toggleTipKey = tipKey;
+        ApplyToggleTexts();
+    }
+
+    private void ApplyToggleTexts()
+    {
+        if (ToggleButton is null) return;
+        ToggleButton.Content = Loc.Get(_toggleContentKey);
+        ToggleButton.ToolTip = _toggleTipKey is null ? null : Loc.Get(_toggleTipKey);
+    }
+
+    /// <summary>
+    /// 「设备」卡的两行：key 为 null 表示那是**设备数据**（名字 / 序列号 / 异常文本），
+    /// 不翻译，原样上屏。
+    /// </summary>
+    private string? _deviceTextKey = "Main_Device_Detecting";
+    private string? _deviceTextLiteral;
+    private string? _adbTextKey;
+    private string? _adbTextLiteral;
+    private int _adbTextArg;
+
+    /// <summary>
+    /// 副标题是「型号 · 序列号」—— 序列号前面那个词要翻译，所以记住设备本身，
+    /// 切换语言时在 <see cref="ApplyDeviceTexts"/> 里重算（否则会留着旧语言的词）。
+    /// </summary>
+    private AdbTunnel.AdbDeviceInfo? _deviceForDetail;
+
+    private void SetDeviceTexts(string? deviceKey, string? deviceLiteral, string? adbKey, string? adbLiteral, int adbArg = 0)
+    {
+        _deviceForDetail = null;
+        _deviceTextKey = deviceKey;
+        _deviceTextLiteral = deviceLiteral;
+        _adbTextKey = adbKey;
+        _adbTextLiteral = adbLiteral;
+        _adbTextArg = adbArg;
+        ApplyDeviceTexts();
+    }
+
+    private void SetDeviceTexts(string deviceKey, string adbKey)
+        => SetDeviceTexts(deviceKey, null, adbKey, null, 0);
+
+    private void SetDeviceTextLiteral(string name)
+    {
+        _deviceForDetail = null;
+        _deviceTextKey = null;
+        _deviceTextLiteral = name;
+        ApplyDeviceTexts();
+    }
+
+    /// <summary>「设备」卡：标题 = 设备名，副标题 = 型号 · 序列号（都会随语言刷新）。</summary>
+    private void SetDeviceTexts(AdbTunnel.AdbDeviceInfo device)
+    {
+        _deviceForDetail = device;
+        _deviceTextKey = null;
+        _deviceTextLiteral = device.DisplayName;
+        _adbTextKey = null;
+        _adbTextLiteral = null;
+        _adbTextArg = 0;
+        ApplyDeviceTexts();
+    }
+
+    /// <summary>
+    /// 副标题：型号 · 序列号。
+    ///
+    /// ⚠️ 不用 <c>AdbDeviceInfo.Detail</c> —— 那个把「序列号」三个字**写死成中文**了
+    ///    （Core 是服务 / 代理 / 界面共用的，没有多语言），英文界面下会露出中文。
+    /// </summary>
+    private static string BuildDeviceDetail(AdbTunnel.AdbDeviceInfo d)
+    {
+        var parts = new List<string>();
+        if (d.Model.Length > 0 && d.Model != d.DisplayName) parts.Add(d.Model);
+        if (d.Serial.Length > 0) parts.Add(Loc.Get("Main_Device_Serial", d.Serial));
+        return string.Join(" · ", parts);
+    }
+
+    private void ApplyDeviceTexts()
+    {
+        // 语言可能变了 → 副标题按当前语言重算
+        if (_deviceForDetail is not null && _adbTextKey is null)
+            _adbTextLiteral = BuildDeviceDetail(_deviceForDetail);
+
+        SetText(DeviceText, _deviceTextKey is null ? _deviceTextLiteral ?? "" : Loc.Get(_deviceTextKey));
+        SetText(AdbText, _adbTextKey is null ? _adbTextLiteral ?? "" : Loc.Get(_adbTextKey, _adbTextArg));
+    }
+
+    /// <summary>「物理屏」下面的说明（key + 参数，切换语言时重新上屏）。</summary>
+    private string _displayModeHintKey = "";
+    private object?[] _displayModeHintArgs = Array.Empty<object?>();
+
+    private void SetDisplayModeHint(string key, params object?[] args)
+    {
+        _displayModeHintKey = key;
+        _displayModeHintArgs = args;
+        ApplyDisplayModeHint();
+    }
+
+    private void ApplyDisplayModeHint()
+    {
+        if (DisplayModeHint is null) return;
+        SetText(DisplayModeHint, _displayModeHintKey.Length == 0
+            ? ""
+            : Loc.Get(_displayModeHintKey, _displayModeHintArgs));
+    }
+
+    /// <summary>WiFi 地址下面的提示（key + 参数，切换语言时重新上屏）。</summary>
+    private string _wifiHintKey = "";
+    private object?[] _wifiHintArgs = Array.Empty<object?>();
+
+    private void SetWifiHint(string key, params object?[] args)
+    {
+        _wifiHintKey = key;
+        _wifiHintArgs = args;
+        ApplyWifiHint();
+    }
+
+    private void ApplyWifiHint()
+    {
+        if (WifiHint is null) return;
+        SetText(WifiHint, _wifiHintKey.Length == 0 ? "" : Loc.Get(_wifiHintKey, _wifiHintArgs));
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _uiReady = true;
 
+        // 语言下拉框（放最前面：切换语言后后面那些靠绑定刷新的文案会一起变）
+        InitLanguageCombo();
+
+        // 下拉框项 / 页签按钮不是绑定 → 切换语言时要自己重建（只订阅一次）
+        if (!_locHooked)
+        {
+            _locHooked = true;
+            Loc.LanguageChanged += OnMainLanguageChanged;
+        }
+
+        ApplyCommandTexts();
         SetupTray();
 
         // 分辨率上限下拉框（要在 _uiReady 之后填，否则会误触发一次 OnMaxResChanged）
@@ -391,16 +698,16 @@ public partial class MainWindow : Window
         // ─────────────────────────────────────────────────────────────
         if (!ServiceInstaller.IsInstalled())
         {
-            AppendLog("ScreenLink 服务未安装 —— 需要先安装服务才能投屏");
-            SetStatusPill("需要安装服务", StatusKind.Busy);
+            AppendLog(Loc.Get("Main_Log_ServiceMissing"));
+            SetStatusPill("Main_Pill_NeedInstall", StatusKind.Busy);
             ToggleButton.IsEnabled = false;
-            ToggleButton.Content = "请先安装服务";
+            SetToggleTexts("Main_Btn_InstallServiceFirst", null);
 
             // 装完之后重新跑一遍启动流程（装好了就别再问）
             bool installed = ShowServiceSetup();
             if (!installed)
             {
-                AppendLog("未安装服务。可以从托盘菜单「安装服务」重试。");
+                AppendLog(Loc.Get("Main_Log_ServiceNotInstalledRetry"));
                 if (App.StartInTray) Hide();
                 StartStatusPolling();
                 return;
@@ -409,18 +716,16 @@ public partial class MainWindow : Window
 
         if (ServiceRunning())
         {
-            AppendLog("ScreenLink 服务已在运行，本窗口作为控制面板（不再重复推流）");
-            StatusText.Text = "服务运行中";
-            ToggleButton.Content = "推流由服务接管";
+            AppendLog(Loc.Get("Main_Log_ServiceRunningPanel"));
+            SetStatusText("Main_Status_ServiceRunning");
+            SetToggleTexts("Main_Btn_ServiceTakesOver", "Main_Tip_ServicePanel");
             ToggleButton.IsEnabled = false;
             // 禁用的主按钮还是蓝色的，看着像能点 —— 换成中性样式，
             // 并且说清楚"要改设置得去服务那边"。
             ToggleButton.Style = (Style)FindResource("NeutralButton");
-            ToggleButton.ToolTip = "投屏由后台服务负责，本窗口只当控制面板。\n" +
-                                    "要改连接方式/画质，去托盘图标 → 显示主界面。";
 
             // 顶栏状态胶囊也要跟着变（不然胶囊写着"未连接"、下面写着"服务运行中"）
-            SetStatusPill("服务运行中 · 本窗口仅控制", StatusKind.Service);
+            SetStatusPill("Main_Pill_ServiceControl", StatusKind.Service);
 
             // 把代理/服务的日志读进来 —— 双击托盘图标进来就是为了看这个
             LoadServiceLogs();
@@ -429,13 +734,12 @@ public partial class MainWindow : Window
         {
             // 服务装了但没跑（被手动停了 / 启动失败）→ 引导用户启动，
             // ⚠️ 不能让界面自己抢着推流：那会出现两个推流进程抢同一台设备。
-            AppendLog("ScreenLink 服务已安装但未运行，请从托盘菜单启动服务");
-            StatusText.Text = "服务未运行";
-            ToggleButton.Content = "请启动服务";
+            AppendLog(Loc.Get("Main_Log_ServiceStoppedHint"));
+            SetStatusText("Main_Status_ServiceNotRunning");
+            SetToggleTexts("Main_Btn_StartService", "Main_Tip_StartService");
             ToggleButton.IsEnabled = false;
             ToggleButton.Style = (Style)FindResource("NeutralButton");
-            ToggleButton.ToolTip = "投屏由后台服务负责。\n托盘图标右键 → 「启动服务」。";
-            SetStatusPill("服务未运行", StatusKind.Busy);
+            SetStatusPill("Main_Pill_ServiceNotRunning", StatusKind.Busy);
         }
 
         if (App.StartInTray) Hide();
@@ -455,7 +759,7 @@ public partial class MainWindow : Window
         bool ok = win.ShowDialog() == true;
         if (ok)
         {
-            AppendLog("服务已安装并启动");
+            AppendLog(Loc.Get("Main_Log_ServiceInstalled"));
             RefreshServiceDependentUi();
         }
         return ok;
@@ -466,30 +770,31 @@ public partial class MainWindow : Window
     {
         bool running = ServiceRunning();
         _tray?.SetServiceRunning(running);
+        ApplyTrayStatus();
 
         if (!ServiceInstaller.IsInstalled())
         {
-            ToggleButton.Content = "请先安装服务";
+            SetToggleTexts("Main_Btn_InstallServiceFirst", null);
             ToggleButton.IsEnabled = false;
-            SetStatusPill("需要安装服务", StatusKind.Busy);
+            SetStatusPill("Main_Pill_NeedInstall", StatusKind.Busy);
             return;
         }
 
         if (running)
         {
-            ToggleButton.Content = "推流由服务接管";
+            SetToggleTexts("Main_Btn_ServiceTakesOver", "Main_Tip_ServicePanel");
             ToggleButton.IsEnabled = false;
             ToggleButton.Style = (Style)FindResource("NeutralButton");
-            StatusText.Text = "服务运行中";
-            SetStatusPill("服务运行中 · 本窗口仅控制", StatusKind.Service);
+            SetStatusText("Main_Status_ServiceRunning");
+            SetStatusPill("Main_Pill_ServiceControl", StatusKind.Service);
         }
         else
         {
-            ToggleButton.Content = "请启动服务";
+            SetToggleTexts("Main_Btn_StartService", "Main_Tip_StartService");
             ToggleButton.IsEnabled = false;
             ToggleButton.Style = (Style)FindResource("NeutralButton");
-            StatusText.Text = "服务未运行";
-            SetStatusPill("服务未运行", StatusKind.Busy);
+            SetStatusText("Main_Status_ServiceNotRunning");
+            SetStatusPill("Main_Pill_ServiceNotRunning", StatusKind.Busy);
         }
     }
 
@@ -533,12 +838,12 @@ public partial class MainWindow : Window
             {
                 SetText(TransportText, _runner.ActiveTransport switch
                 {
-                    "usb" => "USB 线",
-                    "wifi" => "WiFi / 局域网",
+                    "usb" => Loc.Get("Main_Transport_Usb"),
+                    "wifi" => Loc.Get("Main_Transport_Wifi"),
                     _ => "—",
                 });
             }
-            SetText(TouchReturnText, _runner.TouchReturn ? "开" : "关");
+            SetText(TouchReturnText, _runner.TouchReturn ? Loc.Get("Main_On") : Loc.Get("Main_Off"));
             return;
         }
 
@@ -547,7 +852,7 @@ public partial class MainWindow : Window
         try
         {
             var cfg = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
-            SetText(TouchReturnText, cfg.TouchReturn ? "开" : "关");
+            SetText(TouchReturnText, cfg.TouchReturn ? Loc.Get("Main_On") : Loc.Get("Main_Off"));
         }
         catch { /* 读配置失败就算了，状态栏不是关键路径 */ }
 
@@ -599,10 +904,7 @@ public partial class MainWindow : Window
                 SecureWarnBox.Visibility = warn ? Visibility.Visible : Visibility.Collapsed;
                 if (warn && SecureWarnText is not null)
                 {
-                    SecureWarnText.Text =
-                        "检测到输入注入失败：平板上的点击没有传到 Windows（鼠标能移动但点不动）。\n"
-                        + "这通常发生在 Windows 登录界面 / UAC 安全桌面上，SAS 过滤器会丢掉注入的按键。\n"
-                        + "要能点登录界面，需要安装虚拟 HID 驱动（Windows 端 → ScreenLink\\虚拟 HID 驱动）。";
+                    SecureWarnText.Text = Loc.Get("Main_SecureWarn_Body");
                 }
             }
 
@@ -623,9 +925,7 @@ public partial class MainWindow : Window
                 EncoderWarnBox.Visibility = fallback ? Visibility.Visible : Visibility.Collapsed;
                 if (fallback)
                 {
-                    EncoderWarnText.Text =
-                        $"⚠ 你选了硬件编码，但本机硬件编码器用不了，实际用的是软件编码器（{health.Encoder}）。" +
-                        "硬件编码的码率控制 / QP / GOP 只有硬件编码器真正生效时才有意义。";
+                    EncoderWarnText.Text = Loc.Get("Main_EncoderWarn_Fallback", health.Encoder);
                 }
             }
             SetText(SessionText, health.SessionId > 0 ? $"#{health.SessionId}" : "—");
@@ -635,8 +935,8 @@ public partial class MainWindow : Window
             {
                 SetText(TransportText, health.Transport switch
                 {
-                    "usb" => "USB 线",
-                    "wifi" => "WiFi / 局域网",
+                    "usb" => Loc.Get("Main_Transport_Usb"),
+                    "wifi" => Loc.Get("Main_Transport_Wifi"),
                     _ => "—",
                 });
             }
@@ -647,7 +947,7 @@ public partial class MainWindow : Window
                 SetText(PeerNameText, health.DeviceName);
                 if (!health.DeviceName.Equals(DeviceText.Text, StringComparison.Ordinal))
                 {
-                    DeviceText.Text = health.DeviceName;
+                    SetDeviceTextLiteral(health.DeviceName);
                 }
             }
         }
@@ -673,6 +973,59 @@ public partial class MainWindow : Window
     /// <summary>上次填进下拉框的模式列表签名（避免每次刷新都把用户刚选好的项刷掉）。</summary>
     private string _displayModesKey = "";
 
+    /// <summary>代理上报的可用模式（缓存下来，切语言时要靠它重建下拉框）。</summary>
+    private readonly List<string> _displayModes = new();
+
+    /// <summary>
+    /// 物理屏模式下拉框里的一项。
+    ///
+    /// ⚠️ 以前这一项是**裸字符串**，「不接管」那条既是显示文案又是哨兵值
+    ///    （<c>sel == NoDisplayModeLabel</c>）。翻译之后文案变了，逻辑就全错。
+    ///    所以现在把**模式值**（<see cref="Mode"/>，空串 = 不接管）和
+    ///    **显示文案**（<see cref="ToString"/>）分开 —— 逻辑只认 <see cref="Mode"/>。
+    /// </summary>
+    private sealed class DisplayModeItem
+    {
+        public DisplayModeItem(string mode) => Mode = mode;
+
+        /// <summary>写回配置的模式字符串；空串 = 不接管（保持系统当前）。</summary>
+        public string Mode { get; }
+
+        /// <summary>⚠️ 只用于上屏，**绝不能**拿它做逻辑判断。</summary>
+        public override string ToString()
+            => Mode.Length == 0 ? Loc.Get("Main_DisplayMode_NoTakeover") : Mode;
+    }
+
+    /// <summary>当前选中的模式值（空串 = 不接管 / 什么都没选）。</summary>
+    private string SelectedDisplayMode()
+        => (DisplayModeCombo?.SelectedItem as DisplayModeItem)?.Mode ?? "";
+
+    /// <summary>用 <see cref="_displayModes"/> 重建下拉框，并保住当前选中的模式。</summary>
+    private void RebuildDisplayModeItems()
+    {
+        if (DisplayModeCombo is null) return;
+
+        string previous = SelectedDisplayMode();
+
+        DisplayModeCombo.Items.Clear();
+        DisplayModeCombo.Items.Add(new DisplayModeItem(""));
+        foreach (var m in _displayModes) DisplayModeCombo.Items.Add(new DisplayModeItem(m));
+
+        int idx = 0;
+        if (previous.Length > 0)
+        {
+            for (int i = 0; i < DisplayModeCombo.Items.Count; i++)
+            {
+                if ((DisplayModeCombo.Items[i] as DisplayModeItem)?.Mode == previous) { idx = i; break; }
+            }
+        }
+        DisplayModeCombo.SelectedIndex = idx;
+
+        bool usable = _displayModes.Count > 0;
+        DisplayModeCombo.IsEnabled = usable;
+        if (DisplayModeApply is not null) DisplayModeApply.IsEnabled = usable;
+    }
+
     /// <summary>
     /// 用代理上报的「物理屏当前模式 + 可用模式列表」刷新界面。
     ///
@@ -689,61 +1042,40 @@ public partial class MainWindow : Window
         string key = string.Join("|", modes);
         if (key == _displayModesKey) return;      // 列表没变，别重建（会丢选择）
         _displayModesKey = key;
+        _displayModes.Clear();
+        _displayModes.AddRange(modes);
 
-        string previous = DisplayModeCombo.SelectedItem as string ?? "";
+        RebuildDisplayModeItems();
 
-        DisplayModeCombo.Items.Clear();
-        DisplayModeCombo.Items.Add(NoDisplayModeLabel);
-        foreach (var m in modes) DisplayModeCombo.Items.Add(m);
-
-        int idx = string.IsNullOrEmpty(previous) ? 0 : DisplayModeCombo.Items.IndexOf(previous);
-        DisplayModeCombo.SelectedIndex = idx >= 0 ? idx : 0;
-
-        bool usable = modes.Count > 0;
-        DisplayModeCombo.IsEnabled = usable;
-        if (DisplayModeApply is not null) DisplayModeApply.IsEnabled = usable;
-
-        if (DisplayModeHint is not null)
-        {
-            DisplayModeHint.Text = usable
-                ? "可选模式由显示器 EDID 决定。列表里没有的分辨率要先加进 EDID"
-                  + "（tools\\add-custom-resolution.ps1），或者显示器的像素时钟上限不够 ——"
-                  + "超规格的模式物理屏可能黑屏（平板照样有画面，用远程桌面切回即可）。"
-                : "代理没有上报可用模式（服务/代理没在跑，或者它不在控制台会话里）。";
-        }
+        bool usable = _displayModes.Count > 0;
+        SetDisplayModeHint(usable ? "Main_DisplayMode_HintUsable" : "Main_DisplayMode_HintNone");
 
         UpdateOverviewUi();
     }
-
-    private const string NoDisplayModeLabel = "（不接管，保持系统当前）";
 
     /// <summary>把选中的模式写回配置文件 —— 代理每 10 秒读一次并执行。</summary>
     private void OnApplyDisplayMode(object sender, RoutedEventArgs e)
     {
         try
         {
-            string sel = DisplayModeCombo.SelectedItem as string ?? "";
-            string mode = sel == NoDisplayModeLabel ? "" : sel;
+            string mode = SelectedDisplayMode();
 
             var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
             o.DisplayMode = mode;
             ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
 
             AppendLog(string.IsNullOrEmpty(mode)
-                ? "显示分辨率：已设为「不接管」（保持系统当前模式）"
-                : $"显示分辨率：已请求切换到 {mode}，代理会在 10 秒内执行");
+                ? Loc.Get("Main_Log_DisplayModeNone")
+                : Loc.Get("Main_Log_DisplayModeSwitch", mode));
 
-            if (DisplayModeHint is not null)
-            {
-                DisplayModeHint.Text = string.IsNullOrEmpty(mode)
-                    ? "已设为不接管：以后系统怎么变都不干预。"
-                    : $"已请求 {mode}。代理每 10 秒读一次配置，执行后上面的「当前模式」会更新。"
-                      + "万一物理屏黑屏，用远程桌面（RDP）打开本窗口切回 1920x1080 即可。";
-            }
+            if (string.IsNullOrEmpty(mode))
+                SetDisplayModeHint("Main_DisplayMode_AppliedNone");
+            else
+                SetDisplayModeHint("Main_DisplayMode_Applied", mode);
         }
         catch (Exception ex)
         {
-            AppendLog("保存显示分辨率失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_SaveDisplayModeFailed", ex.Message));
         }
     }
 
@@ -849,7 +1181,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("读取配置失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_ReadConfigFailed", ex.Message));
         }
     }
 
@@ -878,11 +1210,9 @@ public partial class MainWindow : Window
             if (comboIndex < 0)
             {
                 // 加一条自定义项（注意：_maxResItems 和下拉框必须同步，否则取值会错位）
-                string label = o.MaxWidth <= 0
-                    ? "不限制（按源分辨率）"
-                    : $"{o.MaxWidth} × {o.MaxHeight}（自定义）";
-                MaxResCombo.Items.Add(label);
-                _maxResItems.Add((label, o.MaxWidth, o.MaxHeight));
+                var custom = new MaxResItem("", o.MaxWidth, o.MaxHeight, isCustom: true);
+                MaxResCombo.Items.Add(custom.Label);
+                _maxResItems.Add(custom);
                 comboIndex = _maxResItems.Count - 1;
             }
             MaxResCombo.SelectedIndex = comboIndex;
@@ -1007,7 +1337,8 @@ public partial class MainWindow : Window
             ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
             if (announce)
             {
-                AppendLog($"已保存设置到 {ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigPath}（{what}）");
+                AppendLog(Loc.Get("Main_Log_Saved",
+                    ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigPath, what));
             }
 
             // 总览页显示的就是当前配置 → 存完顺手刷新一下
@@ -1015,7 +1346,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("保存设置失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_SaveFailed", ex.Message));
         }
     }
 
@@ -1059,8 +1390,7 @@ public partial class MainWindow : Window
     {
         if (_adb is null)
         {
-            DeviceText.Text = "未找到 adb.exe";
-            AdbText.Text = "把 platform-tools 放到程序目录的 tools\\platform-tools 下，或安装 Android SDK。";
+            SetDeviceTexts("Main_Device_NoAdb", "Main_Device_NoAdbHint");
             return;
         }
 
@@ -1069,8 +1399,7 @@ public partial class MainWindow : Window
             List<AdbTunnel.AdbDeviceInfo> devices = await _adb.ListDevicesWithNamesAsync();
             if (devices.Count == 0)
             {
-                DeviceText.Text = "未检测到平板";
-                AdbText.Text = "请插好 USB，并在平板上允许「USB 调试」";
+                SetDeviceTexts("Main_Device_NoTablet", "Main_Device_NoTabletHint");
                 DeviceCombo.Items.Clear();
                 return;
             }
@@ -1084,17 +1413,17 @@ public partial class MainWindow : Window
             // 标题用**名字**（"小米平板 6S Pro"），序列号放副标题里备查。
             // 只显示 "30481af8" 的话，多台设备时根本分不清是哪台。
             var first = devices[0];
-            DeviceText.Text = first.DisplayName;
-            AdbText.Text = devices.Count == 1
-                ? first.Detail
-                : $"{devices.Count} 台设备已连接，请在下面选择要投屏的那台";
+            if (devices.Count == 1)
+                SetDeviceTexts(first);
+            else
+                SetDeviceTexts(null, first.DisplayName, "Main_Device_Multi", "", devices.Count);
 
-            AppendLog($"检测到设备: {string.Join(", ", devices.Select(d => d.DisplayName))}");
+            AppendLog(Loc.Get("Main_Log_DevicesFound",
+                string.Join(", ", devices.Select(d => d.DisplayName))));
         }
         catch (Exception ex)
         {
-            DeviceText.Text = "检测失败";
-            AdbText.Text = ex.Message;
+            SetDeviceTexts("Main_Device_DetectFailed", null, null, ex.Message);
         }
     }
 
@@ -1153,7 +1482,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("枚举窗口失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_EnumWindowsFailed", ex.Message));
         }
     }
 
@@ -1181,14 +1510,13 @@ public partial class MainWindow : Window
             available = false;
         }
 
-        SetText(VirtualHidText, available ? "已启用（可在登录界面打字）" : "未安装（用 SendInput）");
+        SetText(VirtualHidText, available ? Loc.Get("Main_Hid_Enabled") : Loc.Get("Main_Hid_NotInstalled"));
         SetText(VirtualHidHint, available
-            ? "虚拟 HID 驱动已就绪，Windows 登录界面和 UAC 弹窗里也能打字。"
+            ? Loc.Get("Main_Hid_HintAvailable")
             // ⚠️ 别把「需要虚拟 HID」说死：实测（2026-12-06）SendInput 在这台机器的
             //    登录界面上照样生效（光标跟到请求位置，偏差 1px）。
             //    所以写成条件式 —— 真点不动了才需要驱动。
-            : "没装驱动时用 SendInput 注入，普通桌面完全够用。\n"
-              + "登录界面 / UAC 弹窗上如果点不动或打不了字，再装虚拟 HID 驱动。");
+            : Loc.Get("Main_Hid_HintMissing"));
     }
 
 // ---------- 显示器（主屏 / 副屏） ----------
@@ -1214,6 +1542,9 @@ public partial class MainWindow : Window
         /// ⚠️ 用 ToString() 而不是 DisplayMemberPath ——
         ///    DisplayMemberPath 对**私有嵌套类**不生效（会显示成
         ///    "ScreenLink.Windows.MainWindow+DisplayChoice"）。
+        ///
+        /// ⚠️ 翻译之后这个字符串**只能上屏**：逻辑判断一律走 <see cref="Index"/> /
+        ///    <see cref="DeviceName"/>（见 <see cref="InitDisplayCombo"/> / <see cref="UpdateDisplayHint"/>）。
         /// </summary>
         public override string ToString() => Display;
     }
@@ -1225,14 +1556,17 @@ public partial class MainWindow : Window
     ///
     /// 只有**真的连着**的显示器才算数 —— 没插显示器的输出口
     /// 分辨率是 0×0，选了也是黑屏。
+    ///
+    /// ⚠️ 切换语言时要重跑一遍（<see cref="OnMainLanguageChanged"/>），
+    ///    所以这里用 <paramref name="preserveIndex"/> 保住当前选中的那块屏。
     /// </summary>
-    private void InitDisplayCombo()
+    private void InitDisplayCombo(int? preserveIndex = null)
     {
         if (DisplayCombo is null) return;
 
         var items = new List<DisplayChoice>
         {
-            new() { Index = -1, Display = "整个桌面（所有屏幕拼在一起）", Detail = "" },
+            new() { Index = -1, Display = Loc.Get("Main_Display_All"), Detail = "" },
         };
 
         try
@@ -1241,7 +1575,7 @@ public partial class MainWindow : Window
                          .Where(d => d.IsAttached && d.Width > 0 && d.Height > 0)
                          .OrderByDescending(d => d.IsPrimary))
             {
-                string kind = d.IsPrimary ? "主屏" : "副屏";
+                string kind = d.IsPrimary ? Loc.Get("Main_Display_Primary") : Loc.Get("Main_Display_Secondary");
                 items.Add(new DisplayChoice
                 {
                     Index = d.Index,
@@ -1253,7 +1587,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("枚举显示器失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_EnumDisplaysFailed", ex.Message));
         }
 
         _displayItems.Clear();
@@ -1262,8 +1596,14 @@ public partial class MainWindow : Window
         DisplayCombo.ItemsSource = items;
         // 显示文字走 DisplayChoice.ToString()（见那里的注释）
 
-        // 默认选第一块已连接的显示器（没有就整个桌面）
+        // 默认选第一块已连接的显示器（没有就整个桌面）；
+        // 重建时按序号保住用户原来选的那块屏
         int defaultIdx = items.Count > 1 ? 1 : 0;
+        if (preserveIndex is int want)
+        {
+            int found = items.FindIndex(i => i.Index == want);
+            if (found >= 0) defaultIdx = found;
+        }
         DisplayCombo.SelectedIndex = defaultIdx;
         UpdateDisplayHint();
     }
@@ -1277,14 +1617,14 @@ public partial class MainWindow : Window
 
         if (sel.Index < 0)
         {
-            SetText(DisplayHint, "所有屏幕拼成一张大图投过去。");
+            SetText(DisplayHint, Loc.Get("Main_DisplayHint_All"));
             return;
         }
 
         bool hasSecondary = _displayItems.Count > 2;   // 整个桌面 + 主屏 + 至少一块副屏
         SetText(DisplayHint, hasSecondary
-            ? $"{sel.Detail} · 选「副屏」就是把笔记本的第二块屏投到平板上。"
-            : $"{sel.Detail} · Windows 目前只接了一块屏，接上副显示器后这里会出现「副屏」选项。");
+            ? Loc.Get("Main_DisplayHint_Secondary", sel.Detail)
+            : Loc.Get("Main_DisplayHint_Single", sel.Detail));
     }
 
     private void OnDisplaySelected(object sender, SelectionChangedEventArgs e)
@@ -1292,7 +1632,7 @@ public partial class MainWindow : Window
         if (!_uiReady || DisplayCombo is null) return;
         UpdateDisplayHint();
         ApplyTargetToRunner();
-        SaveOptionsToDisk("投屏源", announce: false);
+        SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
     }
 
 // ---------- 画质预设 ----------
@@ -1303,22 +1643,36 @@ public partial class MainWindow : Window
     /// 大多数人不想调三个滑块 —— 给三档就够用了：
     /// 省电（省 CPU/带宽）、均衡（默认）、高清（画面优先）。
     /// 预设只是**批量设值**，三个滑块依然可以单独微调（微调后预设显示为"自定义"）。
+    ///
+    /// ⚠️ 只存**文案 key**，显示时才 <c>Loc.Get</c> —— 切换语言时下拉框要重建。
+    /// ⚠️ 下标必须稳定：<see cref="UpdatePresetSelection"/> / <see cref="OnPresetChanged"/>
+    ///    都是按**下标**匹配的（最后一项永远是「自定义」）。
     /// </summary>
-    private sealed record QualityPreset(string Label, int Fps, int Mbps, int MaxW, int MaxH, string Hint);
+    private sealed record QualityPreset(string LabelKey, string HintKey, int Fps, int Mbps, int MaxW, int MaxH);
 
     private static readonly QualityPreset[] QualityPresets =
     {
-        new("省电", 15, 3, 1280, 720, "弱网/集显，省电优先"),
-        new("均衡", 30, 6, 1920, 1080, "日常使用，推荐"),
-        new("高清", 60, 20, 3840, 2160, "画面优先，吃 CPU 和带宽"),
-        new("自定义", 0, 0, 0, 0, "自己调下面的滑块"),
+        new("Main_Preset_PowerSave_Name", "Main_Preset_PowerSave_Hint", 15, 3, 1280, 720),
+        new("Main_Preset_Balanced_Name", "Main_Preset_Balanced_Hint", 30, 6, 1920, 1080),
+        new("Main_Preset_High_Name", "Main_Preset_High_Hint", 60, 20, 3840, 2160),
+        new("Main_Preset_Custom_Name", "Main_Preset_Custom_Hint", 0, 0, 0, 0),
     };
 
     private void InitPresetCombo()
     {
-        PresetCombo.ItemsSource = QualityPresets.Select(p => p.Label).ToList();
+        PresetCombo.ItemsSource = QualityPresets.Select(p => Loc.Get(p.LabelKey)).ToList();
         PresetCombo.SelectedIndex = 1;   // 默认"均衡"
         UpdatePresetHint();
+    }
+
+    /// <summary>切换语言后重建预设下拉框（保住当前下标）。</summary>
+    private void RebuildPresetCombo()
+    {
+        if (PresetCombo is null) return;
+        int idx = PresetCombo.SelectedIndex;
+        PresetCombo.ItemsSource = null;
+        PresetCombo.ItemsSource = QualityPresets.Select(p => Loc.Get(p.LabelKey)).ToList();
+        PresetCombo.SelectedIndex = (idx >= 0 && idx < QualityPresets.Length) ? idx : QualityPresets.Length - 1;
     }
 
     /// <summary>根据当前滑块值判断落在哪个预设上（匹配不上就是"自定义"）。</summary>
@@ -1348,7 +1702,7 @@ public partial class MainWindow : Window
         int i = PresetCombo.SelectedIndex;
         if (i >= 0 && i < QualityPresets.Length)
         {
-            SetText(PresetHint, QualityPresets[i].Hint);
+            SetText(PresetHint, Loc.Get(QualityPresets[i].HintKey));
         }
     }
 
@@ -1381,8 +1735,8 @@ public partial class MainWindow : Window
 
         // 手动改了参数，预设就变成"自定义"了
         UpdatePresetSelection();
-        ScheduleSave("画质预设");
-        AppendLog($"画质预设：{p.Label}（{p.Fps} fps / {p.Mbps} Mbps）");
+        ScheduleSave(Loc.Get("Main_What_Preset"));
+        AppendLog(Loc.Get("Main_Log_PresetApplied", Loc.Get(p.LabelKey), p.Fps, p.Mbps));
     }
     /// <summary>把分辨率上限下拉框切到指定档位（找不到就加一条自定义项）。</summary>
     private void SelectMaxRes(int w, int h)
@@ -1395,9 +1749,9 @@ public partial class MainWindow : Window
                 return;
             }
         }
-        string label = w <= 0 ? "不限制（按源分辨率）" : $"{w} × {h}（自定义）";
-        MaxResCombo.Items.Add(label);
-        _maxResItems.Add((label, w, h));
+        var custom = new MaxResItem("", w, h, isCustom: true);
+        MaxResCombo.Items.Add(custom.Label);
+        _maxResItems.Add(custom);
         MaxResCombo.SelectedIndex = _maxResItems.Count - 1;
     }
 
@@ -1418,7 +1772,7 @@ public partial class MainWindow : Window
         _sourceTouched = true;
         UpdateSourceHint();
         ApplyTargetToRunner();
-        SaveOptionsToDisk("采集源", announce: false);
+        SaveOptionsToDisk(Loc.Get("Main_What_Source"), announce: false);
     }
 
     /// <summary>把界面上的采集源设置同步到正在运行的会话。</summary>
@@ -1430,7 +1784,7 @@ public partial class MainWindow : Window
         if (target is null) return;
 
         _runner.Target = target;
-        AppendLog($"采集源已切换: {target.Title}");
+        AppendLog(Loc.Get("Main_Log_SourceSwitched", target.Title));
     }
 
     private void UpdateSourceHint()
@@ -1466,20 +1820,19 @@ public partial class MainWindow : Window
         var device = SelectedDevice;
         if (device is null) return;
 
-        DeviceText.Text = device.DisplayName;
-        AdbText.Text = device.Detail;
+        SetDeviceTexts(device);
 
         if (_runner is not null)
         {
             _runner.Serial = device.Serial;
-            AppendLog($"切换到平板: {device.DisplayName}（{device.Serial}）");
+            AppendLog(Loc.Get("Main_Log_DeviceSwitched", device.DisplayName, device.Serial));
         }
     }
 
     private void OnFpsChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (FpsText is not null) UpdateFpsText();
-        if (_uiReady) { UpdatePresetSelection(); ScheduleSave("帧率"); }
+        if (_uiReady) { UpdatePresetSelection(); ScheduleSave(Loc.Get("Main_What_Fps")); }
     }
 
     private void UpdateFpsText()
@@ -1496,7 +1849,7 @@ public partial class MainWindow : Window
     private void OnBitrateChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (BitrateText is not null) UpdateBitrateText();
-        if (_uiReady) { UpdatePresetSelection(); ScheduleSave("码率"); }
+        if (_uiReady) { UpdatePresetSelection(); ScheduleSave(Loc.Get("Main_What_Bitrate")); }
     }
 
     private void UpdateBitrateText()
@@ -1515,7 +1868,7 @@ public partial class MainWindow : Window
         if (!_uiReady) return;
         if (_runner is not null) _runner.TouchReturn = TouchCheck.IsChecked == true;
         UpdateOverviewUi();
-        SaveOptionsToDisk("触摸回传", announce: false);
+        SaveOptionsToDisk(Loc.Get("Main_What_Touch"), announce: false);
     }
 
     // ---------- 分辨率上限 ----------
@@ -1528,17 +1881,47 @@ public partial class MainWindow : Window
     ///    所以 1080p 的源设成 2560 也还是 1080p 的内容。
     ///    想让 1080p 在平板上不糊，用平板端的「1:1」显示（1 像素对 1 像素）。
     /// </summary>
-    private static readonly (string Label, int W, int H)[] MaxResOptions =
+    private static readonly (string LabelKey, int W, int H)[] MaxResOptions =
     {
-        ("1280 × 720（720p）", 1280, 720),
-        ("1920 × 1080（1080p）", 1920, 1080),
-        ("2560 × 1440（2K）", 2560, 1440),
-        ("3840 × 2160（4K）", 3840, 2160),
-        ("不限制（按源分辨率）", 0, 0),
+        ("Main_MaxRes_720p", 1280, 720),
+        ("Main_MaxRes_1080p", 1920, 1080),
+        ("Main_MaxRes_1440p", 2560, 1440),
+        ("Main_MaxRes_4K", 3840, 2160),
+        ("Main_MaxRes_Unlimited", 0, 0),
     };
 
+    /// <summary>
+    /// 分辨率上限下拉框里的每一项。
+    ///
+    /// ⚠️ <see cref="MaxResCombo"/> 的项和 <see cref="_maxResItems"/> **按下标并行** ——
+    ///    取值一律走 <see cref="SelectedMaxWidth"/> / <see cref="SelectedMaxHeight"/>，
+    ///    增删必须两边同步。
+    /// ⚠️ 只存 key（自定义项存宽高），<see cref="Label"/> 每次按当前语言现算 ——
+    ///    这样切换语言时只要重建下拉框就行。
+    /// </summary>
+    private sealed class MaxResItem
+    {
+        public MaxResItem(string labelKey, int w, int h, bool isCustom = false)
+        {
+            LabelKey = labelKey;
+            W = w;
+            H = h;
+            IsCustom = isCustom;
+        }
+
+        public string LabelKey { get; }
+        public int W { get; }
+        public int H { get; }
+        public bool IsCustom { get; }
+
+        /// <summary>⚠️ 只用于上屏，逻辑判断一律用 <see cref="W"/> / <see cref="H"/>。</summary>
+        public string Label => IsCustom
+            ? (W <= 0 ? Loc.Get("Main_MaxRes_Unlimited") : Loc.Get("Main_MaxRes_Custom", W, H))
+            : Loc.Get(LabelKey);
+    }
+
     /// <summary>分辨率上限下拉框里的每一项（和 <see cref="MaxResOptions"/> 一一对应）。</summary>
-    private readonly List<(string Label, int W, int H)> _maxResItems = new();
+    private readonly List<MaxResItem> _maxResItems = new();
 
     /// <summary>填充分辨率上限下拉框。</summary>
     private void InitMaxResCombo()
@@ -1564,12 +1947,23 @@ public partial class MainWindow : Window
         for (int i = 0; i < MaxResOptions.Length; i++)
         {
             var opt = MaxResOptions[i];
-            MaxResCombo.Items.Add(opt.Label);
-            _maxResItems.Add(opt);
+            var item = new MaxResItem(opt.LabelKey, opt.W, opt.H);
+            MaxResCombo.Items.Add(item.Label);
+            _maxResItems.Add(item);
             if (opt.W == curW && opt.H == curH) index = i;
         }
         MaxResCombo.SelectedIndex = index;
         UpdateMaxResHint();
+    }
+
+    /// <summary>切换语言后重建分辨率上限下拉框（保住当前下标 —— 下标必须和 _maxResItems 对齐）。</summary>
+    private void RebuildMaxResCombo()
+    {
+        if (MaxResCombo is null) return;
+        int idx = MaxResCombo.SelectedIndex;
+        MaxResCombo.Items.Clear();
+        foreach (var item in _maxResItems) MaxResCombo.Items.Add(item.Label);
+        MaxResCombo.SelectedIndex = (idx >= 0 && idx < _maxResItems.Count) ? idx : 0;
     }
 
     /// <summary>分辨率上限变了 → 更新运行中的会话。</summary>
@@ -1580,7 +1974,7 @@ public partial class MainWindow : Window
 
         var opt = MaxResCombo.SelectedIndex < _maxResItems.Count
             ? _maxResItems[MaxResCombo.SelectedIndex]
-            : (Label: "", W: 2560, H: 1440);
+            : new MaxResItem("Main_MaxRes_1440p", 2560, 1440);
         if (_runner is not null)
         {
             _runner.MaxWidth = opt.W;
@@ -1588,9 +1982,9 @@ public partial class MainWindow : Window
         }
         UpdateMaxResHint();
         AppendLog(opt.W == 0
-            ? "分辨率上限：不限制（按源分辨率）"
-            : $"分辨率上限：{opt.W}×{opt.H}");
-        ScheduleSave("分辨率上限");
+            ? Loc.Get("Main_Log_MaxResUnlimited")
+            : Loc.Get("Main_Log_MaxRes", opt.W, opt.H));
+        ScheduleSave(Loc.Get("Main_What_MaxRes"));
     }
 
     /// <summary>在控件旁边说明这个上限到底意味着什么（免得误解成"能变清晰"）。</summary>
@@ -1601,8 +1995,8 @@ public partial class MainWindow : Window
 
         var opt = _maxResItems[MaxResCombo.SelectedIndex];
         MaxResHint.Text = opt.W == 0
-            ? "按源桌面的原始分辨率推流"
-            : "超过这个尺寸的源会被缩小（等比，不裁剪）";
+            ? Loc.Get("Main_MaxResHint_Unlimited")
+            : Loc.Get("Main_MaxResHint_Limited");
     }
 
     /// <summary>当前选中的分辨率上限宽度（0 = 不限）。</summary>
@@ -1628,37 +2022,63 @@ public partial class MainWindow : Window
     ///    下拉框一旦被重复填充（Add 两次），下标就和数组错位了，
     ///    存进配置的就是错的值（实测存进去过 "hardware"）。
     ///    直接取 SelectedItem 就不会错。
+    ///
+    /// ⚠️ 只存**文案 key** —— <see cref="ToString"/> 每次按当前语言现算。
+    ///    逻辑判断一律走 <see cref="Value"/>，绝不能拿显示文字去比对。
     /// </summary>
     private sealed class ComboItem
     {
-        public ComboItem(string label, string value) { Label = label; Value = value; }
-        public string Label { get; }
+        public ComboItem(string labelKey, string value) { LabelKey = labelKey; Value = value; }
+        public string LabelKey { get; }
         public string Value { get; }
-        public override string ToString() => Label;
+        public override string ToString() => Loc.Get(LabelKey);
     }
 
     /// <summary>编码器选项。</summary>
     private static readonly ComboItem[] EncoderOptions =
     {
-        new("微软软件编码器", "software"),
-        new("硬件编码器（优先）", "hardware"),
+        new("Main_Encoder_Software", "software"),
+        new("Main_Encoder_Hardware", "hardware"),
     };
 
     /// <summary>码率控制方式选项。</summary>
     private static readonly ComboItem[] RateControlOptions =
     {
-        new("ICQ 质量优先", "icq"),
-        new("CBR 恒定码率", "cbr"),
-        new("VBR 可变码率", "vbr"),
+        new("Main_RateControl_Icq", "icq"),
+        new("Main_RateControl_Cbr", "cbr"),
+        new("Main_RateControl_Vbr", "vbr"),
     };
 
     /// <summary>链路模式选项。</summary>
     private static readonly ComboItem[] LinkModeOptions =
     {
-        new("自动（插着 USB 走 USB，否则走 WiFi）", "auto"),
-        new("只用 USB 线", "usb"),
-        new("只用 WiFi / 局域网", "wifi"),
+        new("Main_Link_Auto", "auto"),
+        new("Main_Link_Usb", "usb"),
+        new("Main_Link_Wifi", "wifi"),
     };
+
+    /// <summary>
+    /// 用 <paramref name="options"/> 重建下拉框，并按 <see cref="ComboItem.Value"/> 保住选中项。
+    /// （切换语言时用 —— 标签不是绑定，不会自己刷新。）
+    /// </summary>
+    private static void RebuildComboItems(System.Windows.Controls.ComboBox? combo, ComboItem[] options)
+    {
+        if (combo is null) return;
+
+        string value = (combo.SelectedItem as ComboItem)?.Value ?? "";
+        combo.Items.Clear();
+        foreach (var item in options) combo.Items.Add(item);
+
+        int idx = 0;
+        if (value.Length > 0)
+        {
+            for (int i = 0; i < options.Length; i++)
+            {
+                if (options[i].Value == value) { idx = i; break; }
+            }
+        }
+        combo.SelectedIndex = idx;
+    }
 
     /// <summary>填链路模式下拉框。</summary>
     private void InitLinkModeCombo()
@@ -1687,9 +2107,9 @@ public partial class MainWindow : Window
 
         LinkModeHint.Text = mode switch
         {
-            "usb" => "只用 USB：平板必须插在这台机器上，WiFi 不参与。带宽稳定、延迟最低（USB 2.0 也够 1080p）。",
-            "wifi" => "只用 WiFi：平板上**不需要** USB 调试，只要和这台机器在同一个局域网。路由器开了「客户端隔离」时需要在下面手填平板 IP。",
-            _ => "自动：插着 USB 就用 USB（延迟最低）；拔掉线后自动切到 WiFi，画面不会断。",
+            "usb" => Loc.Get("Main_LinkHint_Usb"),
+            "wifi" => Loc.Get("Main_LinkHint_Wifi"),
+            _ => Loc.Get("Main_LinkHint_Auto"),
         };
 
         UpdateOverviewUi();
@@ -1712,9 +2132,9 @@ public partial class MainWindow : Window
             if (port <= 0) port = 5000;
 
             LocalIpHint.Text = ips.Count == 0
-                ? "本机没有局域网地址（WiFi/网线没连？）—— 平板端无法手动连接。"
-                : $"平板端「手动连接」填：{string.Join(" 或 ", ips)}（端口 {port}）。" +
-                  $"Windows 已在该端口等待平板连入。";
+                ? Loc.Get("Main_LocalIp_None")
+                : Loc.Get("Main_LocalIp_Hint",
+                    string.Join(Loc.Get("Main_LocalIp_Or"), ips), port);
         }
         catch
         {
@@ -1725,13 +2145,13 @@ public partial class MainWindow : Window
     private void OnLinkModeChanged(object sender, SelectionChangedEventArgs e)    {
         if (!_uiReady) { UpdateLinkModeUi(); return; }
         UpdateLinkModeUi();
-        ScheduleSave("连接方式");
+        ScheduleSave(Loc.Get("Main_What_LinkMode"));
     }
 
     private void OnWifiHostChanged(object sender, RoutedEventArgs e)
     {
         if (!_uiReady) return;
-        ScheduleSave("平板地址");
+        ScheduleSave(Loc.Get("Main_What_WifiHost"));
         _ = VerifyWifiHostAsync();
     }
 
@@ -1740,10 +2160,9 @@ public partial class MainWindow : Window
     {
         if (WifiDetectButton is null) return;
 
-        string what = "正在发现平板…";
         WifiDetectButton.IsEnabled = false;
-        WifiDetectButton.Content = "查找中…";
-        if (WifiHint is not null) WifiHint.Text = what;
+        WifiDetectButton.Content = Loc.Get("Main_Btn_Searching");
+        SetWifiHint("Main_Wifi_Discovering");
 
         try
         {
@@ -1755,27 +2174,25 @@ public partial class MainWindow : Window
 
             if (found is null)
             {
-                if (WifiHint is not null)
-                    WifiHint.Text = "没找到平板。确认平板上屏幕开着、和这台机器连的是同一个 WiFi，" +
-                                    "或者直接在地址框里填平板上的 IP。";
+                SetWifiHint("Main_Wifi_NotFound");
             }
             else
             {
                 if (WifiHostBox is not null) WifiHostBox.Text = found.Address;
-                if (WifiHint is not null)
-                    WifiHint.Text = $"找到 {found.Name}（{found.Address}）—— 已填入地址。";
-                AppendLog($"WiFi 发现平板: {found.Name}（{found.Address}:{(found.Port > 0 ? found.Port : 5000)}）");
-                ScheduleSave("平板地址");
+                SetWifiHint("Main_Wifi_Found", found.Name, found.Address);
+                AppendLog(Loc.Get("Main_Log_WifiFound", found.Name, found.Address,
+                    found.Port > 0 ? found.Port : 5000));
+                ScheduleSave(Loc.Get("Main_What_WifiHost"));
             }
         }
         catch (Exception ex)
         {
-            if (WifiHint is not null) WifiHint.Text = "发现失败: " + ex.Message;
+            SetWifiHint("Main_Wifi_DiscoverFailed", ex.Message);
         }
         finally
         {
             WifiDetectButton.IsEnabled = true;
-            WifiDetectButton.Content = "自动发现";
+            WifiDetectButton.Content = Loc.Get("Main_Btn_AutoDiscover");
         }
     }
 
@@ -1787,20 +2204,17 @@ public partial class MainWindow : Window
         string host = (WifiHostBox.Text ?? "").Trim();
         if (host.Length == 0)
         {
-            WifiHint.Text = "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）。";
+            SetWifiHint("Main_Wifi_EmptyHint");
             return;
         }
 
         var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
         int port = options.WifiPort > 0 ? options.WifiPort : 5000;
 
-        WifiHint.Text = $"正在测试 {host}:{port} …";
+        SetWifiHint("Main_Wifi_Testing", host, port);
         bool ok = await ScreenLink.Windows.Core.Transport.LanDiscovery.ProbeTcpAsync(host, port, 1500);
 
-        WifiHint.Text = ok
-            ? $"{host}:{port} 可以连通 ✓"
-            : $"{host}:{port} 连不上。确认平板上 ScreenLink 正在运行（端口 {port}），" +
-              "并且这台机器和平板在同一个网段。";
+        SetWifiHint(ok ? "Main_Wifi_Reachable" : "Main_Wifi_Unreachable", host, port, port);
     }
 
     /// <summary>填编码器相关的下拉框。</summary>
@@ -1832,17 +2246,15 @@ public partial class MainWindow : Window
 
         bool hardware = (EncoderCombo.SelectedItem as ComboItem)?.Value == "hardware";
         EncoderHint.Text = hardware
-            ? "硬件编码器支持 ICodecAPI：码率控制、QP、GOP 都能真正生效（画质更好）。没有硬件编码器时会自动退回软件。"
-            : "微软软件编码器不支持 ICodecAPI —— 码率控制/QP/GOP 设了也没用，实际码率由画面内容决定。";
+            ? Loc.Get("Main_EncoderHint_Hardware")
+            : Loc.Get("Main_EncoderHint_Software");
 
         // ⚠️ 选了硬件但**实际用的是软件**时，必须说出来 ——
         //    硬件编码器初始化失败会静默退回软件，用户只看"编码器"名字
         //    根本发现不了自己选的硬件没生效（码率/QP/GOP 全都成了摆设）。
         if (hardware && _lastEncoderWasSoftware && _lastEncoderName.Length > 0)
         {
-            EncoderHint.Text =
-                $"⚠ 你选了硬件编码，但本机硬件编码器用不了（已退回软件：{_lastEncoderName}）。" +
-                "硬件编码器的码率控制/QP/GOP 只有在硬件编码器真正生效时才有意义。";
+            EncoderHint.Text = Loc.Get("Main_EncoderHint_Fallback", _lastEncoderName);
         }
 
         UpdateOverviewUi();
@@ -1857,21 +2269,23 @@ public partial class MainWindow : Window
     {
         _lastEncoderName = name;
         _lastEncoderWasSoftware = !isHardware;
-        return isHardware ? $"{name}（硬件）" : $"{name}（软件）";
+        return isHardware
+            ? Loc.Get("Main_EncoderName_Hardware", name)
+            : Loc.Get("Main_EncoderName_Software", name);
     }
 
     private void OnEncoderChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_uiReady) return;
         UpdateEncoderHint();
-        ScheduleSave("编码器");
+        ScheduleSave(Loc.Get("Main_What_Encoder"));
     }
 
     private void OnRateControlChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_uiReady) return;
         UpdateOverviewUi();
-        ScheduleSave("码率控制方式");
+        ScheduleSave(Loc.Get("Main_What_RateControl"));
     }
 
     /// <summary>平板端改了触摸回传开关，同步更新 Windows 端界面（以平板端为准）。</summary>
@@ -1882,7 +2296,7 @@ public partial class MainWindow : Window
             if (TouchCheck.IsChecked != enabled)
             {
                 TouchCheck.IsChecked = enabled;
-                AppendLog(enabled ? "平板端已开启触摸回传" : "平板端已关闭触摸回传");
+                AppendLog(enabled ? Loc.Get("Main_Log_TouchOn") : Loc.Get("Main_Log_TouchOff"));
             }
         });
     }
@@ -1896,7 +2310,7 @@ public partial class MainWindow : Window
     {
         if (_runner is not null || _adb is null)
         {
-            if (_adb is null) AppendLog("错误: 未找到 adb.exe，无法建立 USB 隧道。");
+            if (_adb is null) AppendLog(Loc.Get("Main_Log_NoAdbTunnel"));
             return;
         }
 
@@ -1928,8 +2342,8 @@ public partial class MainWindow : Window
         _runner.StatsReceived += OnStats;
         _runner.TouchReturnChanged += OnTouchReturnChangedFromTablet;
 
-        ToggleButton.Content = "停止自动连接";
-        StatusText.Text = "等待设备…";
+        SetToggleTexts("Main_Btn_StopAuto", null);
+        SetStatusText("Main_Status_WaitingDevice");
         _runner.Start();
     }
 
@@ -1944,8 +2358,8 @@ public partial class MainWindow : Window
         await runner.StopAsync();
         await runner.DisposeAsync();
 
-        ToggleButton.Content = "开始自动连接";
-        StatusText.Text = "未连接";
+        SetToggleTexts("Main_Btn_StartAuto", null);
+        SetStatusText("Main_Status_NotConnected");
         SessionText.Text = "—";
     }
 
@@ -1959,20 +2373,19 @@ public partial class MainWindow : Window
         // ─────────────────────────────────────────────────────────────
         if (!ServiceInstaller.IsInstalled())
         {
-            AppendLog("服务还没安装，先安装服务");
+            AppendLog(Loc.Get("Main_Log_ServiceNotInstalled"));
             ShowServiceSetup();
             return;
         }
 
         if (!ServiceRunning())
         {
-            AppendLog("服务已安装但没在运行 —— 请在托盘图标右键 →「启动服务」");
+            AppendLog(Loc.Get("Main_Log_ServiceInstalledNotRunning"));
             RefreshServiceDependentUi();
             return;
         }
 
-        AppendLog("投屏由后台服务负责，本窗口只当控制面板。\n" +
-                  "要改连接方式 / 画质，直接在本窗口改（服务每 10 秒重读配置）。");
+        AppendLog(Loc.Get("Main_Log_ServicePanelHint"));
         RefreshServiceDependentUi();
     }
 
@@ -1990,7 +2403,7 @@ public partial class MainWindow : Window
         {
             if (WindowList.SelectedItem is not WindowItem item)
             {
-                AppendLog("请先选择一个窗口。");
+                AppendLog(Loc.Get("Main_Log_PickWindow"));
                 return null;
             }
             WindowInfo info = item.Info;
@@ -2011,7 +2424,7 @@ public partial class MainWindow : Window
             !int.TryParse(RegionW.Text, out int w) || !int.TryParse(RegionH.Text, out int h) ||
             w <= 0 || h <= 0)
         {
-            AppendLog("自定义区域参数无效。");
+            AppendLog(Loc.Get("Main_Log_BadRegion"));
             return null;
         }
 
@@ -2022,7 +2435,7 @@ public partial class MainWindow : Window
             Y = y,
             Width = w,
             Height = h,
-            Title = $"区域 {x},{y} {w}×{h}",
+            Title = Loc.Get("Main_Target_Region", x, y, w, h),
         };
     }
 
@@ -2033,18 +2446,18 @@ public partial class MainWindow : Window
             bool connected = state == ScreenLink.Windows.Core.Transport.LinkState.Connected;
             bool connecting = state == ScreenLink.Windows.Core.Transport.LinkState.Connecting;
 
-            string text = state switch
+            string key = state switch
             {
-                ScreenLink.Windows.Core.Transport.LinkState.Connected => "已连接",
-                ScreenLink.Windows.Core.Transport.LinkState.Connecting => "连接中…",
-                _ => "等待设备…",
+                ScreenLink.Windows.Core.Transport.LinkState.Connected => "Main_Status_Connected",
+                ScreenLink.Windows.Core.Transport.LinkState.Connecting => "Main_Status_Connecting",
+                _ => "Main_Status_WaitingDevice",
             };
-            StatusText.Text = text;
+            SetStatusText(key);
             StatusText.Foreground = connected
                 ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x5A, 0xD1, 0x7E))
                 : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7F, 0xB2, 0xF0));
 
-            SetStatusPill(text, connected ? StatusKind.Ok : connecting ? StatusKind.Busy : StatusKind.Idle);
+            SetStatusPill(key, connected ? StatusKind.Ok : connecting ? StatusKind.Busy : StatusKind.Idle);
         });
     }
 
@@ -2052,16 +2465,33 @@ public partial class MainWindow : Window
     private enum StatusKind { Idle, Busy, Ok, Service }
 
     /// <summary>
-    /// 设置顶栏状态胶囊的文字和颜色 —— 一眼就要能看出"现在是什么状态"。
+    /// 状态胶囊当前的文案 key + 颜色（切换语言时靠它重新上屏）。
     /// </summary>
-    private void SetStatusPill(string text, StatusKind kind)
+    private string _pillKey = "Main_Status_NotConnected";
+    private StatusKind _pillKind = StatusKind.Idle;
+
+    /// <summary>
+    /// 设置顶栏状态胶囊的文字和颜色 —— 一眼就要能看出"现在是什么状态"。
+    ///
+    /// ⚠️ 参数是**文案 key**（不是已经翻译好的字符串），这样切换语言时
+    ///    <see cref="ApplyStatusPill"/> 能按新语言重新上屏。
+    /// </summary>
+    private void SetStatusPill(string key, StatusKind kind)
+    {
+        _pillKey = key;
+        _pillKind = kind;
+        ApplyStatusPill();
+    }
+
+    /// <summary>按 <see cref="_pillKey"/> / <see cref="_pillKind"/> 上屏。</summary>
+    private void ApplyStatusPill()
     {
         if (StatusPill is null || StatusDot is null || StatusPillText is null) return;
 
-        StatusPillText.Text = text;
+        StatusPillText.Text = Loc.Get(_pillKey);
 
         (int bgR, int bgG, int bgB, int bdR, int bdG, int bdB,
-         int dotR, int dotG, int dotB, int fgR, int fgG, int fgB) = kind switch
+         int dotR, int dotG, int dotB, int fgR, int fgG, int fgB) = _pillKind switch
         {
             StatusKind.Ok => (0x14, 0x2A, 0x1E, 0x2C, 0x5A, 0x3C, 0x5A, 0xD1, 0x7E, 0x8B, 0xE6, 0xA8),
             StatusKind.Busy => (0x14, 0x22, 0x33, 0x2A, 0x44, 0x63, 0x7F, 0xB2, 0xF0, 0xA8, 0xCB, 0xF5),
@@ -2095,7 +2525,7 @@ public partial class MainWindow : Window
                 {
                     PeerNameText.Text = name;
                     if (!name.Equals(DeviceText.Text, StringComparison.Ordinal))
-                        DeviceText.Text = name;
+                        SetDeviceTextLiteral(name);
                 }
             }
         });
@@ -2110,11 +2540,11 @@ public partial class MainWindow : Window
         {
             if (string.IsNullOrEmpty(LogText.Text)) return;
             System.Windows.Clipboard.SetText(LogText.Text);
-            AppendLog("日志已复制到剪贴板");
+            AppendLog(Loc.Get("Main_Log_Copied"));
         }
         catch (Exception ex)
         {
-            AppendLog("复制日志失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_CopyFailed", ex.Message));
         }
     }
 
@@ -2145,7 +2575,7 @@ public partial class MainWindow : Window
     //
     // 翻页怎么做：给每页套一个 **RotateTransform3D（绕 Y 轴）**，
     // 配合 RenderTransformOrigin="0,0.5"（支点在左边缘中间 = 书脊）。
-    // 绕 Y 轴转 = 纸面在竖直方向上侧过去，正��像翻一页纸；
+    // 绕 Y 轴转 = 纸面在竖直方向上侧过去，正好像翻一页纸；
     // 绕 Z 轴（普通 RotateTransform）只会像转门。
     //
     // WPF 的 2D 元素可以直接用 3D 变换渲染（Transform3DGroup 里放
@@ -2157,9 +2587,9 @@ public partial class MainWindow : Window
     //    放错位置会抛 InvalidOperationException —— 启动即崩。
     //    只放 RotateTransform3D 就好，透视是自动的。
     //
-    private static readonly string[] BookPageTitles =
+    private static readonly string[] BookPageTitleKeys =
     {
-        "当前配置", "连接方式", "采集源", "画质", "更多设置",
+        "Main_Page_Overview", "Main_Page_Link", "Main_Page_Source", "Main_Page_Quality", "Main_Page_More",
     };
 
     /// <summary>当前停在第几页（0 = 当前配置总览）。</summary>
@@ -2217,15 +2647,24 @@ public partial class MainWindow : Window
             _bookTilts[i] = tilt;
         }
 
-        // 页签
+        BuildBookTabs();
+    }
+
+    /// <summary>
+    /// 建页签（书底部的页码条）。
+    ///
+    /// 单独拆出来是因为切换语言时要重建一遍（按钮不是绑定，不会自己刷新）。
+    /// </summary>
+    private void BuildBookTabs()
+    {
         if (BookTabBar is null) return;
         BookTabBar.Children.Clear();
-        for (int i = 0; i < BookPageTitles.Length; i++)
+        for (int i = 0; i < BookPageTitleKeys.Length; i++)
         {
             int index = i;
             var btn = new System.Windows.Controls.Button
             {
-                Content = BookPageTitles[i],
+                Content = Loc.Get(BookPageTitleKeys[i]),
                 Margin = new Thickness(0, 0, 6, 0),
                 Padding = new Thickness(11, 5, 11, 5),
                 FontSize = 11.5,
@@ -2234,13 +2673,14 @@ public partial class MainWindow : Window
             btn.Click += (_, _) => FlipToBookPage(index);
             BookTabBar.Children.Add(btn);
         }
+        UpdateBookTabHighlight();
     }
 
     /// <summary>翻到指定页（带动画）。</summary>
     private void FlipToBookPage(int index)
     {
         if (_bookAnimating) return;
-        if (index < 0 || index >= BookPageTitles.Length) return;
+        if (index < 0 || index >= BookPageTitleKeys.Length) return;
 
         var target = BookPageElement(index);
         if (target is null) return;
@@ -2427,8 +2867,8 @@ public partial class MainWindow : Window
         // 顶栏按钮也跟着变：总览页显示「设置」，设置页显示「返回概览」
         if (SettingsToggle is null) return;
         bool onOverview = _bookPage == 0;
-        SettingsToggle.Content = onOverview ? "设置" : "返回概览";
-        SettingsToggle.ToolTip = onOverview ? "翻到「设置」页" : "回到「当前配置」总览";
+        SettingsToggle.Content = Loc.Get(onOverview ? "Main_Btn_Settings" : "Main_Btn_BackToOverview");
+        SettingsToggle.ToolTip = Loc.Get(onOverview ? "Main_Tip_Settings" : "Main_Tip_BackToOverview");
     }
 
     /// <summary>顶栏「设置」按钮：在"当前配置"和"设置"之间来回翻。</summary>
@@ -2462,7 +2902,7 @@ public partial class MainWindow : Window
 
     /// <summary>页码条：下一页。</summary>
     private void OnBookNext(object sender, RoutedEventArgs e) =>
-        FlipToBookPage(Math.Min(BookPageTitles.Length - 1, _bookPage + 1));
+        FlipToBookPage(Math.Min(BookPageTitleKeys.Length - 1, _bookPage + 1));
 
     // ------------------------------------------------------------------
     // 当前配置总览（第 1 页）
@@ -2477,23 +2917,23 @@ public partial class MainWindow : Window
         if (OvSource is null) return;
 
         // ---- 投的是什么 ----
-        string source = "整个桌面";
-        string sourceDetail = "所有显示器拼成一张大图";
+        string source = Loc.Get("Main_OvSource_WholeScreen");
+        string sourceDetail = Loc.Get("Main_OvSource_WholeScreenDetail");
         if (RbWindow.IsChecked == true)
         {
             var w = WindowList.SelectedItem as WindowItem;
-            source = w is null ? "某个窗口" : $"窗口 · {w.Info.Title}";
-            sourceDetail = w is null ? "（还没选具体窗口）" : $"{w.Info.ProcessName} · {w.Info.Width}×{w.Info.Height}";
+            source = w is null ? Loc.Get("Main_OvSource_Window") : Loc.Get("Main_OvSource_WindowNamed", w.Info.Title);
+            sourceDetail = w is null ? Loc.Get("Main_OvSource_WindowNone") : $"{w.Info.ProcessName} · {w.Info.Width}×{w.Info.Height}";
         }
         else if (RbRegion.IsChecked == true)
         {
-            source = "自定义区域";
-            sourceDetail = $"{RegionW.Text} × {RegionH.Text}（起点 {RegionX.Text}, {RegionY.Text}）";
+            source = Loc.Get("Main_OvSource_Region");
+            sourceDetail = Loc.Get("Main_OvSource_RegionDetail", RegionW.Text, RegionH.Text, RegionX.Text, RegionY.Text);
         }
         else if (RbDisplay.IsChecked == true)
         {
             var d = DisplayCombo.SelectedItem as DisplayChoice;
-            source = d is null ? "某块显示器" : d.Display;
+            source = d is null ? Loc.Get("Main_OvSource_Display") : d.Display;
             sourceDetail = d is null ? "" : d.Detail;
         }
         SetText(OvSource, source);
@@ -2501,12 +2941,12 @@ public partial class MainWindow : Window
 
         // ---- 四个关键数字 ----
         int mw = SelectedMaxWidth(), mh = SelectedMaxHeight();
-        SetText(OvMaxRes, (mw <= 0 || mh <= 0) ? "不限制" : $"{mw} × {mh}");
+        SetText(OvMaxRes, (mw <= 0 || mh <= 0) ? Loc.Get("Main_Ov_Unlimited") : $"{mw} × {mh}");
         SetText(OvFps, FpsText?.Text ?? "—");
         SetText(OvBitrate, BitrateText?.Text ?? "—");
 
         var encItem = EncoderCombo.SelectedItem as ComboItem;
-        SetText(OvEncoder, encItem?.Label ?? "—");
+        SetText(OvEncoder, encItem is null ? "—" : Loc.Get(encItem.LabelKey));
 
         // ---- 明细 ----
         var linkItem = LinkModeCombo.SelectedItem as ComboItem;
@@ -2515,16 +2955,18 @@ public partial class MainWindow : Window
         SetText(OvPreset, PresetCombo.SelectedItem as string ?? "—");
 
         var rcItem = RateControlCombo.SelectedItem as ComboItem;
-        SetText(OvRateControl, rcItem?.Label ?? "—");
+        SetText(OvRateControl, rcItem is null ? "—" : Loc.Get(rcItem.LabelKey));
 
-        SetText(OvTouch, TouchCheck.IsChecked == true ? "开（平板可点 Windows）" : "关（只能看）");
+        SetText(OvTouch, TouchCheck.IsChecked == true
+            ? Loc.Get("Main_OvTouch_On")
+            : Loc.Get("Main_OvTouch_Off"));
 
         string host = (WifiHostBox.Text ?? "").Trim();
-        SetText(OvWifiHost, host.Length == 0 ? "自动发现" : host);
+        SetText(OvWifiHost, host.Length == 0 ? Loc.Get("Main_Ov_AutoDiscover") : host);
 
-        // 物理屏模式：下拉框选中项（"不接管"就显示不接管）
-        var dm = DisplayModeCombo.SelectedItem as string;
-        SetText(OvDisplayMode, string.IsNullOrEmpty(dm) || dm == NoDisplayModeLabel ? "不接管（跟随系统）" : dm);
+        // 物理屏模式：下拉框选中项（空串 = 不接管）
+        string dm = SelectedDisplayMode();
+        SetText(OvDisplayMode, dm.Length == 0 ? Loc.Get("Main_Ov_DisplayNoTakeover") : dm);
 
         // 窗口标题（只有投窗口时才有意义）
         var wi = WindowList.SelectedItem as WindowItem;
@@ -2534,9 +2976,9 @@ public partial class MainWindow : Window
     /// <summary>连接方式的短名（总览页空间小，长名塞不下）。</summary>
     private static string ShortLinkMode(string value) => value switch
     {
-        "usb" => "只用 USB 线",
-        "wifi" => "只用 WiFi",
-        _ => "自动（USB 优先）",
+        "usb" => Loc.Get("Main_LinkShort_Usb"),
+        "wifi" => Loc.Get("Main_LinkShort_Wifi"),
+        _ => Loc.Get("Main_LinkShort_Auto"),
     };
 
     // ------------------------------------------------------------------
@@ -2569,7 +3011,7 @@ public partial class MainWindow : Window
         LogSplitterRow.Height = expanded ? new GridLength(6) : new GridLength(0);
 
         LogToggle.Content = expanded ? "▾" : "▸";
-        LogToggle.ToolTip = expanded ? "折叠日志区" : "展开日志区";
+        LogToggle.ToolTip = Loc.Get(expanded ? "Main_Log_Collapse" : "Main_Log_Expand");
 
         // 折叠时把"自动滚动/复制/清空"收起来，只留标题 + 最后一条
         LogAutoScrollCheck.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
@@ -2579,7 +3021,7 @@ public partial class MainWindow : Window
     private void UpdateLogLastLine()
     {
         if (LogLastLine is null) return;
-        string last = _log.Count > 0 ? _log[^1] : "（暂无日志）";
+        string last = _log.Count > 0 ? _log[^1] : Loc.Get("Main_Log_Empty");
         SetText(LogLastLine, _logExpanded ? "" : last);
     }
 
@@ -2648,11 +3090,11 @@ public partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    AppendLog($"读取 {name} 失败: {ex.Message}");
+                    AppendLog(Loc.Get("Main_Log_ReadFileFailed", name, ex.Message));
                     continue;
                 }
 
-                _log.Add($"──── {name}（最后 {lines.Length} 行）────");
+                _log.Add(Loc.Get("Main_Log_FileHeader", name, lines.Length));
                 _log.AddRange(lines);
             }
 
@@ -2661,11 +3103,11 @@ public partial class MainWindow : Window
             foreach (string l in _log) LogText.Inlines.Add(new System.Windows.Documents.Run(l + "\n"));
 
             if (LogAutoScrollCheck.IsChecked == true) LogScroll.ScrollToEnd();
-            AppendLog("已载入服务/代理日志");
+            AppendLog(Loc.Get("Main_Log_ServiceLogsLoaded"));
         }
         catch (Exception ex)
         {
-            AppendLog("载入日志失败: " + ex.Message);
+            AppendLog(Loc.Get("Main_Log_LoadLogsFailed", ex.Message));
         }
     }
 

@@ -52,6 +52,15 @@ import java.util.concurrent.TimeUnit
  */
 class ScreenLinkService : Service() {
 
+    /**
+     * 按保存的语言偏好包装 Context（中文 / English / 跟随系统）。
+     *
+     * 和 MainActivity 一样走 [LocaleHelper]。
+     */
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrap(newBase))
+    }
+
     interface Listener {
         /** 状态变化（主线程回调） */
         fun onLinkState(state: LinkState)
@@ -69,6 +78,30 @@ class ScreenLinkService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 当前语言对应的 Context（缓存）。
+     *
+     * 为什么不用 `getString()` 直接读：服务**不会**因为语言切换而重建，
+     * [attachBaseContext] 包装出来的资源在运行时就固定了。所以所有界面文案都走
+     * [l10n]，它按**当前**偏好重新包装 —— 用户在设置面板里换了语言，
+     * 下一次状态消息 / 通知刷新就是新语言。
+     */
+    @Volatile private var l10nCtx: Context? = null
+    @Volatile private var l10nLang: String = ""
+
+    private fun l10n(): Context {
+        val lang = LocaleHelper.savedLanguage(this)
+        val cached = l10nCtx
+        if (cached != null && l10nLang == lang) return cached
+        val fresh = LocaleHelper.wrap(this)
+        l10nCtx = fresh
+        l10nLang = lang
+        return fresh
+    }
+
+    private fun str(resId: Int, vararg args: Any): String =
+        if (args.isEmpty()) l10n().getString(resId) else l10n().getString(resId, *args)
 
     @Volatile
     private var listener: Listener? = null
@@ -612,7 +645,7 @@ class ScreenLinkService : Service() {
         }
 
         Log.i(TAG, "手动连接 Windows: $h:$port")
-        publishState(phase = LinkState.Phase.CONNECTING, message = "正在连接 $h:$port …")
+        publishState(phase = LinkState.Phase.CONNECTING, message = str(R.string.svc_connecting, h, port))
 
         Thread({
             var socket: Socket? = null
@@ -625,8 +658,7 @@ class ScreenLinkService : Service() {
                 Log.e(TAG, "手动连接失败: ${e.message}")
                 publishState(
                     phase = LinkState.Phase.ERROR,
-                    message = "连不上 $h:$port —— 确认 Windows 端正在运行、" +
-                            "IP 没填错，且 Windows 防火墙放行了该端口"
+                    message = str(R.string.svc_connect_failed, h, port)
                 )
                 try { socket?.close() } catch (ignored: Exception) {}
             }
@@ -670,7 +702,7 @@ class ScreenLinkService : Service() {
         // （handleSession 的 finally 稍后才会跑到）
         remoteAddress = ""
 
-        publishState(phase = LinkState.Phase.IDLE, message = "已暂停接受连接（点「恢复等待」继续）")
+        publishState(phase = LinkState.Phase.IDLE, message = str(R.string.svc_paused))
         return s != null
     }
 
@@ -700,10 +732,10 @@ class ScreenLinkService : Service() {
     private fun waitingMessage(): String =
         if (networkMode) {
             val addr = com.screenlink.android.net.LanAddress.current(this)
-            if (addr != null) "网络模式：等待 Windows 连接（${addr.ip}:$PORT）"
-            else "网络模式：未检测到局域网地址，检查 WiFi 是否已连接"
+            if (addr != null) str(R.string.svc_wait_net_addr, addr.ip, PORT)
+            else str(R.string.svc_wait_net_noaddr)
         } else {
-            "USB 模式：用数据线把平板连到 Windows（插上即自动投屏）"
+            str(R.string.svc_wait_usb)
         }
 
     // ------------------------------------------------------------------
@@ -750,7 +782,10 @@ class ScreenLinkService : Service() {
             } catch (e: Exception) {
                 if (serverRunning && !rebindRequested) {
                     Log.e(TAG, "accept 循环异常: ${e.message}")
-                    publishState(phase = LinkState.Phase.ERROR, message = "服务异常: ${e.message}")
+                    publishState(
+                        phase = LinkState.Phase.ERROR,
+                        message = str(R.string.svc_error, e.message ?: "")
+                    )
                 }
                 sleepQuietly(if (rebindRequested) 150 else 1000)
             } finally {
@@ -808,7 +843,7 @@ class ScreenLinkService : Service() {
         }
         remoteAddress = remote
         Log.i(TAG, "Windows 端已连接: $remote")
-        publishState(phase = LinkState.Phase.CONNECTED, message = "已连接，等待握手")
+        publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_connected_wait_hello))
 
         // 服务端连接建立后主动发送 Ready
         s.sendReady(deviceName)
@@ -861,7 +896,7 @@ class ScreenLinkService : Service() {
                                     .toByteArray()
                             )
                         }
-                        publishState(phase = LinkState.Phase.CONNECTED, message = "握手完成，等待码流")
+                        publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_handshake_done))
                     }
 
                     MsgType.STREAM_CONFIG -> {
@@ -967,7 +1002,7 @@ class ScreenLinkService : Service() {
             }
         } catch (e: SocketTimeoutException) {
             Log.w(TAG, "接收超时，断开连接")
-            publishState(phase = currentPhase(), message = "接收超时，已断开")
+            publishState(phase = currentPhase(), message = str(R.string.svc_timeout))
         } catch (e: IOException) {
             Log.i(TAG, "连接断开: ${e.message}")
         } catch (e: Exception) {
@@ -1081,8 +1116,8 @@ class ScreenLinkService : Service() {
         val s = session
         return when {
             s == null -> waitingMessage()
-            s.helloAckSent -> "接收中"
-            else -> "已连接，等待握手"
+            s.helloAckSent -> str(R.string.phase_streaming)
+            else -> str(R.string.svc_connected_wait_hello)
         }
     }
 
@@ -1200,15 +1235,26 @@ class ScreenLinkService : Service() {
         }
     }
 
+    /**
+     * 按当前语言重发一次前台通知（设置面板里切换语言后由 Activity 调用）。
+     *
+     * ⚠️ 只能换掉**通知本身**的文案；`createNotificationChannel` 对已存在的渠道
+     * 是**空操作**，所以渠道名/描述要等重装（或系统清掉渠道）才会变成新语言。
+     */
+    fun refreshNotification() {
+        Log.i(TAG, "按当前语言刷新前台通知")
+        startForegroundCompat()
+    }
+
     private fun buildNotification(): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "投屏服务",
+                str(R.string.notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "ScreenLink 副屏投屏服务运行状态"
+                description = str(R.string.notif_channel_desc)
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
@@ -1234,15 +1280,19 @@ class ScreenLinkService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        builder.setContentTitle("ScreenLink 副屏投屏")
-            .setContentText("正在等待 Windows 连接（USB 或同一 WiFi）")
+        builder.setContentTitle(str(R.string.notif_title))
+            .setContentText(str(R.string.notif_text))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
             builder.addAction(
-                Notification.Action.Builder(null as android.graphics.drawable.Icon?, "退出", exitIntent).build()
+                Notification.Action.Builder(
+                    null as android.graphics.drawable.Icon?,
+                    str(R.string.notif_action_exit),
+                    exitIntent
+                ).build()
             )
         }
 
@@ -1347,9 +1397,15 @@ class ScreenLinkService : Service() {
             lastState = lastState?.copy(latencyMs = latencyMs, decodeMs = latencyMs)
         }
 
-        override fun onDecoderError(message: String) {
-            Log.e(TAG, "解码器错误: $message")
-            publishState(phase = currentPhase(), message = "解码错误: $message")
+        override fun onDecoderError(detail: String) {
+            Log.e(TAG, "解码器错误: $detail")
+            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_error, detail))
+        }
+
+        /** 创建解码器失败（[detail] 是原始异常文本，语言无关）。 */
+        override fun onDecoderCreateFailed(detail: String) {
+            Log.e(TAG, "创建解码器失败: $detail")
+            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_create_failed, detail))
         }
 
         /**
@@ -1361,9 +1417,9 @@ class ScreenLinkService : Service() {
          * 所以只能*整个重建**：换一个新的解码器实例，
          * 把 Surface 交给它，等 Windows 端下一个 IDR 到来就能恢复画面。
          */
-        override fun onDecoderStalled(message: String) {
-            Log.e(TAG, "解码器卡死: $message，开始重建")
-            publishState(phase = currentPhase(), message = "解码器卡住，正在重建…")
+        override fun onDecoderStalled(idleMs: Long) {
+            Log.e(TAG, "解码器卡死: ${idleMs}ms 无进展，开始重建")
+            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_stalled, idleMs))
             rebuildDecoder()
         }
     }
@@ -1388,7 +1444,10 @@ class ScreenLinkService : Service() {
             decoder.setSurface(surf)
         } catch (e: Exception) {
             Log.e(TAG, "重建解码器失败", e)
-            publishState(phase = currentPhase(), message = "解码器重建失败: ${e.message}")
+            publishState(
+                phase = currentPhase(),
+                message = str(R.string.svc_decoder_rebuild_failed, e.message ?: "")
+            )
         }
     }
 
@@ -1435,8 +1494,6 @@ class ScreenLinkService : Service() {
         /** 通知栏「退出」按钮用的 action。 */
         private const val ACTION_EXIT = "com.screenlink.android.action.EXIT"
         private const val NOTIFICATION_ID = 0x5C1EE
-
-        private const val MSG_WAITING = "等待 Windows 连接（USB 或同一 WiFi）"
 
         /** 网络模式下手持锁时的 MulticastLock 标签。 */
         private const val MULTICAST_LOCK_TAG = "screenlink-discovery"

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    宽屏（平板）专用的英文资源。
+
+    限定符 sw600dp = smallestWidth >= 600dp（Android 判定"平板"的社区惯例门槛）：
+      平板 3048x2032 @400dpi → 最短边 2032px / 2.5 = 813dp  → 命中
+      手机 2400x1080 @450dpi → 最短边 1080px / 2.8125 = 384dp → 不命中
+
+    英文 + 宽屏两个限定符同时成立时才用这份；其余情况回退到
+    values-en/（英文手机）或 values-sw600dp/（中文平板）。
+-->
+<resources>
+    <string name="app_name">ScreenLink 2nd Screen · Tablet</string>
+</resources>

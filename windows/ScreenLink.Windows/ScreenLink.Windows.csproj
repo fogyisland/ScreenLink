@@ -29,4 +29,24 @@
     <ProjectReference Include="..\ScreenLink.Windows.Core\ScreenLink.Windows.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!--
+        多语言文案：嵌入程序集，运行时由 Localization/Loc.cs 读取。
+        改文案只改 Localization/Strings.*.json（要重编，因为是嵌入资源）。
+
+        ⚠️⚠️ 文件名里的语言段必须写成 zhCN / enUS，**不能**写成 zh-CN / en-US！
+           实测（踩了很久）：SDK 的 AssignCulture 会把文件名里能被 CultureInfo 解析的段
+           当成「带区域性的资源」→ 走卫星程序集那条路 → 主程序集里根本没有这些 json
+           （csproj 里看得到项、程序集里 GetManifestResourceNames() 查不到，症状很迷惑）。
+           zhCN / enUS 解析不出区域性 → 走普通嵌入资源，正常。
+
+        ⚠️ 另外显式给了 ManifestResourceName，资源名固定成
+           ScreenLink.Windows.Localization.<文件名>，不依赖 SDK 的命名推断。
+    -->
+    <None Remove="Localization\Strings.*.json" />
+    <EmbeddedResource Include="Localization\Strings.*.json">
+      <ManifestResourceName>ScreenLink.Windows.Localization.%(Filename)%(Extension)</ManifestResourceName>
+    </EmbeddedResource>
+  </ItemGroup>
+
 </Project>

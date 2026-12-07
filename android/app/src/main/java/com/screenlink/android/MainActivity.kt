@@ -54,6 +54,20 @@ import com.screenlink.android.ui.VideoGeometry
  */
 class MainActivity : Activity(), ScreenLinkService.Listener {
 
+    /**
+     * 按保存的语言偏好覆盖 Configuration（中文 / English / 跟随系统）。
+     *
+     * MainActivity 是 `android.app.Activity`、项目**没有 androidx**，所以用不了
+     * `AppCompatDelegate.setApplicationLocales`，只能自己在 attachBaseContext 里
+     * `createConfigurationContext`。
+     *
+     * ⚠️ 布局里的 `@string/...`、`getString()` 都走这个包装后的 Context，
+     *    所以它必须在 `setContentView` 之前生效 —— attachBaseContext 正好满足。
+     */
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrap(newBase))
+    }
+
     private lateinit var rootView: FrameLayout
     private lateinit var container: FrameLayout
     private lateinit var videoView: android.view.SurfaceView
@@ -135,6 +149,15 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
     /** 上一次处理过的「已发送 Ctrl+Alt+Del」时间戳（用于只提示一次）。 */
     private var lastCadEvent: Long = 0L
+
+    /**
+     * 语言切换引起的 `recreate()`。
+     *
+     * ⚠️ 不能只靠 `isChangingConfigurations` —— `recreate()` 是否算"配置变化"在不同
+     * ROM/Android 版本上不一致，而 `onDestroy` 里一旦走了 `stopService()`，
+     * 正在投屏的连接会被掐断。所以这里**显式**记一个标志，重建期间绝不停服务。
+     */
+    private var recreatingForLanguage = false
 
     /** 1:1 原始像素显示（不放大，文字锐利） */
     private var nativeScale = false
@@ -397,7 +420,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         findViewById<Button>(R.id.btnConnectWindows).setOnClickListener {
             val host = etWindowsIp.text?.toString()?.trim() ?: ""
             if (host.isEmpty()) {
-                tvManualStatus.text = "先填 Windows 的 IP（Windows 设置窗口的「连接方式」里能看到）"
+                tvManualStatus.text = getString(R.string.manual_need_ip)
                 return@setOnClickListener
             }
 
@@ -407,19 +430,19 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
             val svc = service
             if (svc == null) {
-                tvManualStatus.text = "服务还没启动，稍后再试"
+                tvManualStatus.text = getString(R.string.svc_not_started_retry)
                 return@setOnClickListener
             }
 
             if (svc.isConnected) {
-                tvManualStatus.text = "已经连上了 —— 要换机器请先点「断开当前连接」"
+                tvManualStatus.text = getString(R.string.manual_already_connected)
                 return@setOnClickListener
             }
 
             tvManualStatus.text = if (svc.connectToWindows(host)) {
-                "正在连接 $host …"
+                getString(R.string.manual_connecting, host)
             } else {
-                "当前已有连接，先断开再连"
+                getString(R.string.manual_busy)
             }
         }
 
@@ -427,19 +450,19 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         btnDisconnect.setOnClickListener {
             val svc = service
             if (svc == null) {
-                tvManualStatus.text = "服务还没启动"
+                tvManualStatus.text = getString(R.string.svc_not_started)
                 return@setOnClickListener
             }
 
             if (svc.isPaused) {
                 svc.resumeListening()
-                tvManualStatus.text = "已恢复等待连接"
+                tvManualStatus.text = getString(R.string.manual_resumed)
             } else {
                 val had = svc.disconnectSession()
                 tvManualStatus.text = if (had) {
-                    "已断开并暂停接受连接 —— 点「恢复等待」可继续"
+                    getString(R.string.manual_disconnected)
                 } else {
-                    "当前没有连接，已暂停接受新连接"
+                    getString(R.string.manual_paused_no_conn)
                 }
             }
             updateDisconnectButton()
@@ -468,13 +491,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     }
                     val choice = displayChoices.getOrNull(position) ?: return
                     findViewById<TextView>(R.id.tvDisplayDesc)?.text =
-                        "选 Windows 的哪块屏幕投过来（当前：${choice.label}）"
+                        getString(R.string.display_source_current, choice.label)
                     service?.requestDisplay(choice.index)
                     Log.i(TAG, "切换投屏源: ${choice.label}")
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
+
+        // 界面语言下拉（跟随系统 / 中文 / English）。
+        // 必须在 prefs 就绪之后（onCreate 开头已经 getSharedPreferences）。
+        setupLanguageSpinner()
 
         // 连接方式开关（USB / 网络）。
         //
@@ -535,8 +562,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             )
             Toast.makeText(
                 this,
-                if (swNativeScale.isChecked) "已按 1:1 原始像素显示（文字最清晰，画面较小）"
-                else "已铺满显示（画面更大，文字会因放大而发虚）",
+                if (swNativeScale.isChecked) getString(R.string.toast_native_on)
+                else getString(R.string.toast_native_off),
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -569,13 +596,13 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         btnCad = findViewById(R.id.btnCad)
         btnCad.setOnClickListener {
             service?.sendCtrlAltDel()
-            Toast.makeText(this, "已发送 Ctrl+Alt+Del", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.toast_cad_sent), Toast.LENGTH_SHORT).show()
         }
 
         // 设置浮层里的同一个按钮（小窗模式下悬浮按钮可能点不到）
         findViewById<Button>(R.id.btnCadPanel).setOnClickListener {
             service?.sendCtrlAltDel()
-            Toast.makeText(this, "已发送 Ctrl+Alt+Del", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.toast_cad_sent), Toast.LENGTH_SHORT).show()
         }
 
         // 远程登录：在 Windows 登录界面上用平板输入用户名/密码
@@ -733,8 +760,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             }
             bound = false
         }
-        // 旋转屏幕导致 Activity 重建时不要停止服务（服务负责持续监听端口）
-        if (!isChangingConfigurations) {
+        // 旋转屏幕 / 切换语言导致 Activity 重建时不要停止服务（服务负责持续监听端口）
+        if (!isChangingConfigurations && !recreatingForLanguage) {
             stopService(Intent(this, ScreenLinkService::class.java))
         }
         super.onDestroy()
@@ -888,11 +915,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         fun apply() {
             calibX = (seekX.progress - CALIB_CENTER) / 1000f
             calibY = (seekY.progress - CALIB_CENTER) / 1000f
-            desc.text = String.format(
-                java.util.Locale.US,
-                "横向 %+.1f%% / 纵向 %+.1f%%（点不准就往偏差方向调）",
-                calibX * 100f, calibY * 100f
-            )
+            desc.text = getString(R.string.calib_desc, calibX * 100f, calibY * 100f)
             prefs.edit()
                 .putFloat(KEY_CALIB_X, calibX)
                 .putFloat(KEY_CALIB_Y, calibY)
@@ -978,6 +1001,51 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         functionKeyBar = bar
+    }
+
+    /**
+     * 设置面板里的「界面语言」下拉：跟随系统 / 中文 / English。
+     *
+     * 选中的值写进 prefs（[LocaleHelper.KEY_LANGUAGE]），然后 `recreate()` 让整个界面
+     * 按新语言重建（[attachBaseContext] 会按偏好包装 Configuration）。
+     *
+     * ⚠️ 回调里先比对"和已保存的一样就返回" —— 设 adapter / setSelection 时
+     *    Android 会**异步**回调一次 onItemSelected，不挡住的话一打开面板就无限重建。
+     */
+    private fun setupLanguageSpinner() {
+        val spinner = findViewById<Spinner>(R.id.spLanguage) ?: return
+        val labels = listOf(
+            getString(R.string.lang_system),
+            getString(R.string.lang_zh),
+            getString(R.string.lang_en)
+        )
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+
+        val saved = LocaleHelper.savedLanguage(this)
+        val pos = LocaleHelper.LANGUAGES.indexOf(saved).let { if (it < 0) 0 else it }
+        spinner.setSelection(pos, false)
+
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val lang = LocaleHelper.LANGUAGES.getOrNull(position) ?: return
+                if (lang == LocaleHelper.savedLanguage(this@MainActivity)) return
+
+                // 用 commit：紧接着就要 recreate()，异步的 apply 可能来不及落盘
+                prefs.edit().putString(LocaleHelper.KEY_LANGUAGE, lang).commit()
+                Log.i(TAG, "切换界面语言: $lang")
+
+                // 服务**不会**跟着 Activity 重建 → 让它按新语言重发一次前台通知
+                service?.refreshNotification()
+
+                // 显式标记：重建期间 onDestroy 不能停服务（见 recreatingForLanguage）
+                recreatingForLanguage = true
+                recreate()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
     }
 
     private fun showSoftKeyboard() {
@@ -1353,7 +1421,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                 if (isInSmallWindow()) {
                     Toast.makeText(
                         this,
-                        "无法自动退出小窗，请点最近任务里的「全屏」按钮",
+                        getString(R.string.toast_small_window_fail),
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -1395,11 +1463,11 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             setPadding(pad, pad, pad, pad)
         }
         val userBox = android.widget.EditText(this).apply {
-            hint = "用户名（可写 域\\用户）"
+            hint = getString(R.string.logon_user_hint)
             setSingleLine()
         }
         val pwdBox = android.widget.EditText(this).apply {
-            hint = "密码"
+            hint = getString(R.string.logon_pwd_hint)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine()
@@ -1408,21 +1476,18 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         layout.addView(pwdBox)
 
         android.app.AlertDialog.Builder(this)
-            .setTitle("远程登录 Windows")
-            .setMessage(
-                "Windows 正停在登录界面（安全桌面），系统不允许远程注入输入。\n" +
-                    "在这里输入账号密码，Windows 会用它自动登录。"
-            )
+            .setTitle(getString(R.string.logon_title))
+            .setMessage(getString(R.string.logon_message))
             .setView(layout)
-            .setPositiveButton("登录") { _, _ ->
+            .setPositiveButton(getString(R.string.logon_ok)) { _, _ ->
                 val ok = service?.remoteLogon(userBox.text.toString(), pwdBox.text.toString()) == true
                 Toast.makeText(
                     ctx,
-                    if (ok) "已提交，正在登录…" else "提交失败（未连接）",
+                    if (ok) getString(R.string.logon_submitted) else getString(R.string.logon_failed),
                     Toast.LENGTH_SHORT
                 ).show()
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton(getString(R.string.action_cancel), null)
             .show()
     }
 
@@ -1627,11 +1692,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     private fun confirmExit() {
         val dialog = android.app.AlertDialog.Builder(this)
-            .setTitle("完全退出 ScreenLink？")
-            .setMessage("会停止投屏服务、断开 Windows 连接，并撤下常驻通知。\n" +
-                    "之后可以从桌面图标重新打开。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("退出") { _, _ -> doExit() }
+            .setTitle(getString(R.string.exit_confirm_title))
+            .setMessage(getString(R.string.exit_confirm_message))
+            .setNegativeButton(getString(R.string.action_cancel), null)
+            .setPositiveButton(getString(R.string.action_exit)) { _, _ -> doExit() }
             .create()
         dialog.show()
     }
@@ -1673,10 +1737,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      * 主线程上偶发卡几十毫秒），取完再回主线程刷 UI。
      */
     private fun refreshNetworkModeText() {
-        tvNetworkMode.text = "连接方式：正在读取…"
+        tvNetworkMode.text = getString(R.string.net_info_loading)
         Thread {
             val text = try { buildNetworkModeText() }
-            catch (e: Exception) { "连接方式：读取失败（${e.message}）" }
+            catch (e: Exception) { getString(R.string.net_info_failed, e.message ?: "") }
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) tvNetworkMode.text = text
             }
@@ -1690,25 +1754,27 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val netMode = service?.networkMode
             ?: prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, false)
 
+        // ⚠️ 网络信息是在**后台线程**里取的，但 getString 读的是已包装好的资源，
+        //    线程安全没问题（Resources 本身是线程安全的）。
         val lines = mutableListOf<String>()
         if (netMode) {
-            lines += "连接方式：网络模式（WiFi / 局域网）"
+            lines += getString(R.string.net_line_mode_wifi)
             if (addr != null) {
-                lines += "本机地址：${addr.ip}:$port"
-                lines += "Windows 端可自动发现，也可手动填这个 IP。"
-                lines += "网络：${addr.interfaceName}"
+                lines += getString(R.string.net_line_local_addr, addr.ip, port)
+                lines += getString(R.string.net_line_autodiscover)
+                lines += getString(R.string.net_line_interface, addr.interfaceName)
             } else {
-                lines += "未检测到局域网地址 —— 请先连上 WiFi。"
+                lines += getString(R.string.net_line_no_addr)
             }
         } else {
-            lines += "连接方式：USB 模式（默认）"
-            lines += "端口只对 USB 开放，局域网里的设备连不进来。"
+            lines += getString(R.string.net_line_mode_usb)
+            lines += getString(R.string.net_line_usb_only)
             if (addr != null) {
-                lines += "已连 WiFi（${addr.ip}），打开上面的开关即可改用网络连接。"
+                lines += getString(R.string.net_line_wifi_connected, addr.ip)
             }
         }
 
-        if (conn.isNotEmpty()) lines += "当前连接：$conn"
+        if (conn.isNotEmpty()) lines += getString(R.string.net_line_current_conn, conn)
 
         return lines.joinToString("\n")
     }
@@ -1716,15 +1782,19 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     /** 断开按钮的文字随「是否已暂停」变化。 */
     private fun updateDisconnectButton() {
         if (!::btnDisconnect.isInitialized) return
-        btnDisconnect.text = if (service?.isPaused == true) "恢复等待" else "断开"
+        btnDisconnect.text = if (service?.isPaused == true) {
+            getString(R.string.action_resume_waiting)
+        } else {
+            getString(R.string.action_disconnect)
+        }
     }
 
     /** 更新网络模式开关下面那行说明。 */
     private fun updateNetworkModeDesc(enabled: Boolean) {
         tvNetworkModeDesc.text = if (enabled) {
-            "开：允许 Windows 通过同一个 WiFi 直连，不用插线"
+            getString(R.string.net_mode_desc_on)
         } else {
-            "关：只接受 USB 线连接（默认，更安全）"
+            getString(R.string.net_mode_desc_off)
         }
 
         // 「手动连接 Windows」是网络模式专属：
@@ -1774,12 +1844,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
 
         val phaseText = when (state.phase) {
-            LinkState.Phase.IDLE -> "未启动"
-            LinkState.Phase.LISTENING -> "等待连接"
-            LinkState.Phase.CONNECTING -> "正在连接…"
-            LinkState.Phase.CONNECTED -> "已连接"
-            LinkState.Phase.STREAMING -> "接收中"
-            LinkState.Phase.ERROR -> "错误"
+            LinkState.Phase.IDLE -> getString(R.string.phase_idle)
+            LinkState.Phase.LISTENING -> getString(R.string.phase_listening)
+            LinkState.Phase.CONNECTING -> getString(R.string.phase_connecting)
+            LinkState.Phase.CONNECTED -> getString(R.string.phase_connected)
+            LinkState.Phase.STREAMING -> getString(R.string.phase_streaming)
+            LinkState.Phase.ERROR -> getString(R.string.phase_error)
         }
         val dot = when (state.phase) {
             LinkState.Phase.STREAMING -> "●"
@@ -1794,9 +1864,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 那句话已经不成立了：远程登录、C-A-D、虚拟 HID 驱动都做完了，
         // 输入能直接进安全桌面，不需要再拿一条红字提醒用户「你得去工位上登录」。
         // 只在顶栏留一个不起眼的标记，想看细节的看这里。
-        val loginMark = if (state.secureDesktop) "  |  登录界面" else ""
+        val loginMark = if (state.secureDesktop) getString(R.string.status_login_mark) else ""
 
-        txtStatus.text = "$dot $phaseText  |  $resolution  |  ${state.fps} fps  |  延迟 ${state.latencyMs.toInt()} ms$loginMark"
+        txtStatus.text = getString(
+            R.string.status_line,
+            dot, phaseText, resolution, state.fps, state.latencyMs.toInt(), loginMark
+        )
 
         val bitrateText = if (state.bitrate > 0) {
             "%.1f Mbps".format(state.bitrate / 1000000f)
@@ -1805,11 +1878,11 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
         val remote = if (state.remote.isNotEmpty()) state.remote else "-"
         val title = if (state.title.isNotEmpty()) state.title else "-"
-        txtInfo.text = "Windows: $remote   码率: $bitrateText   GOP: ${state.gopSeconds}s   源: $title"
+        txtInfo.text = getString(R.string.info_line, remote, bitrateText, state.gopSeconds, title)
 
         // 第二行：设备名与提示信息
         val dev = if (state.deviceName.isNotEmpty()) state.deviceName else "Android"
-        txtDetail.text = "设备: $dev   ${state.message}"
+        txtDetail.text = getString(R.string.detail_line, dev, state.message)
 
         // 触摸回传开关与服务端状态保持一致
         if (swTouchReturn.isChecked != service?.touchReturnEnabled) {
@@ -1829,8 +1902,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         //
         // 放大倍数按**实际渲染出来的矩形**算（小窗模式下不能按整个屏幕算）。
         val upscale = actualUpscale(state)
-        val rawUpscaleAdvice = if (upscale > 1.05f && !nativeScale) {
-            " ｜ 画面被放大 ${"%.1f".format(upscale)}× → 点此切 1:1，文字才清晰"
+        // 两个版本：拼在别的提示后面（带分隔符）/ 单独显示（不带）
+        val upscaleAppended = if (upscale > 1.05f && !nativeScale) {
+            getString(R.string.hint_upscale_appended, upscale)
+        } else ""
+        val upscaleAlone = if (upscale > 1.05f && !nativeScale) {
+            getString(R.string.hint_upscale, upscale)
         } else ""
 
         // 「画面被放大」这条提示**只显示 10 秒**就自动消失 ——
@@ -1838,32 +1915,33 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 时间戳在提示出现时记下，消失条件满足后就不再显示；
         // 用户切到 1:1（提示没了）会把时间戳清零，下次再放大又会提示 10 秒。
         val now = android.os.SystemClock.elapsedRealtime()
-        if (rawUpscaleAdvice.isEmpty()) {
+        if (upscaleAppended.isEmpty()) {
             upscaleHintSince = 0L
         } else if (upscaleHintSince == 0L) {
             upscaleHintSince = now
         }
         val upscaleExpired = upscaleHintSince != 0L &&
                 now - upscaleHintSince >= UPSCALE_HINT_MS
-        val upscaleAdvice = if (upscaleExpired) "" else rawUpscaleAdvice
+        val upscaleAdvice = if (upscaleExpired) "" else upscaleAppended
 
         // ⚠️ 提示条现在放在**顶栏下面**（不在画面上），所以文案要短 ——
         //    一行放不下就会被截断，提示反而没用了。
         when {
             smallWindowMode -> {
-                txtHint.text = "当前是小窗模式：点此切换为全屏显示" + upscaleAdvice
+                txtHint.text = getString(R.string.hint_small_window) + upscaleAdvice
                 txtHint.visibility = View.VISIBLE
             }
             state.noPicture -> {
-                txtHint.text = "Windows 端采集不到画面：控制台会话里没有已登录的用户" + upscaleAdvice
+                txtHint.text = getString(R.string.hint_no_picture) + upscaleAdvice
                 txtHint.visibility = View.VISIBLE
             }
             state.inputUnavailable -> {
-                txtHint.text = "Windows 会话已断开，点击平板暂时没反应" + upscaleAdvice
+                txtHint.text = getString(R.string.hint_input_unavailable) + upscaleAdvice
                 txtHint.visibility = View.VISIBLE
             }
             upscaleAdvice.isNotEmpty() -> {
-                txtHint.text = upscaleAdvice.removePrefix(" ｜ ")
+                // 走到这个分支说明没过期（过期的会被置成空串 → 落到 else 里隐藏）
+                txtHint.text = upscaleAlone
                 txtHint.visibility = View.VISIBLE
             }
             else -> {
@@ -1879,8 +1957,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                 val failed = service?.cadFailedState == true
                 Toast.makeText(
                     this,
-                    if (failed) "Ctrl+Alt+Del 送达失败：目标会话没有登录用户"
-                    else "已向目标会话发送 Ctrl+Alt+Del",
+                    if (failed) getString(R.string.toast_cad_failed)
+                    else getString(R.string.toast_cad_delivered),
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -1937,11 +2015,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val desc = findViewById<TextView>(R.id.tvDisplayDesc)
 
         // 第一项永远是「整个桌面」
-        val choices = mutableListOf(DisplayChoice(-1, "整个桌面"))
-        choices += displays.map {
-            val kind = if (it.isPrimary) "主屏" else "副屏"
-            DisplayChoice(it.index, "$kind · ${it.width}×${it.height}")
-        }
+        val choices = mutableListOf(DisplayChoice(-1, getString(R.string.display_whole_desktop)))
+        choices += displays.map { DisplayChoice(it.index, displayLabel(it)) }
         displayChoices = choices
 
         val adapter = ArrayAdapter(
@@ -1960,17 +2035,41 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         spinner.isEnabled = displays.isNotEmpty()
         desc.text = if (displays.isEmpty()) {
-            "Windows 端没有上报显示器（只有一个屏幕时直接投整个桌面）"
+            getString(R.string.display_none_reported)
         } else if (displays.none { !it.isPrimary }) {
             // Windows 只接了一块屏 —— 说清楚"为什么没有副屏"，别让人以为功能坏了
-            "Windows 只接了一块屏（${displays[0].width}×${displays[0].height}），没有副屏可切。\n" +
-                "接一个副显示器后这里会出现「副屏」选项。"
+            getString(R.string.display_only_one, displays[0].width, displays[0].height)
         } else {
-            "选 Windows 的哪块屏幕投过来（当前：${choices[pos].label}）"
+            getString(R.string.display_source_current, choices[pos].label)
         }
 
         updateSecondaryButton()
     }
+
+    /**
+     * 显示器在界面上的名字（主屏 / 副屏 + 分辨率）。
+     *
+     * ⚠️ 文案来自资源 —— `DisplayEntry.display()` 是**语言无关的日志串**，
+     *    不能再拿来当界面文字（否则跟着语言切换不了）。
+     */
+    private fun displayLabel(d: DisplayEntry): String = getString(
+        R.string.display_item,
+        getString(if (d.isPrimary) R.string.display_primary else R.string.display_secondary),
+        d.width,
+        d.height
+    )
+
+    /**
+     * Windows 会话在界面上的名字（会话号 · 用户名（控制台））。
+     *
+     * 同 [displayLabel]：不用 `SessionEntry.display()`（那是日志串）。
+     */
+    private fun sessionLabel(s: SessionEntry): String = getString(
+        R.string.session_item,
+        s.id,
+        s.userName,
+        if (s.isConsole) getString(R.string.session_console_suffix) else ""
+    )
 
     /**
      * 顶栏「副屏」按钮的状态。
@@ -1981,7 +2080,11 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private fun updateSecondaryButton() {
         val btn = findViewById<Button>(R.id.btnSecondary) ?: return
         val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
-        btn.text = if (secondary == null) "副屏" else "副屏·${secondary.width}×${secondary.height}"
+        btn.text = if (secondary == null) {
+            getString(R.string.btn_secondary)
+        } else {
+            getString(R.string.btn_secondary_size, secondary.width, secondary.height)
+        }
         btn.alpha = if (secondary == null) 0.6f else 1f
     }
 
@@ -1996,8 +2099,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         if (secondary == null) {
             Toast.makeText(
                 this,
-                "Windows 只有一块屏幕，没有副屏可切。\n" +
-                    "接一个副显示器（或 HDMI 欺骗器）后就能用了。",
+                getString(R.string.toast_no_secondary),
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -2016,17 +2118,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         container.removeAllViews()
 
         if (sessions.isEmpty()) {
-            hint.text = "等待 Windows 端上报会话…"
+            hint.text = getString(R.string.sessions_waiting)
             return
         }
 
-        hint.text = "点一下切换要投屏的 Windows 会话"
+        hint.text = getString(R.string.sessions_hint)
 
         val current = service?.currentSessionId ?: -1
 
         for (entry in sessions) {
             val row = TextView(this).apply {
-                text = if (entry.id == current) "● ${entry.display()}" else "○ ${entry.display()}"
+                text = if (entry.id == current) "● ${sessionLabel(entry)}" else "○ ${sessionLabel(entry)}"
                 textSize = 13f
                 setTextColor(if (entry.id == current) 0xFFE4E6EB.toInt() else 0xFFBFC4CE.toInt())
                 setPadding(0, 14, 0, 14)
@@ -2035,9 +2137,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     if (entry.id == current) return@setOnClickListener
                     val ok = service?.requestSession(entry.id) ?: false
                     if (ok) {
-                        Toast.makeText(this@MainActivity, "正在切换到 ${entry.display()}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_switching_session, sessionLabel(entry)),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     } else {
-                        Toast.makeText(this@MainActivity, "尚未连接到 Windows 端", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.toast_not_connected),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }

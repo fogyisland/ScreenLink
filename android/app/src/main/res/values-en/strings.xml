@@ -1,0 +1,213 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    English strings.
+
+    ⚠️ **key 集合必须与 values/strings.xml 完全一致**（缺一个就会静默退回中文）。
+    带占位符的条目全部用位置参数（%1$s / %2$d），字面 % 写成 %%，反斜杠写成 \\，
+    撇号 ' 写成 \'，引号写成 \"。
+-->
+<resources>
+
+    <string name="app_name">ScreenLink 2nd Screen</string>
+    <string name="about_text">ScreenLink — cast the Windows physical console to an Android tablet, with touch back-feed.</string>
+    <string name="about_tip">Tip: blurry text is almost always upscaling — tap \"1:1\" in the top bar to show native pixels. Taps do nothing on the Windows lock screen because of a Windows security restriction; a virtual HID driver is needed for that.</string>
+
+    <!-- ================= Common actions ================= -->
+    <string name="action_settings">Settings</string>
+    <string name="action_close">Close</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_resume_waiting">Resume</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_exit">Exit</string>
+
+    <!-- ================= Accessibility labels (top bar buttons) ================= -->
+    <string name="cd_keyboard">Keyboard</string>
+    <string name="cd_native_scale">Toggle 1:1 native resolution</string>
+    <string name="cd_secondary">Switch to the Windows secondary display</string>
+    <string name="cd_cad">Send Ctrl+Alt+Del</string>
+    <string name="cd_fullscreen">Full screen</string>
+    <string name="cd_settings">Settings</string>
+
+    <!-- ================= Top bar / detail panel ================= -->
+    <string name="status_starting">Starting the ScreenLink service…</string>
+    <!-- dot, phase, resolution, fps, latency ms, login-screen mark -->
+    <!-- ⚠️ Wrap the value in quotes, otherwise aapt collapses runs of spaces and trims the edges. -->
+    <string name="status_line">"%1$s %2$s  |  %3$s  |  %4$d fps  |  Latency %5$d ms%6$s"</string>
+    <string name="status_login_mark">"  |  Login screen"</string>
+    <string name="info_waiting">Waiting for a connection…</string>
+    <!-- Windows address, bitrate, GOP seconds, source title -->
+    <string name="info_line">"Windows: %1$s   Bitrate: %2$s   GOP: %3$ds   Source: %4$s"</string>
+    <string name="detail_initial">Device: -</string>
+    <!-- device name, service status message -->
+    <string name="detail_line">"Device: %1$s   %2$s"</string>
+
+    <string name="phase_idle">Not started</string>
+    <string name="phase_listening">Waiting</string>
+    <string name="phase_connecting">Connecting…</string>
+    <string name="phase_connected">Connected</string>
+    <string name="phase_streaming">Streaming</string>
+    <string name="phase_error">Error</string>
+
+    <!-- ================= Hint bar (the line under the top bar) ================= -->
+    <string name="hint_small_window">Small-window mode: tap here to go full screen</string>
+    <string name="hint_no_picture">No picture from Windows: nobody is signed in on the console session</string>
+    <string name="hint_input_unavailable">The Windows session is disconnected, so taps do nothing for now</string>
+    <string name="hint_upscale">Upscaled %1$.1f× → tap here for 1:1 to get sharp text</string>
+    <string name="hint_upscale_appended">" ｜ Upscaled %1$.1f× → tap here for 1:1 to get sharp text"</string>
+
+    <!-- ================= Waiting page ================= -->
+    <string name="waiting_title">Waiting for Windows to connect</string>
+    <string name="waiting_ready">Service ready · listening on 127.0.0.1:5000</string>
+    <string name="waiting_start_pc">Start ScreenLink on your PC (service or app)</string>
+    <string name="waiting_steps">1. Turn on Developer options → USB debugging on the tablet\n2. Connect it to the PC over USB and allow debugging\n3. Start ScreenLink on the PC — casting starts automatically</string>
+
+    <!-- ================= Toasts ================= -->
+    <string name="toast_native_on">Now showing 1:1 native pixels (sharpest text, smaller picture)</string>
+    <string name="toast_native_off">Now filling the screen (bigger picture, text gets blurry from upscaling)</string>
+    <string name="toast_cad_sent">Ctrl+Alt+Del sent</string>
+    <string name="toast_cad_delivered">Ctrl+Alt+Del sent to the target session</string>
+    <string name="toast_cad_failed">Ctrl+Alt+Del was not delivered: no signed-in user in the target session</string>
+    <string name="toast_small_window_fail">Could not leave small-window mode — tap \"Full screen\" in Recents</string>
+    <string name="toast_no_secondary">Windows has only one display, so there is no secondary screen.\nPlug in a second monitor (or an HDMI dummy plug) to use it.</string>
+    <string name="toast_switching_session">Switching to %1$s</string>
+    <string name="toast_not_connected">Not connected to Windows yet</string>
+
+    <!-- ================= Settings: group titles ================= -->
+    <string name="group_connection">Connection</string>
+    <string name="group_cast">Casting</string>
+    <string name="group_interaction">Interaction &amp; display</string>
+    <string name="group_system">System actions</string>
+    <string name="group_sessions">Sessions</string>
+    <string name="group_exit">Quit</string>
+    <string name="group_about">About</string>
+
+    <!-- ================= Settings: connection ================= -->
+    <string name="net_mode_title">Network mode (WiFi)</string>
+    <string name="net_mode_desc_on">On: Windows may connect directly over the same WiFi, no cable needed</string>
+    <string name="net_mode_desc_off">Off: USB cable connections only (default, safer)</string>
+    <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.</string>
+
+    <string name="manual_title">Connect to Windows manually</string>
+    <string name="manual_desc">If the router blocks broadcasts or Windows cannot find this tablet: enter the Windows IP here and the tablet dials out to it (port 5000).</string>
+    <string name="manual_ip_hint">Windows IP, e.g. 192.168.31.193</string>
+    <string name="manual_need_ip">Enter the Windows IP first (shown under \"Connection\" in the Windows settings window)</string>
+    <string name="manual_already_connected">Already connected — tap \"Disconnect\" before switching machines</string>
+    <string name="manual_connecting">Connecting to %1$s …</string>
+    <string name="manual_busy">A connection already exists — disconnect first</string>
+    <string name="manual_resumed">Waiting for connections again</string>
+    <string name="manual_disconnected">Disconnected and paused — tap \"Resume\" to continue</string>
+    <string name="manual_paused_no_conn">No active connection; accepting new connections is paused</string>
+    <string name="svc_not_started">The service has not started yet</string>
+    <string name="svc_not_started_retry">The service has not started yet — try again later</string>
+
+    <!-- ================= Settings: casting ================= -->
+    <string name="touch_return_title">Touch back-feed</string>
+    <string name="touch_return_desc">Tap and swipe on the tablet to control the Windows desktop</string>
+    <string name="calib_title">Touch calibration (fine-tune when taps land off)</string>
+    <string name="calib_desc_initial">Horizontal 0.0% / Vertical 0.0%</string>
+    <string name="calib_desc">Horizontal %1$+.1f%% / Vertical %2$+.1f%% (nudge towards the offset when taps land off)</string>
+
+    <string name="display_source_title">Cast source</string>
+    <string name="display_source_loading">Fetching the Windows displays…</string>
+    <string name="display_source_current">Pick which Windows screen to cast (current: %1$s)</string>
+    <string name="display_whole_desktop">Whole desktop</string>
+    <string name="display_primary">Primary</string>
+    <string name="display_secondary">Secondary</string>
+    <!-- primary/secondary, width, height -->
+    <string name="display_item">%1$s · %2$d×%3$d</string>
+    <string name="display_none_reported">Windows did not report any display (with a single screen the whole desktop is cast)</string>
+    <string name="display_only_one">Windows has only one display (%1$d×%2$d), so there is no secondary screen.\nPlug in a second monitor and a \"Secondary\" option shows up here.</string>
+
+    <string name="native_scale_title">Native resolution</string>
+    <string name="native_scale_desc">Show 1:1 without upscaling for sharper text (black borders)</string>
+    <string name="win_ime_title">Let Windows compose Chinese</string>
+    <string name="win_ime_desc">Only the pinyin keys are sent to Windows and the IME there composes the text (Windows needs a Chinese IME installed); when off, the tablet IME composes and sends the Chinese text directly</string>
+
+    <!-- ================= Settings: interaction & display ================= -->
+    <string name="keep_on_title">Keep screen on</string>
+    <string name="keep_on_desc">Keep the screen lit while casting</string>
+    <string name="show_detail_title">Show connection info</string>
+    <string name="show_detail_desc">Hides the bottom info bar when off (tap the top bar to toggle)</string>
+
+    <!-- ================= Settings: language ================= -->
+    <string name="lang_title">Language</string>
+    <string name="lang_system">Follow system</string>
+    <!-- Language names are always written in their own language. -->
+    <string name="lang_zh">中文</string>
+    <string name="lang_en">English</string>
+
+    <!-- ================= Settings: system actions ================= -->
+    <string name="cad_desc">Secure Attention Sequence (SAS): Windows delivers it to the physical console session; use it on the lock screen to bring up the sign-in / security options</string>
+    <string name="btn_send_cad">Send Ctrl+Alt+Del</string>
+    <string name="btn_remote_logon">Sign in to Windows remotely (enter user and password)</string>
+
+    <!-- ================= Remote logon dialog ================= -->
+    <string name="logon_title">Sign in to Windows remotely</string>
+    <string name="logon_message">Windows is sitting at the sign-in screen (secure desktop), where the system blocks remote input injection.\nEnter the account and password here and Windows will use them to sign in.</string>
+    <string name="logon_user_hint">User name (DOMAIN\\user is fine)</string>
+    <string name="logon_pwd_hint">Password</string>
+    <string name="logon_ok">Sign in</string>
+    <string name="logon_submitted">Submitted — signing in…</string>
+    <string name="logon_failed">Submit failed (not connected)</string>
+
+    <!-- ================= Settings: sessions ================= -->
+    <string name="sessions_waiting">Waiting for Windows to report sessions…</string>
+    <string name="sessions_hint">Tap a session to switch the cast to it</string>
+    <!-- session id, user name, console suffix (may be empty) -->
+    <string name="session_item">Session %1$d · %2$s%3$s</string>
+    <string name="session_console_suffix">" (console)"</string>
+
+    <!-- ================= Settings: quit ================= -->
+    <string name="exit_desc">Stops the casting service, disconnects Windows and removes the ongoing notification (you can reopen the app from the launcher afterwards)</string>
+    <string name="btn_exit">Quit ScreenLink completely</string>
+    <string name="exit_confirm_title">Quit ScreenLink completely?</string>
+    <string name="exit_confirm_message">This stops the casting service, disconnects Windows and removes the ongoing notification.\nYou can reopen the app from the launcher afterwards.</string>
+
+    <!-- ================= Settings footer: connection details ================= -->
+    <string name="net_info_loading">Connection: reading…</string>
+    <string name="net_info_failed">Connection: failed to read (%1$s)</string>
+    <string name="net_line_mode_wifi">Connection: network mode (WiFi / LAN)</string>
+    <string name="net_line_local_addr">Local address: %1$s:%2$d</string>
+    <string name="net_line_autodiscover">Windows can discover it automatically, or you can type this IP by hand.</string>
+    <string name="net_line_interface">Network: %1$s</string>
+    <string name="net_line_no_addr">No LAN address found — connect to WiFi first.</string>
+    <string name="net_line_mode_usb">Connection: USB mode (default)</string>
+    <string name="net_line_usb_only">The port is only reachable over USB; devices on the LAN cannot connect.</string>
+    <string name="net_line_wifi_connected">WiFi is connected (%1$s) — turn on the switch above to use the network instead.</string>
+    <string name="net_line_current_conn">Current connection: %1$s</string>
+
+    <!-- ================= Top bar "secondary" button (with resolution) ================= -->
+    <string name="btn_secondary">2nd</string>
+    <string name="btn_secondary_size">2nd·%1$d×%2$d</string>
+
+    <!-- ================= Service status messages (shown in the detail panel) ================= -->
+    <string name="svc_wait_usb">USB mode: connect the tablet to Windows with a cable (casting starts automatically)</string>
+    <string name="svc_wait_net_addr">Network mode: waiting for Windows (%1$s:%2$d)</string>
+    <string name="svc_wait_net_noaddr">Network mode: no LAN address found — check that WiFi is connected</string>
+    <string name="svc_connected_wait_hello">Connected, waiting for the handshake</string>
+    <string name="svc_handshake_done">Handshake done, waiting for the stream</string>
+    <string name="svc_connecting">Connecting to %1$s:%2$d …</string>
+    <string name="svc_connect_failed">Cannot reach %1$s:%2$d — make sure ScreenLink is running on Windows, the IP is right and the Windows firewall allows this port</string>
+    <string name="svc_paused">Paused — tap \"Resume\" to accept connections again</string>
+    <string name="svc_error">Service error: %1$s</string>
+    <string name="svc_timeout">Receive timeout, disconnected</string>
+    <string name="svc_decoder_error">Decoder error: %1$s</string>
+    <string name="svc_decoder_create_failed">Failed to create the decoder: %1$s</string>
+    <string name="svc_decoder_stalled">Decoder stalled (no progress for %1$d ms), rebuilding…</string>
+    <string name="svc_decoder_rebuild_failed">Failed to rebuild the decoder: %1$s</string>
+
+    <!-- ================= Foreground notification ================= -->
+    <!--
+        ⚠️ The channel ID stays "screenlink_service".
+        createNotificationChannel does NOT update an existing channel, so on
+        already-installed devices the channel name stays in the old language
+        until the app is reinstalled (or the channel is cleared).
+    -->
+    <string name="notif_channel_name">Casting service</string>
+    <string name="notif_channel_desc">Status of the ScreenLink casting service</string>
+    <string name="notif_title">ScreenLink casting</string>
+    <string name="notif_text">Waiting for Windows to connect (USB or the same WiFi)</string>
+    <string name="notif_action_exit">Exit</string>
+
+</resources>

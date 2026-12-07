@@ -146,8 +146,14 @@ data class SessionEntry(
     val userName: String,
     val isConsole: Boolean
 ) {
-    /** 展示用文本，例如「会话 4 · Administrator」。 */
-    fun display(): String = "会话 $id · $userName${if (isConsole) "（控制台）" else ""}"
+    /**
+     * 简短描述（**语言无关，仅用于日志/调试**），例如 `session 4 · Administrator (console)`。
+     *
+     * ⚠️ **不要拿它当界面文字** —— 界面文案必须跟着语言走，由 UI 层用资源拼
+     * （`R.string.session_item` / `R.string.session_console_suffix`），
+     * 否则应用内切换语言时这一行不会变。
+     */
+    fun display(): String = "session $id · $userName${if (isConsole) " (console)" else ""}"
 }
 
 /**
@@ -295,10 +301,13 @@ data class DisplayEntry(
     val isPrimary: Boolean
 ) {
     /**
-     * 展示用文本，例如「主屏 · 1920×1080」或「副屏 2 · 2560×1440」。
+     * 简短描述（**语言无关，仅用于日志/调试**），例如 `primary · 1920×1080`。
+     *
+     * ⚠️ **不要拿它当界面文字** —— 界面上的「主屏 / 副屏」由 UI 层用资源拼
+     * （`R.string.display_primary` / `display_secondary` / `display_item`）。
      */
     fun display(): String {
-        val kind = if (isPrimary) "主屏" else "副屏"
+        val kind = if (isPrimary) "primary" else "secondary"
         return "$kind · ${width}×$height"
     }
 }

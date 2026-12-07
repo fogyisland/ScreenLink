@@ -37,16 +37,21 @@ class H264Decoder(private val listener: Listener) {
         /** 解码出一帧（totalFrames 为累计帧数，latencyMs 为本帧从入队到输出的延迟） */
         fun onDecodedFrame(totalFrames: Long, latencyMs: Float)
 
-        /** 解码器异常 */
-        fun onDecoderError(message: String)
+        /** 解码器异常（detail 是原始异常文本，语言无关） */
+        fun onDecoderError(detail: String)
+
+        /** 创建解码器失败（detail 是原始异常文本，语言无关） */
+        fun onDecoderCreateFailed(detail: String)
 
         /**
          * 解码线程卡死（长时间没有任何进展）。
          *
          * 典型原因：Surface 的 BufferQueue 满了，`releaseOutputBuffer(index, true)`
          * 一直阻塞（平板息屏 / 应用退到后台时 SurfaceView 停止消费）。
+         *
+         * @param idleMs 解码线程多久没有进展（毫秒）
          */
-        fun onDecoderStalled(message: String)
+        fun onDecoderStalled(idleMs: Long)
     }
 
     /** 控制命令 */
@@ -304,7 +309,7 @@ class H264Decoder(private val listener: Listener) {
                 if (idleMs > DECODER_STALL_MS && !stallReported) {
                     stallReported = true
                     Log.e(TAG, "解码线程已 ${idleMs}ms 没有推进（可能被 releaseOutputBuffer 阻塞）")
-                    listener.onDecoderStalled("解码线程卡住（${idleMs}ms 无进展）")
+                    listener.onDecoderStalled(idleMs)
                 } else if (idleMs <= DECODER_STALL_MS) {
                     stallReported = false
                 }
@@ -496,7 +501,7 @@ class H264Decoder(private val listener: Listener) {
             listener.onDecoderCreated(w, h)
         } catch (e: Exception) {
             Log.e(TAG, "创建解码器失败", e)
-            listener.onDecoderError("创建解码器失败: ${e.message}")
+            listener.onDecoderCreateFailed(e.message ?: e.toString())
             try {
                 codec?.release()
             } catch (ignored: Exception) {
