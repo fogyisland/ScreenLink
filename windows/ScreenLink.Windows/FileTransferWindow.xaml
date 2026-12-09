@@ -132,6 +132,80 @@
             </Setter>
         </Style>
 
+        <!-- 下拉框：系统默认是浅色样式，放在深色界面里非常突兀 -->
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="Padding" Value="9,6"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#333A46"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#E6E8EE"/>
+            <Setter Property="Background" Value="#262A31"/>
+            <Setter Property="BorderBrush" Value="#333944"/>
+            <Setter Property="MinHeight" Value="28"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8"/>
+                            <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent"/>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="12,0,32,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <TextBlock x:Name="Arrow" Text="▾" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                       Margin="0,0,11,0" Foreground="#8A909C" FontSize="11"/>
+                            <Popup x:Name="PART_Popup" AllowsTransparency="True" Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}" PopupAnimation="Fade"
+                                   Focusable="False">
+                                <Border Background="#262A31" BorderBrush="#333944" BorderThickness="1" CornerRadius="8"
+                                        Padding="4" MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#3E4553"/>
+                            </Trigger>
+                            <Trigger Property="IsDropDownOpen" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#3D8AE0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- 历史记录一行：方向徽章 + 文件名 + 大小 + 时间 -->
         <DataTemplate x:Key="HistoryTemplate">
             <Border Padding="0,6" BorderBrush="#23262C" BorderThickness="0,0,0,1">
@@ -201,6 +275,7 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
                 <StackPanel Grid.Row="0" Orientation="Horizontal">
@@ -253,6 +328,16 @@
                             Margin="8,0,0,0"/>
                     <Button x:Name="BtnSend" Content="{loc:Loc Key=Files_Btn_Send}" Style="{StaticResource PrimaryButton}"
                             Click="OnSendClick" Margin="8,0,0,0"/>
+                </StackPanel>
+
+                <!-- 目标平板：广播模式下有多台，选一个 -->
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0">
+                    <TextBlock Text="{loc:Loc Key=Files_Target_Label}" Foreground="#79808E" FontSize="12"
+                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <ComboBox x:Name="TargetCombo" Width="220" Height="28"
+                              SelectionChanged="OnTargetChanged"/>
+                    <TextBlock x:Name="TargetHint" Style="{StaticResource Hint}" VerticalAlignment="Center"
+                               Margin="10,0,0,0"/>
                 </StackPanel>
             </Grid>
         </Border>

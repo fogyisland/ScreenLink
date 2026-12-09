@@ -222,6 +222,17 @@ public static class SessionCatalog
         ///    不知道"我明明选了硬件却没用上"—— 所以把这个事实也报出来。
         /// </summary>
         public bool EncoderHardware { get; set; }
+
+        /// <summary>
+        /// 广播模式下已连上的副屏平板。
+        ///
+        /// 界面靠它显示"现在有几块屏在放画面"，
+        /// 以及让用户选「把文件发给哪一块」。
+        /// </summary>
+        public List<Transport.PeerInfo> Peers { get; set; } = new();
+
+        /// <summary>是否开着广播模式。</summary>
+        public bool BroadcastMode { get; set; }
     }
 
     /// <summary>
@@ -243,7 +254,9 @@ public static class SessionCatalog
                                     string displayMode = "", List<string>? displayModes = null,
                                     bool encoderHardware = false,
                                     bool injectionTried = false, bool injectionWorks = false,
-                                    bool linkConnected = false)
+                                    bool linkConnected = false,
+                                    List<Transport.PeerInfo>? peers = null,
+                                    bool broadcastMode = false)
     {
         try
         {
@@ -269,6 +282,8 @@ public static class SessionCatalog
                 DisplayMode = displayMode ?? "",
                 DisplayModes = displayModes ?? new List<string>(),
                 EncoderHardware = encoderHardware,
+                Peers = peers ?? new List<Transport.PeerInfo>(),
+                BroadcastMode = broadcastMode,
             };
             File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
         }

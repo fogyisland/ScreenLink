@@ -63,12 +63,14 @@ public static class FileTransferChannel
     /// <summary>
     /// 请代理把这些文件发到平板。返回本次请求的 id（用来对上进度）。
     /// </summary>
-    public static string RequestSend(IEnumerable<string> paths)
+    /// <param name="target">发给哪台平板：空 = 主平板；非空 = 副屏 id（= 地址）。</param>
+    public static string RequestSend(IEnumerable<string> paths, string target = "")
     {
         var req = new SendRequest
         {
             Id = Guid.NewGuid().ToString("N"),
             Paths = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList(),
+            Target = target ?? "",
         };
         WriteAtomic(RequestPath, JsonSerializer.Serialize(req, Json));
         return req.Id;
@@ -83,7 +85,7 @@ public static class FileTransferChannel
     // 代理扫目录把 `file-browse-request-*.json` 全取走，结果写回同名的 result 文件。
 
     /// <summary>请代理列平板的某个目录（<paramref name="relPath"/> 为空 = 列可浏览的根）。</summary>
-    public static string RequestBrowseList(string relPath)
+    public static string RequestBrowseList(string relPath, string target = "")
     {
         string id = Guid.NewGuid().ToString("N");
         var req = new BrowseRequest
@@ -91,13 +93,14 @@ public static class FileTransferChannel
             Id = id,
             Kind = "list",
             RelPath = relPath ?? "",
+            Target = target ?? "",
         };
         WriteAtomic(BrowseRequestPath(id), JsonSerializer.Serialize(req, Json));
         return id;
     }
 
     /// <summary>请代理把平板的某个文件下载到电脑（落到接收目录）。</summary>
-    public static string RequestBrowseDownload(string relPath)
+    public static string RequestBrowseDownload(string relPath, string target = "")
     {
         string id = Guid.NewGuid().ToString("N");
         var req = new BrowseRequest
@@ -105,6 +108,7 @@ public static class FileTransferChannel
             Id = id,
             Kind = "get",
             RelPath = relPath ?? "",
+            Target = target ?? "",
         };
         WriteAtomic(BrowseRequestPath(id), JsonSerializer.Serialize(req, Json));
         return id;
@@ -283,6 +287,15 @@ public sealed class SendRequest
 
     /// <summary>要发送的本地文件绝对路径（按顺序发）。</summary>
     public List<string> Paths { get; set; } = new();
+
+    /// <summary>
+    /// 发给**哪台**平板：空 = 主平板；非空 = 广播模式下那台副屏的 id（= 它的地址）。
+    ///
+    /// 空串是"主平板"而不是"所有平板" —— 广播时"发给所有"会把同一个文件
+    /// 发 N 遍（N 台平板各存一份），这通常是用户不想要的。
+    /// 想发给全部就用"全部平板"这个显式选项（界面会展开成 N 次请求）。
+    /// </summary>
+    public string Target { get; set; } = "";
 }
 
 /// <summary>界面 → 代理的浏览 / 下载请求。</summary>
@@ -295,6 +308,9 @@ public sealed class BrowseRequest
 
     /// <summary>平板上的相对路径（"" = 列根）。</summary>
     public string RelPath { get; set; } = "";
+
+    /// <summary>查哪台平板：空 = 主平板；非空 = 副屏 id（= 地址）。</summary>
+    public string Target { get; set; } = "";
 }
 
 /// <summary>代理 → 界面的浏览结果。</summary>

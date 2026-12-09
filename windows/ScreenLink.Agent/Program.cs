@@ -191,6 +191,8 @@ internal static class Program
             WifiPort = options.WifiPort,
             DiscoveryPort = options.DiscoveryPort,
             DiscoveryTimeoutMs = options.DiscoveryTimeoutMs,
+            BroadcastMode = options.BroadcastMode,
+            BroadcastMaxPeers = options.BroadcastMaxPeers,
             AndroidPackage = options.AndroidPackage,
             AndroidActivity = options.AndroidActivity,
         };
@@ -254,7 +256,10 @@ internal static class Program
         // ⚠️ reqId 非空 = 这是我们自己在「浏览平板」里请求的下载，
         //    那边（HandleBrowseAsync）会自己落盘并回 Ack —— 这里必须跳过，
         //    否则同一个文件会被落两次、还会多回一条 Ack。
-        runner.FileTransferReceived += (name, size, dataPath, reqId) =>
+        //
+        // ⚠️ sourceId 标明是**哪台**平板发来的（广播模式下有多台）：
+        //    回 Ack 必须回给它自己那条链路，回给主平板的话它永远收不到确认。
+        runner.FileTransferReceived += (name, size, dataPath, reqId, sourceId) =>
         {
             if (reqId.Length > 0) return;   // 浏览下载，交给 HandleBrowseAsync 处理
 
@@ -285,7 +290,7 @@ internal static class Program
                     fileReporter.RecordIncoming(Path.GetFileName(finalPath), actual, finalPath);
 
                     // 回 FileAck（携带我们保存的路径），让平板那边的发送流程收尾
-                    await runner.SendFileAckAsync(finalPath);
+                    await runner.SendFileAckAsync(finalPath, "", sourceId);
                 }
                 catch (Exception ex)
                 {
@@ -296,7 +301,7 @@ internal static class Program
             });
         };
 
-        runner.FileTransferAcked += (savedPath, reqId) =>
+        runner.FileTransferAcked += (savedPath, reqId, targetId) =>
         {
             // reqId 非空 = 我们请求的下载（平板回 Ack），那边自己记日志
             if (reqId.Length == 0)
@@ -343,7 +348,7 @@ internal static class Program
                     {
                         FileTransferChannel.ClearRequest();
                         if (req.Paths.Count > 0)
-                            await SendFilesAsync(runner, fileReporter, req.Paths, Log);
+                            await SendFilesAsync(runner, fileReporter, req.Paths, Log, req.Target);
                     }
                     else if (File.Exists(FileTransferChannel.RequestPath))
                     {
@@ -486,7 +491,9 @@ internal static class Program
                         displayMode: disp.Mode,
                         displayModes: disp.Modes,
                         encoderHardware: runner.EncoderIsHardware,
-                        linkConnected: runner.IsLinkConnected);
+                        linkConnected: runner.IsLinkConnected,
+                        peers: runner.BroadcastPeers,
+                        broadcastMode: runner.BroadcastMode);
                 }
                 catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
 
@@ -553,6 +560,16 @@ internal static class Program
                 runner.TouchReturn = now.TouchReturn;
                 Log($"配置变化：触摸回传 → {(now.TouchReturn ? "开" : "关")}");
             }
+            if (now.BroadcastMode != last.BroadcastMode)
+            {
+                runner.BroadcastMode = now.BroadcastMode;
+                Log($"配置变化：广播模式 → {(now.BroadcastMode ? "开（局域网所有平板）" : "关（只连一台）")}");
+            }
+            if (now.BroadcastMaxPeers != last.BroadcastMaxPeers)
+            {
+                runner.BroadcastMaxPeers = now.BroadcastMaxPeers;
+                Log($"配置变化：广播最多副屏数 → {now.BroadcastMaxPeers}");
+            }
             if (!string.Equals(now.Encoder, last.Encoder, StringComparison.OrdinalIgnoreCase))
             {
                 runner.EncoderPreference = ParseEncoderPreference(now.Encoder);
@@ -617,6 +634,8 @@ internal static class Program
             last.MaxHeight = now.MaxHeight;
             last.Sharpen = now.Sharpen;
             last.TouchReturn = now.TouchReturn;
+            last.BroadcastMode = now.BroadcastMode;
+            last.BroadcastMaxPeers = now.BroadcastMaxPeers;
             last.Source = now.Source;
             last.Encoder = now.Encoder;
             last.RateControl = now.RateControl;
@@ -1054,7 +1073,8 @@ internal static class Program
         LinkSessionRunner runner,
         FileTransferReporter reporter,
         IReadOnlyList<string> paths,
-        Action<string> log)
+        Action<string> log,
+        string target = "")
     {
         var existing = paths.Where(p => File.Exists(p)).ToList();
         if (existing.Count == 0)
@@ -1087,7 +1107,23 @@ internal static class Program
         }
 
         reporter.BeginBatch(existing.Count);
-        log($"文件发送: 共 {existing.Count} 个文件 -> 平板");
+
+        // 目标："" = 主平板，"all" = 所有平板，否则是某台副屏的地址
+        List<string> targets = ResolveTargets(runner, target);
+        if (targets.Count == 0)
+        {
+            reporter.EndBatch(false, "");
+            log("文件发送: 找不到目标平板");
+            return;
+        }
+
+        string targetName = target switch
+        {
+            "all" => $"所有平板（{targets.Count} 台）",
+            "" => "主平板",
+            _ => target,
+        };
+        log($"文件发送: 共 {existing.Count} 个文件 -> {targetName}");
 
         bool allOk = true;
         foreach (string path in existing)
@@ -1103,7 +1139,14 @@ internal static class Program
                 var progress = new Progress<(long Sent, long Total)>(
                     p => reporter.Progress(p.Sent, p.Total));
 
-                await runner.SendFileAsync(path, progress);
+                // 逐个目标发：同一时刻只允许一个传输（协议没有传输 id），
+                // 所以这里是串行的 —— 5 台平板传一个 100MB 的文件要 5 倍时间，
+                // 但绝不会把数据搅在一起。
+                foreach (string t in targets)
+                {
+                    await runner.SendFileAsync(path, progress, default, t);
+                }
+
                 reporter.FileDone(name, size, path);
                 log($"文件发送完成: {name}（{size} 字节）");
             }
@@ -1119,6 +1162,32 @@ internal static class Program
         // 批次失败的提示**不在 Core 里拼中文**（Core 无多语言，英文界面会露出中文）——
         // 留空 Message，界面用本地化的「发送失败」兜底；具体哪个文件失败看历史列表。
         reporter.EndBatch(allOk, "");
+    }
+
+    /// <summary>
+    /// 把界面上选的"目标"解析成实际要发的链路 id 列表。
+    ///
+    /// * ""   → 主平板（一条）
+    /// * "all" → 主平板 + 所有已连上的副屏
+    /// * 其它  → 那台副屏（地址）
+    /// </summary>
+    private static List<string> ResolveTargets(LinkSessionRunner runner, string target)
+    {
+        if (target == "all")
+        {
+            var list = new List<string> { "" };
+            list.AddRange(runner.BroadcastPeers
+                .Where(p => p.Connected)
+                .Select(p => p.Id));
+            return list;
+        }
+
+        if (target.Length == 0) return new List<string> { "" };
+
+        // 具体某台副屏：得确认它还连着
+        bool exists = runner.BroadcastPeers.Any(p =>
+            p.Id == target && p.Connected);
+        return exists ? new List<string> { target } : new List<string>();
     }
 
     /// <summary>
@@ -1180,7 +1249,7 @@ internal static class Program
             TaskCreationOptions.RunContinuationsAsynchronously);
 
         void OnList(string reqId, string relPath, List<FileRoot> roots,
-                    List<FileEntry> entries)
+                    List<FileEntry> entries, string sourceId)
         {
             if (reqId != req.Id) return;   // 不是这次的回复（可能有并发的旧请求）
             tcs.TrySetResult((roots, entries));
@@ -1189,7 +1258,7 @@ internal static class Program
         runner.RemoteListReceived += OnList;
         try
         {
-            await runner.RequestRemoteListAsync(req.Id, req.RelPath);
+            await runner.RequestRemoteListAsync(req.Id, req.RelPath, req.Target);
             var (roots, entries) = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             result.Roots = roots.Select(r => new BrowseRootInfo { Id = r.Id, Name = r.Name }).ToList();
@@ -1226,7 +1295,7 @@ internal static class Program
     {
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        void OnReceived(string name, long size, string tempPath, string reqId)
+        void OnReceived(string name, long size, string tempPath, string reqId, string sourceId)
         {
             if (reqId != req.Id) return;   // 不是这次请求的回传（别的传输）
 
@@ -1254,8 +1323,10 @@ internal static class Program
                     reporter.RecordIncoming(Path.GetFileName(finalPath), actual, finalPath);
                     log($"已下载平板文件: {finalPath}（{actual} 字节）");
 
-                    // 回 FileAck（带 reqId），平板的发送流程才会收尾
-                    await runner.SendFileAckAsync(finalPath, reqId);
+                    // 回 FileAck（带 reqId），平板的发送流程才会收尾。
+                    // ⚠️ 必须回给**它自己那条链路**（sourceId）——
+                    //    广播模式下有多台平板，回错就等于没回。
+                    await runner.SendFileAckAsync(finalPath, reqId, sourceId);
                     tcs.TrySetResult(finalPath);
                 }
                 catch (Exception ex)
@@ -1270,7 +1341,7 @@ internal static class Program
         runner.FileTransferReceived += OnReceived;
         try
         {
-            await runner.RequestRemoteFileAsync(req.Id, req.RelPath);
+            await runner.RequestRemoteFileAsync(req.Id, req.RelPath, req.Target);
             // 大文件下载得慢，给足时间（5 分钟）
             result.SavedPath = await tcs.Task.WaitAsync(TimeSpan.FromMinutes(5));
         }

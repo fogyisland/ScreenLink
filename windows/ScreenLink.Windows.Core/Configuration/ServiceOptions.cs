@@ -296,6 +296,31 @@ public sealed class ServiceOptions
     /// </summary>
     public int DiscoveryTimeoutMs { get; set; } = 3000;
 
+    /// <summary>
+    /// 是否**广播到局域网里的所有平板**。
+    ///
+    /// 关（默认）= 只连一台平板（现有行为，全功能）。
+    /// 开 = 主平板之外，把局域网里其它平板也接进来当"镜像副屏"：
+    /// 所有平板显示**同一个画面**（同一个显示器、同一个 Windows 会话），
+    /// 触摸回传也都注入同一个桌面 —— 这正是"多块副屏"的用法。
+    ///
+    /// ⚠️ 只在 **WiFi 模式**下有意义：USB 一根线只能接一台平板。
+    ///    所以 USB / auto 模式下这个开关会被忽略。
+    ///
+    /// 代价：
+    ///   * 局域网带宽 = 台数 × 码率（6 Mbps × 5 台 = 30 Mbps，WiFi 吃得消）；
+    ///   * **CPU 不会乘以台数** —— 采集和编码只有一份，发给 N 台只是多几次 socket 写。
+    /// </summary>
+    public bool BroadcastMode { get; set; } = false;
+
+    /// <summary>
+    /// 广播模式下最多接几台平板（0 = 不限）。
+    ///
+    /// 限个数的意义：教室里 30 台平板全接上，网卡会被打满，
+    /// 而且每一帧都要 N 次 socket 写。默认给个保守值。
+    /// </summary>
+    public int BroadcastMaxPeers { get; set; } = 8;
+
     /// <summary>是否由服务自动在交互式会话中拉起代理。</summary>
     public bool AutoLaunchAgent { get; set; } = true;
 

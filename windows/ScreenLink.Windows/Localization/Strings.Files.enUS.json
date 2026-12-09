@@ -13,6 +13,16 @@
   "Files_Btn_Send": "Send to tablet",
   "Files_Btn_OpenReceive": "Open receive folder",
 
+  "Files_Target_Label": "Send to",
+  "Files_Target_Primary": "Main tablet",
+  "Files_Target_PrimaryNamed": "Main tablet ({0})",
+  "Files_Target_Peer": "{0}{1}",
+  "Files_Target_Offline": " (offline)",
+  "Files_Target_All": "All tablets",
+  "Files_Target_PrimaryHint": "Files go to the main tablet.",
+  "Files_Target_PeerHint": "Files go to the selected tablet.",
+  "Files_Target_AllHint": "Every file is sent to every tablet.",
+
   "Files_Pick_Title": "Choose files to send",
 
   "Files_Progress_Title": "Sending",

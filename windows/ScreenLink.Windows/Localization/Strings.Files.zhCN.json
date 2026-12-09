@@ -13,6 +13,16 @@
   "Files_Btn_Send": "发送到平板",
   "Files_Btn_OpenReceive": "打开接收目录",
 
+  "Files_Target_Label": "发给",
+  "Files_Target_Primary": "主平板",
+  "Files_Target_PrimaryNamed": "主平板（{0}）",
+  "Files_Target_Peer": "{0}{1}",
+  "Files_Target_Offline": "（未连接）",
+  "Files_Target_All": "所有平板",
+  "Files_Target_PrimaryHint": "文件发到主平板。",
+  "Files_Target_PeerHint": "文件发到选中的那台平板。",
+  "Files_Target_AllHint": "每个文件都会发给每一台平板。",
+
   "Files_Pick_Title": "选择要发送的文件",
 
   "Files_Progress_Title": "正在发送",

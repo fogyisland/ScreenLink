@@ -56,13 +56,39 @@ public static class LanDiscovery
         string? preferredHost = null,
         CancellationToken ct = default)
     {
+        var all = await DiscoverAllAsync(discoveryPort, timeoutMs, preferredHost, ct);
+        return all.Count > 0 ? all[0] : null;
+    }
+
+    /// <summary>
+    /// 广播探测，收齐窗口期内的**所有**应答。
+    ///
+    /// 广播模式下要用这个：Windows 发一个探测包，局域网里**每台**平板都会
+    /// 单播回一个（平板端的应答逻辑是"谁问回谁"，见 Android 的
+    /// <c>LanDiscoveryResponder</c>），所以一次探测就能把全场平板都找出来。
+    ///
+    /// ⚠️ 收到多少台取决于网络环境：开了 AP 隔离 / 客户端隔离的路由器
+    ///    可能一台都收不到；跨网段同理。所以发现失败时仍然是"一台都没有"，
+    ///    不会给出误导性的部分结果。
+    ///
+    /// 结果按**首次应答顺序**返回（不是按地址排序）——
+    /// 这样"第一台"就是最先应答的那台，和单台模式的直觉一致。
+    /// </summary>
+    public static async Task<List<FoundTablet>> DiscoverAllAsync(
+        int discoveryPort = 5001,
+        int timeoutMs = 3000,
+        string? preferredHost = null,
+        CancellationToken ct = default)
+    {
+        var result = new List<FoundTablet>();
+
         // 手填了地址就别广播了：用户已经告诉我们住址，
         // 直接试探（跨网段 / 客户端隔离时广播根本没用）。
         if (!string.IsNullOrWhiteSpace(preferredHost))
         {
             string host = preferredHost.Trim();
             if (IPAddress.TryParse(host, out _))
-                return new FoundTablet(host, host, 0);   // 端口由调用方决定
+                return new List<FoundTablet> { new FoundTablet(host, host, 0) };  // 端口由调用方决定
         }
 
         byte[] probe = Encoding.UTF8.GetBytes(ProbeText);
@@ -85,6 +111,8 @@ public static class LanDiscovery
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
 
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         try
         {
             while (true)
@@ -92,18 +120,16 @@ public static class LanDiscovery
                 UdpReceiveResult r = await udp.ReceiveAsync(timeoutCts.Token);
                 string text = Encoding.UTF8.GetString(r.Buffer);
                 FoundTablet? t = ParseReply(text, r.RemoteEndPoint.Address.ToString());
-                if (t is not null) return t;
-                // 不是我们的协议包（别的程序在本端口上乱发）→ 继续等
+                if (t is null) continue;   // 不是我们的协议包 → 继续等
+
+                // 同一台平板可能因为多网卡 / 定向广播回了两次 → 按地址去重
+                if (seen.Add(t.Address)) result.Add(t);
             }
         }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-        catch (SocketException)
-        {
-            return null;
-        }
+        catch (OperationCanceledException) { /* 窗口到了，正常结束 */ }
+        catch (SocketException) { /* 收包出错，到此为止 */ }
+
+        return result;
     }
 
     /// <summary>解析平板的应答；不是我们的包就返回 null。</summary>

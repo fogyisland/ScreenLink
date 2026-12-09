@@ -75,6 +75,20 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public int DiscoveryTimeoutMs { get; set; } = 3000;
 
     /// <summary>
+    /// 是否**广播到局域网里的所有平板**。
+    ///
+    /// 关（默认）= 只连一台平板（现有行为，全功能）。
+    /// 开 = 主平板之外，把局域网里其它平板也接进来当"镜像副屏"：
+    /// 所有平板显示**同一个画面**（同一个显示器、同一个 Windows 会话）。
+    ///
+    /// ⚠️ 只在 WiFi 模式有意义（USB 一根线只能接一台）。
+    /// </summary>
+    public bool BroadcastMode { get; set; }
+
+    /// <summary>广播模式下最多接几台副屏（0 = 不限）。</summary>
+    public int BroadcastMaxPeers { get; set; } = 8;
+
+    /// <summary>
     /// 平板端 App 的包名（自动拉起用）。
     ///
     /// ⚠️ 配置里的 <c>AndroidPackage</c> / <c>AndroidActivity</c> 以前**谁都不读** ——
@@ -231,6 +245,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             ActiveTransport = "wifi";
             await _link.AttachClientAsync(client, ct);
+
+            // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉。
+            // ⚠️ 平板主动连进来这条路也要记：不然广播会把同一台平板
+            //    当成"另一台"再连一次（平板只接受一条连接，第二条会被拒）。
+            try
+            {
+                if (client.Client.RemoteEndPoint is IPEndPoint ep) PrimaryAddress = ep.Address.ToString();
+            }
+            catch { }
+
             Log?.Invoke($"平板主动连入（{who}），开始推流");
 
             await SendSessionListAsync(ct);
@@ -266,6 +290,61 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     private readonly AdbTunnel _adb;
     private readonly LinkSession _link = new();
+
+    // ------------------------------------------------------------------
+    // 广播（多平板）
+    //
+    // 主链路 `_link` 完全保持原样 —— 它是"主平板"，拥有全部功能
+    // （会话切换、显示器选择、文件传输目标…）。
+    //
+    // 副屏平板放在 `_peers` 里：只接收画面 + 回传输入 + 参与文件传输，
+    // 显示的是**同一个画面**（由主平板的决策同步过去）。
+    //
+    // 采集和编码只有一份（`_capture` / `_encoder`），
+    // 所以**CPU 不会乘以台数** —— 只是每帧多几次 socket 写。
+    // ------------------------------------------------------------------
+
+    private readonly List<TabletPeer> _peers = new();
+    private readonly object _peersLock = new();
+    private CancellationTokenSource? _peersCts;
+    private Task? _peersTask;
+
+    /// <summary>
+    /// 当前连着的副屏平板（对外只读快照，给界面显示）。
+    /// </summary>
+    public List<PeerInfo> BroadcastPeers
+    {
+        get
+        {
+            lock (_peersLock)
+                return _peers.Select(p => p.ToInfo()).ToList();
+        }
+    }
+
+    /// <summary>主平板当前的地址（用来在发现结果里跳过它）。空 = 还没连上。</summary>
+    public string PrimaryAddress { get; private set; } = "";
+
+    /// <summary>
+    /// 主平板的 id（空串）。
+    ///
+    /// 文件传输靠它区分"这是主平板发来的"和"这是某台副屏发来的"。
+    /// 用空串而不是 "primary"：空串 = 走默认路径（主平板），
+    /// 老代码不传这个参数时行为不变。
+    /// </summary>
+    public const string PrimaryId = "";
+
+    /// <summary>
+    /// 按 id 找一条链路（主平板 = 空 id）。
+    ///
+    /// 文件传输要用：平板发过来的文件必须回 Ack 给**它自己那条链路**，
+    /// 回给主平板的话，发起方永远收不到确认（它的发送会一直挂着）。
+    /// </summary>
+    private LinkSession? FindLink(string targetId)
+    {
+        if (string.IsNullOrEmpty(targetId)) return _link;
+        lock (_peersLock)
+            return _peers.FirstOrDefault(p => p.Id == targetId)?.Link;
+    }
 
     /// <summary>
     /// 输入注入后端。
@@ -874,26 +953,29 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public event Action<string, long>? FileTransferStarted;
 
     /// <summary>
-    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**、reqId。
+    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**、reqId、来源 id。
     ///
     /// ⚠️ 传的是磁盘上的临时文件路径，不是 byte[]（大文件整进内存会 OOM）。
     /// 调用方把它移到最终位置、删掉临时文件，然后回 <see cref="SendFileAckAsync"/>。
     ///
     /// reqId 为空 = 平板主动发的；非空 = 我们请求的下载（见 <see cref="RequestRemoteFileAsync"/>）。
+    ///
+    /// **来源 id**：空 = 主平板；非空 = 广播模式下的某台副屏（值是它的地址）。
+    /// 回 Ack 时必须用同一个 id —— 回给主平板的话，发起方永远收不到确认。
     /// </summary>
-    public event Action<string, long, string, string>? FileTransferReceived;
+    public event Action<string, long, string, string, string>? FileTransferReceived;
 
     /// <summary>
     /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
-    /// 第二个参数是这轮传输的 reqId。
+    /// 第二个参数是这轮传输的 reqId，第三个是目标平板的 id。
     /// </summary>
-    public event Action<string, string>? FileTransferAcked;
+    public event Action<string, string, string>? FileTransferAcked;
 
     /// <summary>
     /// 收到平板的目录列表（回复 <see cref="RequestRemoteListAsync"/>）。
-    /// 参数：reqId、相对路径、可浏览的根（只有列根时非空）、条目。
+    /// 参数：reqId、相对路径、可浏览的根（只有列根时非空）、条目、来源平板 id。
     /// </summary>
-    public event Action<string, string, List<FileRoot>, List<FileEntry>>? RemoteListReceived;
+    public event Action<string, string, List<Protocol.FileRoot>, List<Protocol.FileEntry>, string>? RemoteListReceived;
 
     /// <summary>最近一次测到的链路往返延迟（毫秒，Ping/Pong）。</summary>
     public double LinkRttMs => _link.RttMs;
@@ -994,10 +1076,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _link.CtrlAltDelReceived += OnCtrlAltDel;
         _link.RemoteLogonReceived += OnRemoteLogon;
         _link.FileTransferStarted += (name, size) => FileTransferStarted?.Invoke(name, size);
-        _link.FileTransferReceived += (name, size, data, reqId) => FileTransferReceived?.Invoke(name, size, data, reqId);
-        _link.FileTransferAcked += (savedPath, reqId) => FileTransferAcked?.Invoke(savedPath, reqId);
+        _link.FileTransferReceived += (name, size, data, reqId) =>
+            FileTransferReceived?.Invoke(name, size, data, reqId, PrimaryId);
+        _link.FileTransferAcked += (savedPath, reqId) => FileTransferAcked?.Invoke(savedPath, reqId, PrimaryId);
         _link.RemoteListReceived += (reqId, relPath, roots, entries) =>
-            RemoteListReceived?.Invoke(reqId, relPath, roots, entries);
+            RemoteListReceived?.Invoke(reqId, relPath, roots, entries, PrimaryId);
 
         // 桌面 attach 的结果变化时记一笔 ——
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
@@ -1029,6 +1112,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _frameIntervalMs = 1000.0 / Math.Max(1, Fps);
 
         _superviseTask = Task.Run(() => SuperviseAsync(_cts.Token));
+
+        // 广播：另起一个循环去发现并连接副屏平板。
+        // 与主链路**完全独立** —— 副屏连不上 / 变慢都不影响主链路。
+        _peersCts = new CancellationTokenSource();
+        _peersTask = Task.Run(() => PeerSuperviseAsync(_peersCts.Token));
     }
 
     /// <summary>
@@ -1068,8 +1156,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public async Task StopAsync()
     {
         try { _cts?.Cancel(); } catch { }
+        try { _peersCts?.Cancel(); } catch { }
 
         _link.Disconnect();
+
+        // 副屏也要断开（否则它们的 socket 还开着，端口不释放）
+        await DisconnectAllPeersAsync();
 
         if (_superviseTask is not null)
         {
@@ -1079,11 +1171,18 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             try { await _streamTask; } catch { }
         }
+        if (_peersTask is not null)
+        {
+            try { await _peersTask; } catch { }
+        }
 
         _superviseTask = null;
         _streamTask = null;
+        _peersTask = null;
         _cts?.Dispose();
         _cts = null;
+        _peersCts?.Dispose();
+        _peersCts = null;
     }
 
     /// <summary>
@@ -1423,6 +1522,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             ActiveTransport = "wifi";
             await _link.ConnectAsync(addr, port, ct);
+            // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉
+            PrimaryAddress = addr.ToString();
             Log?.Invoke($"已连接平板端，开始推流（WiFi {addr}:{port}）");
             // WiFi 模式下不一定有 adb，平板分辨率靠平板端自己上报（Ready 消息）
             await SendSessionListAsync(ct);
@@ -1876,6 +1977,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             LastSendMs = sendSw.Elapsed.TotalMilliseconds;
             _lastFrameSentAt = DateTime.UtcNow;
 
+            // 广播：同一帧也发给所有副屏平板。
+            //
+            // ⚠️ 这里**不能 await** —— 副屏的发送是"发了就忘"的
+            //    （慢的那台会自己丢帧，见 BroadcastFrameToPeers）。
+            //    一台卡住的副屏绝不能拖慢主平板的画面。
+            BroadcastFrameToPeers(au, ct);
+
             // 实测帧率（1 秒滑动窗口）
             //
             // ⚠️ 必须用 `Stopwatch.GetTimestamp()`，不能用 `sw.ElapsedTicks` ——
@@ -1993,6 +2101,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             Log?.Invoke($"发送状态失败: {ex.Message}");
         }
+
+        // 广播：状态也要同步给副屏（副屏上也会显示"输入不可用"等提示）
+        await SyncToPeersAsync(l => l.SendStatusAsync(flags, ct), ct);
     }
 
     /// <summary>上一次发送的状态标志。</summary>
@@ -2010,8 +2121,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// 注意：只有**已建立的链路**（连接/手动连接）上有效。
     /// </summary>
     /// <param name="progress">每块发完回调一次（已发字节, 总字节）。可为 null。</param>
+    /// <param name="targetId">发给哪台平板：空 = 主平板；非空 = 广播模式下的副屏 id（= 地址）。</param>
     public Task SendFileAsync(string filePath, IProgress<(long Sent, long Total)>? progress = null,
-                              CancellationToken ct = default)
+                              CancellationToken ct = default, string targetId = "")
     {
         var info = new FileInfo(filePath);
         if (!info.Exists)
@@ -2020,13 +2132,19 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         long size = info.Length;
         string name = Path.GetFileName(filePath);
 
-        return SendFileChunkedAsync(name, size, filePath, progress, ct);
+        return SendFileChunkedAsync(name, size, filePath, progress, ct, targetId);
     }
 
     private async Task SendFileChunkedAsync(string name, long size, string filePath,
-                                            IProgress<(long, long)>? progress, CancellationToken ct)
+                                            IProgress<(long, long)>? progress, CancellationToken ct,
+                                            string targetId = "")
     {
-        await _link.SendFileBeginAsync(name, size, ct);
+        var link = FindLink(targetId)
+                   ?? throw new IOException(targetId.Length == 0
+                       ? "链路未连接"
+                       : $"找不到平板 {targetId}");
+
+        await link.SendFileBeginAsync(name, size, ct);
 
         var buffer = new byte[ProtocolCodec.FileChunkSize];
         await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, ProtocolCodec.FileChunkSize, true);
@@ -2034,12 +2152,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         int n;
         while ((n = await fs.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
         {
-            await _link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
+            await link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
             sent += n;
             progress?.Report((sent, size));
         }
 
-        await _link.SendFileEndAsync(ct);
+        await link.SendFileEndAsync(ct);
     }
 
     /// <summary>对端确认收到文件已保存（回复 FileEnd 的回执）。</summary>
@@ -2049,6 +2167,21 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>带 reqId 的 FileAck —— 对端用它配对请求。</summary>
     public Task SendFileAckAsync(string savedPath, string reqId, CancellationToken ct = default)
         => _link.SendFileAckAsync(savedPath, reqId, ct);
+
+    /// <summary>
+    /// 给**指定那台平板**回 Ack。
+    ///
+    /// ⚠️ 广播模式下这一步很关键：平板发来的文件必须回给它自己那条链路，
+    ///    回给主平板的话，发起方永远收不到确认（它的发送会一直挂着，
+    ///    直到 120 秒超时）。
+    /// </summary>
+    public Task SendFileAckAsync(string savedPath, string reqId, string targetId,
+                                 CancellationToken ct = default)
+    {
+        var link = FindLink(targetId);
+        if (link is null) return Task.CompletedTask;   // 那台平板已经走了，没什么可回的
+        return link.SendFileAckAsync(savedPath, reqId, ct);
+    }
 
     // ------------------------------------------------------------------
     // 平板文件浏览（PC 端看平板上有哪些文件）
@@ -2061,6 +2194,321 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>请平板把某个文件发过来（平板用 FileBegin/Chunk/End 回传，带同一个 reqId）。</summary>
     public Task RequestRemoteFileAsync(string reqId, string relPath, CancellationToken ct = default)
         => _link.RequestRemoteFileAsync(reqId, relPath, ct);
+
+    /// <summary>请**指定那台**平板列目录（<paramref name="targetId"/> 空 = 主平板）。</summary>
+    public Task RequestRemoteListAsync(string reqId, string relPath, string targetId,
+                                        CancellationToken ct = default)
+    {
+        var link = FindLink(targetId);
+        if (link is null) throw new IOException("目标平板未连接");
+        return link.RequestRemoteListAsync(reqId, relPath, ct);
+    }
+
+    /// <summary>请**指定那台**平板把某个文件发过来。</summary>
+    public Task RequestRemoteFileAsync(string reqId, string relPath, string targetId,
+                                       CancellationToken ct = default)
+    {
+        var link = FindLink(targetId);
+        if (link is null) throw new IOException("目标平板未连接");
+        return link.RequestRemoteFileAsync(reqId, relPath, ct);
+    }
+
+    // ------------------------------------------------------------------
+    // 广播：副屏平板的管理
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 副屏平板的监督循环：定期发现局域网里的平板，把还没连上的接进来。
+    ///
+    /// ⚠️ 这个循环**完全独立于主链路**：
+    ///   * 副屏连不上 → 只是它自己没有画面，主平板不受任何影响；
+    ///   * 副屏变慢 → 帧会被丢掉（见 <see cref="TabletPeer.Sending"/>），
+    ///     主平板的画面不会被拖慢。
+    /// 这是"一台坏平板不能拖垮全场"的关键。
+    /// </summary>
+    private async Task PeerSuperviseAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (!BroadcastMode || !IsWifiMode)
+                {
+                    // 模式关了 → 把副屏都断开（别让用户以为还在广播）
+                    await DisconnectAllPeersAsync();
+                    await Task.Delay(1000, ct);
+                    continue;
+                }
+
+                var found = await LanDiscovery.DiscoverAllAsync(
+                    DiscoveryPort > 0 ? DiscoveryPort : 5001,
+                    1500, null, ct);
+
+                if (found.Count > 0)
+                {
+                    string primary = PrimaryAddress;
+                    int max = BroadcastMaxPeers > 0 ? BroadcastMaxPeers : int.MaxValue;
+
+                    foreach (var t in found)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        // 主平板不在副屏名单里
+                        if (primary.Length > 0 &&
+                            string.Equals(t.Address, primary, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (PeersCount() >= max) break;
+                        await EnsurePeerAsync(t, ct);
+                    }
+                }
+
+                // 清掉连不上的（地址已经不在发现结果里，或一直连不上）
+                await PruneDeadPeersAsync(found);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                Log?.Invoke($"广播：副屏发现失败: {ex.Message}");
+            }
+
+            try { await Task.Delay(3000, ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    /// <summary>
+    /// 现在是不是真的走 WiFi（广播只在这种情况下有意义）。
+    ///
+    /// ⚠️ **看实际用的链路，不看配置里的模式**：
+    ///    配置是 "auto" 时，实际可能走 USB（插着线）也可能走 WiFi（没插线）。
+    ///    按配置判断的话，"auto + 没插线" 这种最常见的组合就没法广播了。
+    /// </summary>
+    private bool IsWifiMode => ActiveTransport == "wifi";
+
+    private int PeersCount()
+    {
+        lock (_peersLock) return _peers.Count;
+    }
+
+    /// <summary>确保某台平板作为副屏连着（没连就起一条连接任务）。</summary>
+    private Task EnsurePeerAsync(LanDiscovery.FoundTablet t, CancellationToken ct)
+    {
+        TabletPeer? peer;
+        lock (_peersLock)
+        {
+            peer = _peers.FirstOrDefault(p =>
+                string.Equals(p.Address, t.Address, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (peer is not null)
+        {
+            if (peer.Connected) return Task.CompletedTask;
+            // 已经在连了 / 刚失败过，别疯狂重试
+            if (peer.ConnectCts is not null) return Task.CompletedTask;
+            if ((DateTime.UtcNow - peer.LastTryAt).TotalSeconds < 5) return Task.CompletedTask;
+            peer.LastTryAt = DateTime.UtcNow;
+        }
+        else
+        {
+            peer = new TabletPeer(t.Address, t.Name.Length > 0 ? t.Name : t.Address, t.Address,
+                                  t.Port > 0 ? t.Port : WifiPort);
+            lock (_peersLock) _peers.Add(peer);
+            peer.LastTryAt = DateTime.UtcNow;
+            Log?.Invoke($"广播：发现平板 {peer.Name}（{peer.Address}）");
+        }
+
+        WirePeerEvents(peer);
+
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        peer.ConnectCts = cts;
+        _ = Task.Run(() => ConnectPeerAsync(peer, cts));
+        return Task.CompletedTask;
+    }
+
+    /// <summary>连一台副屏平板（连上后做握手；失败就断开，等下一轮重试）。</summary>
+    private async Task ConnectPeerAsync(TabletPeer peer, CancellationTokenSource cts)
+    {
+        try
+        {
+            if (!IPAddress.TryParse(peer.Address, out var addr))
+            {
+                Log?.Invoke($"广播：{peer.Address} 不是合法 IP，跳过");
+                return;
+            }
+
+            await peer.Link.ConnectAsync(addr, peer.Port, cts.Token);
+
+            // 副屏要知道流参数才能解码 —— 把主平板的那份同步过去
+            if (_link.PendingStream is not null)
+                await peer.Link.SendStreamConfigAsync(_link.PendingStream, cts.Token);
+            if (_link.PendingParams is not null)
+                await peer.Link.SendVideoParamsAsync(_link.PendingParams, cts.Token);
+
+            await SendSessionListAsync(cts.Token);
+            await SendDisplayListAsync(cts.Token);
+            await SendStatusAsync(cts.Token);
+
+            Log?.Invoke($"广播：副屏已连接 {peer.Name}（{peer.Address}）");
+        }
+        catch (OperationCanceledException) { /* 正常取消 */ }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"广播：连接副屏 {peer.Address} 失败: {ex.Message}");
+            try { peer.Link.Disconnect(); } catch { }
+        }
+        finally
+        {
+            peer.ConnectCts = null;
+            cts.Dispose();
+        }
+    }
+
+    /// <summary>断开所有副屏（广播关掉时调用）。</summary>
+    private async Task DisconnectAllPeersAsync()
+    {
+        List<TabletPeer> peers;
+        lock (_peersLock)
+        {
+            peers = _peers.ToList();
+            _peers.Clear();
+        }
+
+        foreach (var p in peers)
+        {
+            try { p.ConnectCts?.Cancel(); } catch { }
+            try { p.Link.Disconnect(); } catch { }
+            try { await p.Link.DisposeAsync(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 清掉已经不可用的副屏。
+    ///
+    /// 判据：这一轮发现里没有它了，而且它当前也是断开的 —— 那就是
+    /// 「平板关机 / 离开 WiFi 了」，留着只会让列表里挂一个僵尸。
+    /// </summary>
+    private Task PruneDeadPeersAsync(List<LanDiscovery.FoundTablet> found)
+    {
+        lock (_peersLock)
+        {
+            var dead = _peers.Where(p =>
+                !p.Connected &&
+                p.ConnectCts is null &&
+                !found.Any(f => string.Equals(f.Address, p.Address, StringComparison.OrdinalIgnoreCase))
+            ).ToList();
+
+            foreach (var p in dead) _peers.Remove(p);
+            foreach (var p in dead)
+            {
+                try { p.Link.DisposeAsync().GetAwaiter().GetResult(); } catch { }
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 把一帧视频发给所有副屏平板。
+    ///
+    /// ⚠️ **慢的副屏不能拖慢主平板**：
+    ///   * 上一帧还没发完 → 这一帧直接丢掉（不排队）；
+    ///   * 发送失败 → 断开那台副屏，不影响其它平板。
+    /// 主平板的发送在 <see cref="StreamLoopAsync"/> 里是 await 的，
+    /// 这里如果也 await 全部副屏，一台卡住的平板就能让全场画面变卡。
+    /// </summary>
+    private void BroadcastFrameToPeers(byte[] annexB, CancellationToken ct)
+    {
+        List<TabletPeer> peers;
+        lock (_peersLock)
+        {
+            if (_peers.Count == 0) return;
+            peers = _peers.Where(p => p.Connected).ToList();
+        }
+
+        foreach (var p in peers)
+        {
+            // 上一帧还没发完 → 丢这一帧（副屏少几帧没关系，主屏卡住才是灾难）
+            if (Interlocked.CompareExchange(ref p.Sending, 1, 0) != 0) continue;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await p.Link.SendVideoFrameAsync(annexB, ct);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Log?.Invoke($"广播：发给副屏 {p.Address} 失败: {ex.Message}");
+                    try { p.Link.Disconnect(); } catch { }
+                }
+                finally
+                {
+                    Volatile.Write(ref p.Sending, 0);
+                }
+            });
+        }
+    }
+
+    /// <summary>
+    /// 把一条控制消息（会话列表 / 显示器列表 / 状态 / 流参数）同步给所有副屏。
+    ///
+    /// 广播的语义是"所有平板显示同一个画面"，所以这些决定由主平板做出，
+    /// 结果同步给副屏。
+    /// </summary>
+    private async Task SyncToPeersAsync(Func<LinkSession, Task> send, CancellationToken ct)
+    {
+        List<TabletPeer> peers;
+        lock (_peersLock) peers = _peers.Where(p => p.Connected).ToList();
+
+        foreach (var p in peers)
+        {
+            try { await send(p.Link); }
+            catch (Exception ex) { Log?.Invoke($"广播：同步副屏 {p.Address} 失败: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>
+    /// 把某台副屏的事件接到和主平板**同一套**处理器上。
+    ///
+    /// 为什么可以直接复用：广播的语义是"所有平板显示同一个画面"，
+    /// 所以：
+    ///   * 触摸/按键 → 注入同一个桌面（多块副屏共用一个桌面，这正是用途）；
+    ///   * 「切换到某个 Windows 会话」→ 整个广播一起切（会话是全局的）；
+    ///   * 「切换到某个显示器」→ 整个广播一起切（画面是同一个）。
+    /// </summary>
+    private void WirePeerEvents(TabletPeer peer)
+    {
+        var link = peer.Link;
+
+        link.Log += msg => Log?.Invoke($"[广播 {peer.Address}] {msg}");
+        link.InputReceived += OnInput;
+        link.SelectSessionReceived += id =>
+        {
+            Log?.Invoke($"广播：副屏 {peer.Address} 请求切换到会话 {id}");
+            SelectSessionRequested?.Invoke(id);
+        };
+        link.SelectDisplayReceived += OnSelectDisplay;
+        link.KeyEventReceived += (vk, ch, down, mods) => OnKeyEvent(vk, ch, down, mods);
+        link.CtrlAltDelReceived += OnCtrlAltDel;
+        link.RemoteLogonReceived += OnRemoteLogon;
+        link.OptionsChanged += on => TouchReturnChanged?.Invoke(on);
+
+        // 文件传输：来源 id 必须是**这台副屏的 id**，回 Ack 时才能回给它自己
+        link.FileTransferStarted += (name, size) =>
+            FileTransferStarted?.Invoke(name, size);
+        link.FileTransferReceived += (name, size, data, reqId) =>
+            FileTransferReceived?.Invoke(name, size, data, reqId, peer.Id);
+        link.FileTransferAcked += (savedPath, reqId) =>
+            FileTransferAcked?.Invoke(savedPath, reqId, peer.Id);
+        link.RemoteListReceived += (reqId, relPath, roots, entries) =>
+            RemoteListReceived?.Invoke(reqId, relPath, roots, entries, peer.Id);
+
+        link.DeviceInfoReceived += (name, w, h) =>
+        {
+            peer.Name = name.Length > 0 ? name : peer.Name;
+            Log?.Invoke($"广播：副屏 {peer.Address} 上报分辨率 {w}x{h}");
+        };
+    }
 
     /// <summary>
     /// 确保知道平板的原生分辨率。
@@ -2125,6 +2573,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             Log?.Invoke($"发送会话列表失败: {ex.Message}");
         }
+
+        // 广播：副屏也要能看到会话列表（万一它想切换）
+        await SyncToPeersAsync(
+            l => l.SendSessionListAsync(CurrentSessionId, sessions, ct), ct);
     }
 
     // ------------------------------------------------------------------
@@ -2145,9 +2597,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>发送可投屏的显示器列表（平板端拿它显示"主屏 / 副屏"选择器）。</summary>
     private async Task SendDisplayListAsync(CancellationToken ct)
     {
+        List<DisplayEntry> displays;
         try
         {
-            var displays = ScreenCapture.ListDisplays()
+            displays = ScreenCapture.ListDisplays()
                 .Where(d => d.IsAttached)
                 .Select(d => new DisplayEntry
                 {
@@ -2170,7 +2623,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         catch (Exception ex)
         {
             Log?.Invoke($"发送显示器列表失败: {ex.Message}");
+            return;
         }
+
+        // 广播：副屏的显示器选择器也要能填（切的是同一个画面）
+        await SyncToPeersAsync(l => l.SendDisplayListAsync(displays, ct), ct);
     }
 
     /// <summary>
@@ -2230,6 +2687,17 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         await _link.SendStreamConfigAsync(_link.PendingStream, ct);
         await _link.SendVideoParamsAsync(_link.PendingParams, ct);
         _streamConfigSent = true;
+
+        // 广播：副屏的解码器也要按新分辨率重建
+        var stream = _link.PendingStream;
+        var pars = _link.PendingParams;
+        await SyncToPeersAsync(async l =>
+        {
+            l.PendingStream = stream;
+            l.PendingParams = pars;
+            await l.SendStreamConfigAsync(stream, ct);
+            await l.SendVideoParamsAsync(pars, ct);
+        }, ct);
     }
 
     /// <summary>

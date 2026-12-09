@@ -621,6 +621,19 @@
                                                            x:Name="LocalIpHint" Style="{StaticResource CardHint}"
                                                            Margin="0,6,0,0" TextWrapping="Wrap"/>
                                             </Grid>
+
+                                            <!-- 广播：把画面同时发给局域网里的所有平板 -->
+                                            <Border x:Name="BroadcastBox" Margin="0,14,0,0"
+                                                    BorderBrush="#2C313A" BorderThickness="1"
+                                                    CornerRadius="8" Padding="12,10">
+                                                <StackPanel>
+                                                    <CheckBox x:Name="BroadcastCheck" Content="{loc:Loc Key=Main_Broadcast_Check}"
+                                                              Foreground="#DCE0E8" Margin="0,0,0,0"
+                                                              Checked="OnBroadcastChanged" Unchecked="OnBroadcastChanged"/>
+                                                    <TextBlock x:Name="BroadcastHint" Style="{StaticResource CardHint}"
+                                                               Margin="24,6,0,0" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Border>
                                         </StackPanel>
                                     </Border>
 

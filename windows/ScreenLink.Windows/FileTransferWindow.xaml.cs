@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using ScreenLink.Windows.Core.Configuration;
 using ScreenLink.Windows.Localization;
@@ -62,6 +63,20 @@ public partial class FileTransferWindow : Window
         public string SizeText => IsDir ? "" : FormatSize(Size);
     }
 
+    /// <summary>
+    /// 一个可选的发送目标（哪块平板）。
+    /// </summary>
+    public sealed class TargetItem
+    {
+        /// <summary>目标 id：空 = 主平板；"all" = 所有平板；否则是副屏的地址。</summary>
+        public string Id { get; init; } = "";
+
+        /// <summary>给用户看的名字。</summary>
+        public string Label { get; init; } = "";
+
+        public override string ToString() => Label;
+    }
+
     private readonly ObservableCollection<QueueItem> _queue = new();
     private readonly ObservableCollection<HistoryRow> _history = new();
     private readonly ObservableCollection<TabletEntry> _tabletEntries = new();
@@ -82,6 +97,14 @@ public partial class FileTransferWindow : Window
 
     /// <summary>上次下载的文件名（用来在界面上提示"正在下载"）。</summary>
     private string _tabletDownloading = "";
+
+    /// <summary>
+    /// 当前选中的发送目标 id（空 = 主平板，"all" = 所有平板）。
+    /// </summary>
+    private string _targetId = "";
+
+    /// <summary>目标列表上次刷新时的签名（变了才重建下拉框，免得每 500ms 重建）。</summary>
+    private string _targetSignature = "";
 
     private DispatcherTimer? _timer;
 
@@ -134,6 +157,7 @@ public partial class FileTransferWindow : Window
     {
         RefreshFromStatus();
         RefreshLinkStatus();
+        RefreshTargets();
         RefreshTabletResult();
 
         // 每 30 秒清一次过期文件（代理被杀 / 窗口先关了 → 会留下孤儿文件）
@@ -173,12 +197,89 @@ public partial class FileTransferWindow : Window
             : Loc.Get("Files_Link_Disconnected");
     }
 
+    // ---------------- 发送目标（哪块平板） ----------------
+
+    /// <summary>
+    /// 刷新「发给谁」的下拉框。
+    ///
+    /// 目标来自代理写的健康文件（Peers 列表）—— 界面进程不持有链路，
+    /// 只能这样看。列表没变就不重建（每 500ms 重建会把用户的选择冲掉）。
+    /// </summary>
+    private void RefreshTargets()
+    {
+        if (TargetCombo is null) return;
+
+        var health = SessionCatalog.ReadHealth();
+        var peers = health?.Peers ?? new List<ScreenLink.Windows.Core.Transport.PeerInfo>();
+
+        string signature = string.Join("|", peers.Select(p => p.Id + ":" + p.Name + ":" + p.Connected));
+        if (signature == _targetSignature) return;
+        _targetSignature = signature;
+
+        string prev = _targetId;
+
+        TargetCombo.Items.Clear();
+        string mainName = health?.DeviceName ?? "";
+        TargetCombo.Items.Add(new TargetItem
+        {
+            Id = "",
+            Label = mainName.Length > 0
+                ? Loc.Get("Files_Target_PrimaryNamed", mainName)
+                : Loc.Get("Files_Target_Primary"),
+        });
+
+        foreach (var p in peers)
+        {
+            TargetCombo.Items.Add(new TargetItem
+            {
+                Id = p.Id,
+                Label = Loc.Get("Files_Target_Peer", p.Name.Length > 0 ? p.Name : p.Address,
+                                p.Connected ? "" : Loc.Get("Files_Target_Offline")),
+            });
+        }
+
+        // 广播模式下「发给所有」才有意义
+        if (peers.Count > 0)
+        {
+            TargetCombo.Items.Add(new TargetItem
+            {
+                Id = "all",
+                Label = Loc.Get("Files_Target_All"),
+            });
+        }
+
+        // 尽量保住用户原来的选择
+        int idx = TargetCombo.Items.Cast<TargetItem>()
+            .ToList().FindIndex(t => t.Id == prev);
+        TargetCombo.SelectedIndex = idx >= 0 ? idx : 0;
+    }
+
+    private void OnTargetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (TargetCombo?.SelectedItem is TargetItem item) _targetId = item.Id;
+        UpdateTargetHint();
+    }
+
+    private void UpdateTargetHint()
+    {
+        if (TargetHint is null) return;
+        TargetHint.Text = _targetId switch
+        {
+            "all" => Loc.Get("Files_Target_AllHint"),
+            "" => Loc.Get("Files_Target_PrimaryHint"),
+            _ => Loc.Get("Files_Target_PeerHint"),
+        };
+    }
+
+    /// <summary>浏览用哪台平板：选了具体副屏就用它，否则用主平板。</summary>
+    private string BrowseTargetId => _targetId == "all" ? "" : _targetId;
+
     // ---------------- 浏览平板文件 ----------------
 
     /// <summary>列平板的当前目录。</summary>
     private void RequestTabletList()
     {
-        _tabletReqId = FileTransferChannel.RequestBrowseList(_tabletPath);
+        _tabletReqId = FileTransferChannel.RequestBrowseList(_tabletPath, BrowseTargetId);
         TabletEmpty.Text = Loc.Get("Files_Tablet_Hint");
         TabletEmpty.Visibility = Visibility.Visible;
     }
@@ -300,7 +401,7 @@ public partial class FileTransferWindow : Window
             }
             else
             {
-                _tabletReqId = FileTransferChannel.RequestBrowseDownload(entry.RelPath);
+                _tabletReqId = FileTransferChannel.RequestBrowseDownload(entry.RelPath, BrowseTargetId);
                 _tabletDownloading = entry.Name;
                 TabletEmpty.Text = Loc.Get("Files_Tablet_Downloading", entry.Name);
                 TabletEmpty.Visibility = Visibility.Visible;
@@ -496,7 +597,7 @@ public partial class FileTransferWindow : Window
         var paths = _queue.Select(x => x.Path).ToList();
         try
         {
-            FileTransferChannel.RequestSend(paths);
+            FileTransferChannel.RequestSend(paths, _targetId);
         }
         catch (Exception ex)
         {

@@ -181,6 +181,15 @@ internal static class Program
             return await FileBrowseLoopbackTest.RunAsync();
         }
 
+        // 假平板：验证广播（多平板）链路 —— 一台真机 + 一个假的
+        if (args.Length > 0 && args[0] == "faketablet")
+        {
+            int udpPort = args.Length > 1 ? int.Parse(args[1]) : 5001;
+            int tcpPort = args.Length > 2 ? int.Parse(args[2]) : 5010;
+            int secs = args.Length > 3 ? int.Parse(args[3]) : 30;
+            return await FakeTablet.RunAsync(udpPort, tcpPort, secs);
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

@@ -1306,6 +1306,10 @@ public partial class MainWindow : Window
                 i => i.Value.Equals(o.LinkMode ?? "", StringComparison.OrdinalIgnoreCase));
             LinkModeCombo.SelectedItem = linkItem ?? LinkModeOptions[0];
             WifiHostBox.Text = o.WifiHost ?? "";
+
+            // 广播（WiFi 模式下才有意义）
+            if (BroadcastCheck is not null) BroadcastCheck.IsChecked = o.BroadcastMode;
+
             UpdateLinkModeUi();
         }
         finally
@@ -1342,6 +1346,9 @@ public partial class MainWindow : Window
             // 链路模式（USB / WiFi / 自动）
             o.LinkMode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
             o.WifiHost = (WifiHostBox.Text ?? "").Trim();
+
+            // 广播（只对 WiFi 有意义 —— USB 模式下界面已经把开关藏了）
+            o.BroadcastMode = BroadcastCheck?.IsChecked == true;
 
             if (RbWindow.IsChecked == true) o.Source = "window";
             else if (RbRegion.IsChecked == true)
@@ -2138,6 +2145,21 @@ public partial class MainWindow : Window
         // 只有 WiFi 可能用到地址；纯 USB 模式把这一块收起来，
         // 免得用户以为"这里要填什么"。
         WifiBox.Visibility = wifiUsed ? Visibility.Visible : Visibility.Collapsed;
+
+        // 广播只在 WiFi 模式有意义（USB 一根线只能接一台平板）——
+        // USB 模式下把这个开关藏起来并**强制关掉**，
+        // 否则用户勾上了却什么都没发生（因为代理会忽略它）。
+        if (BroadcastBox is not null)
+        {
+            bool broadcastUsable = wifiUsed;
+            BroadcastBox.Visibility = broadcastUsable ? Visibility.Visible : Visibility.Collapsed;
+            if (!broadcastUsable && BroadcastCheck is not null && BroadcastCheck.IsChecked == true)
+            {
+                BroadcastCheck.IsChecked = false;   // 会触发 OnBroadcastChanged
+            }
+        }
+        UpdateBroadcastHint();
+
         UpdateLocalIpHint();
         if (LinkModeHint is null) return;
 
@@ -2149,6 +2171,23 @@ public partial class MainWindow : Window
         };
 
         UpdateOverviewUi();
+    }
+
+    /// <summary>广播开关的说明文字。</summary>
+    private void UpdateBroadcastHint()
+    {
+        if (BroadcastHint is null) return;
+        BroadcastHint.Text = BroadcastCheck?.IsChecked == true
+            ? Loc.Get("Main_Broadcast_Hint_On")
+            : Loc.Get("Main_Broadcast_Hint_Off");
+    }
+
+    /// <summary>勾选/取消「广播到所有平板」。</summary>
+    private void OnBroadcastChanged(object sender, RoutedEventArgs e)
+    {
+        UpdateBroadcastHint();
+        if (!_uiReady) return;
+        ScheduleSave(Loc.Get("Main_Broadcast_Check"));
     }
 
     /// <summary>
