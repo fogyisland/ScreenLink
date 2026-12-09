@@ -36,6 +36,14 @@
   "Files_History_Empty": "No transfers yet.",
   "Files_History_Out": "To tablet",
   "Files_History_In": "To PC",
+  "Files_History_Open": "Open",
+  "Files_History_Hint": "Double-click a “To PC” entry to open the file.",
+
+  "Files_Receive_Where": "Received files are in:",
+  "Files_Receive_Open": "Open folder",
+  "Files_Receive_Count": "({0} file(s))",
+  "Files_Receive_Empty": "(no files yet)",
+  "Files_Open_Missing": "The file is gone:\n{0}",
 
   "Files_Tablet_Title": "Files on the tablet",
   "Files_Tablet_Hint": "Click a folder to enter, click a file to download it (saved to your receive folder).",

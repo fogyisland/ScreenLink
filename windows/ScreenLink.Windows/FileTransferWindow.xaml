@@ -206,15 +206,90 @@
             </Setter>
         </Style>
 
-        <!-- 历史记录一行：方向徽章 + 文件名 + 大小 + 时间 -->
+        <!-- 列表行（点一下进目录 / 下载文件）。
+             用真正的 Button 而不是 Border + MouseLeftButtonUp：
+               * Border 不可聚焦、没有 Invoke 模式 → 键盘和读屏软件根本点不到它
+                 （浏览平板文件只能靠鼠标，属于可访问性缺陷）；
+               * Button 天然有 Invoke，UIA 也能驱动，自动化测试能验证整条链路。
+             视觉上还是"一行"：透明背景 + 悬浮高亮，不画边框。 -->
+        <Style x:Key="RowButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="0,6"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                BorderBrush="#23262C" BorderThickness="0,0,0,1"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Stretch"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#20242B"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#20242B"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2A2F38"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 平板上的一个目录/文件。用 Button：可聚焦、可 Invoke、键盘也能进 -->
+        <DataTemplate x:Key="TabletRowTemplate">
+            <Button x:Name="RowBtn" Style="{StaticResource RowButton}"
+                    Tag="{Binding}"
+                    AutomationProperties.Name="{Binding Name}"
+                    Click="OnTabletItemClick">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0" Text="{Binding Icon}" FontSize="12.5"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#DCE0E8"
+                               FontSize="12.5" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Grid.Column="2" Text="{Binding SizeText}" Foreground="#6F7686"
+                               FontSize="11.5" VerticalAlignment="Center" Margin="10,0"/>
+                </Grid>
+            </Button>
+        </DataTemplate>
+
+        <!-- 历史记录一行：方向徽章 + 文件名 + 大小 + 时间 +（收到的）打开按钮 -->
         <DataTemplate x:Key="HistoryTemplate">
-            <Border Padding="0,6" BorderBrush="#23262C" BorderThickness="0,0,0,1">
+            <Button Tag="{Binding}" Click="OnHistoryRowClick"
+                    AutomationProperties.Name="{Binding Name}">
+                <Button.Style>
+                    <Style TargetType="Button" BasedOn="{StaticResource RowButton}">
+                        <Style.Triggers>
+                            <!-- 失败的记录整行变淡 -->
+                            <DataTrigger Binding="{Binding Ok}" Value="False">
+                                <Setter Property="Opacity" Value="0.6"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Button.Style>
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
+                        <!-- 「打开」按钮列固定宽度：没有按钮的行也要占住这块地方，
+                             否则那些行的时间列会一路顶到滚动条下面（参差不齐） -->
+                        <ColumnDefinition Width="76"/>
                     </Grid.ColumnDefinitions>
 
                     <Border Grid.Column="0" CornerRadius="4" Padding="6,2"
@@ -224,24 +299,23 @@
                     </Border>
 
                     <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#DCE0E8" FontSize="12.5"
-                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Path}"/>
 
                     <TextBlock Grid.Column="2" Text="{Binding SizeText}" Foreground="#79808E" FontSize="11.5"
                                VerticalAlignment="Center" Margin="10,0"/>
 
                     <TextBlock Grid.Column="3" Text="{Binding TimeText}" Foreground="#61687A" FontSize="11"
-                               VerticalAlignment="Center" MinWidth="66" TextAlignment="Right"/>
+                               VerticalAlignment="Center" MinWidth="80" TextAlignment="Right"
+                               Margin="0,0,8,0"/>
+
+                    <!-- 只有「发到电脑」的记录才有本地路径可打开 -->
+                    <Button Grid.Column="4" x:Name="OpenBtn" Content="{loc:Loc Key=Files_History_Open}"
+                            FontSize="11" Padding="10,3" Margin="10,0,0,0"
+                            VerticalAlignment="Center" Click="OnOpenHistoryClick"
+                            Visibility="{Binding OpenVisibility}"/>
                 </Grid>
-                <Border.Style>
-                    <Style TargetType="Border">
-                        <Style.Triggers>
-                            <DataTrigger Binding="{Binding Ok}" Value="False">
-                                <Setter Property="Opacity" Value="0.6"/>
-                            </DataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </Border.Style>
-            </Border>
+            </Button>
         </DataTemplate>
     </Window.Resources>
 
@@ -257,7 +331,7 @@
             <RowDefinition Height="Auto"/>   <!-- 5 底部：接收目录 -->
         </Grid.RowDefinitions>
 
-        <!-- ===== 0. 标题 + 链路状态 ===== -->
+        <!-- ===== 0. 标题 + 链路状态 + 接收目录 ===== -->
         <StackPanel Grid.Row="0" Margin="0,0,0,14">
             <TextBlock Text="{loc:Loc Key=Files_Header}" FontSize="19" FontWeight="Bold" Foreground="#E9ECF3"/>
             <TextBlock Text="{loc:Loc Key=Files_Subtitle}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
@@ -266,6 +340,34 @@
                 <TextBlock x:Name="LinkStatusText" Style="{StaticResource Hint}" Margin="7,0,0,0"
                            VerticalAlignment="Center"/>
             </StackPanel>
+
+            <!-- 平板发来的文件落在哪 —— 放在最显眼的地方（用户最常问的就是这个） -->
+            <Border Margin="0,10,0,0" Background="#191C21" BorderBrush="#2E333C" BorderThickness="1"
+                    CornerRadius="8" Padding="12,9">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0" Text="{loc:Loc Key=Files_Receive_Where}"
+                               Foreground="#79808E" FontSize="12" VerticalAlignment="Center"/>
+                    <Grid Grid.Column="1" Margin="8,0,10,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="ReceiveDirText" Foreground="#DCE0E8" FontSize="12"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}"/>
+                        <TextBlock Grid.Column="1" x:Name="ReceiveCountText" Foreground="#6F7686" FontSize="11.5"
+                                   VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    </Grid>
+                    <Button Grid.Column="2" x:Name="BtnOpenReceiveTop" Content="{loc:Loc Key=Files_Receive_Open}"
+                            FontSize="11.5" Padding="12,5" Click="OnOpenReceiveClick"/>
+                </Grid>
+            </Border>
         </StackPanel>
 
         <!-- ===== 1. 待发送清单 ===== -->
@@ -384,31 +486,7 @@
                 <Grid Grid.Row="2">
                     <TextBlock x:Name="TabletEmpty" Text="{loc:Loc Key=Files_Tablet_Hint}"
                                Style="{StaticResource Hint}"/>
-                    <ItemsControl x:Name="TabletList">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Border x:Name="RowBd" Padding="0,5" Background="Transparent"
-                                        BorderBrush="#23262C" BorderThickness="0,0,0,1"
-                                        Cursor="Hand" MouseLeftButtonUp="OnTabletItemClick">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <TextBlock Grid.Column="0" Text="{Binding Icon}" FontSize="12.5"
-                                                   VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#DCE0E8"
-                                                   FontSize="12.5" VerticalAlignment="Center"
-                                                   TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Grid.Column="2" Text="{Binding SizeText}" Foreground="#6F7686"
-                                                   FontSize="11.5" VerticalAlignment="Center" Margin="10,0"/>
-                                    </Grid>
-                                </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                    <ItemsControl x:Name="TabletList" ItemTemplate="{StaticResource TabletRowTemplate}"/>
                 </Grid>
             </Grid>
         </Border>
@@ -424,7 +502,12 @@
                 <TextBlock Grid.Row="0" Text="{loc:Loc Key=Files_History_Title}" Style="{StaticResource SectionTitle}"
                            Margin="0,0,0,8"/>
 
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Height="200">
+                <!-- 右边留 10px：细滚动条是叠加式画的，不留白会把时间列压在下面。
+                     另外必须 Disable 水平滚动：不禁用的话 ItemsControl 会按"无限宽"测量每一行，
+                     行宽超出视口 → 时间列/按钮被挤到滚动条底下（实测只有带按钮的行看着正常）。 -->
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Height="200"
+                              HorizontalScrollBarVisibility="Disabled"
+                              Padding="0,0,10,0">
                     <Grid>
                         <TextBlock x:Name="HistoryEmpty" Text="{loc:Loc Key=Files_History_Empty}"
                                    Style="{StaticResource Hint}"/>
@@ -435,11 +518,18 @@
         </Border>
 
         <!-- ===== 5. 底部 ===== -->
-        <StackPanel Grid.Row="5" Orientation="Horizontal" Margin="0,10,0,0">
-            <Button x:Name="BtnOpenReceive" Content="{loc:Loc Key=Files_Btn_OpenReceive}" Click="OnOpenReceiveClick"/>
-            <TextBlock x:Name="ReceivePathText" Style="{StaticResource Hint}" VerticalAlignment="Center"
-                       Margin="12,0,0,0" TextTrimming="CharacterEllipsis"/>
-        </StackPanel>
+        <Grid Grid.Row="5" Margin="0,10,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- 路径已经在顶部那块卡片里了，这里只留一句用法提示 -->
+            <TextBlock Grid.Column="0" x:Name="HistoryHint" Style="{StaticResource Hint}"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <Button Grid.Column="1" x:Name="BtnOpenReceive" Content="{loc:Loc Key=Files_Btn_OpenReceive}"
+                    Click="OnOpenReceiveClick"/>
+        </Grid>
     </Grid>
     </ScrollViewer>
 </Window>

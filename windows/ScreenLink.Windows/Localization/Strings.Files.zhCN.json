@@ -36,6 +36,14 @@
   "Files_History_Empty": "还没有传输记录。",
   "Files_History_Out": "发到平板",
   "Files_History_In": "发到电脑",
+  "Files_History_Open": "打开",
+  "Files_History_Hint": "双击「发到电脑」的记录可以直接打开文件。",
+
+  "Files_Receive_Where": "接收的文件在：",
+  "Files_Receive_Open": "打开文件夹",
+  "Files_Receive_Count": "（{0} 个）",
+  "Files_Receive_Empty": "（还没有文件）",
+  "Files_Open_Missing": "文件已经不在了：\n{0}",
 
   "Files_Tablet_Title": "平板上的文件",
   "Files_Tablet_Hint": "点文件夹进入，点文件下载到电脑（存到接收目录）。",

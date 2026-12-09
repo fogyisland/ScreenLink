@@ -49,6 +49,17 @@ public partial class FileTransferWindow : Window
         public string SizeText { get; init; } = "";
         public string TimeText { get; init; } = "";
         public bool Ok { get; init; } = true;
+
+        /// <summary>本地路径（"发到电脑"的记录才有）。</summary>
+        public string Path { get; init; } = "";
+
+        /// <summary>
+        /// 「打开」按钮是否显示 —— 只有"发到电脑"、**且文件还在**的记录才有。
+        /// </summary>
+        public Visibility OpenVisibility =>
+            Direction == "in" && Path.Length > 0 && File.Exists(Path)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
     }
 
     /// <summary>平板目录里的一个条目。</summary>
@@ -103,8 +114,11 @@ public partial class FileTransferWindow : Window
     /// </summary>
     private string _targetId = "";
 
-    /// <summary>目标列表上次刷新时的签名（变了才重建下拉框，免得每 500ms 重建）。</summary>
-    private string _targetSignature = "";
+    /// <summary>
+    /// 目标列表上次刷新时的签名（变了才重建下拉框，免得每 500ms 重建）。
+    /// null = 还没建过。
+    /// </summary>
+    private string? _targetSignature;
 
     private DispatcherTimer? _timer;
 
@@ -125,6 +139,9 @@ public partial class FileTransferWindow : Window
         // 拖放
         DropZone.DragOver += OnDropZoneDragOver;
         DropZone.Drop += OnDropZoneDrop;
+
+        // 底部那句用法提示（切语言时会重刷）
+        if (HistoryHint is not null) HistoryHint.Text = Loc.Get("Files_History_Hint");
 
         Loc.LanguageChanged += OnLanguageChanged;
         Closed += (_, _) => StopPolling();
@@ -170,7 +187,7 @@ public partial class FileTransferWindow : Window
     }
 
     /// <summary>
-    /// 刷新「接收目录」那一行的路径。
+    /// 刷新「接收目录」那一行的路径和文件数。
     ///
     /// ⚠️ 路径**必须用代理报上来的**（健康文件里的 ReceiveDirectory），
     ///    不能让界面自己算 —— 代理跑在 SYSTEM 身份下，
@@ -181,7 +198,22 @@ public partial class FileTransferWindow : Window
     {
         string path = SessionCatalog.ReadHealth()?.ReceiveDirectory ?? "";
         if (path.Length == 0) path = FileTransferChannel.ReceiveDirectory;
-        if (ReceivePathText.Text != path) ReceivePathText.Text = path;
+        if (ReceiveDirText.Text != path) ReceiveDirText.Text = path;
+
+        // 文件数：直接数目录（界面进程有读权限）。
+        // 显示出来是为了让人知道"到底有没有东西收到"——
+        // 空目录配一个"打开文件夹"按钮，用户只会以为功能坏了。
+        int count = 0;
+        try
+        {
+            if (Directory.Exists(path))
+                count = Directory.GetFiles(path).Length;
+        }
+        catch { /* 读不到就当 0 */ }
+
+        ReceiveCountText.Text = count > 0
+            ? Loc.Get("Files_Receive_Count", count)
+            : Loc.Get("Files_Receive_Empty");
     }
 
     /// <summary>上次清理过期浏览文件的时间。</summary>
@@ -226,8 +258,13 @@ public partial class FileTransferWindow : Window
         var health = SessionCatalog.ReadHealth();
         var peers = health?.Peers ?? new List<ScreenLink.Windows.Core.Transport.PeerInfo>();
 
-        string signature = string.Join("|", peers.Select(p => p.Id + ":" + p.Name + ":" + p.Connected));
-        if (signature == _targetSignature) return;
+        // ⚠️ 签名必须把**主平板的名字**也算进去，而且不能拿空串当"初始值" ——
+        //    没有副屏时签名就是空串，跟初值一样 → 永远提前 return →
+        //    下拉框一直是空的（用户看到"发给"后面什么都没有）。
+        //    所以用 null 当"还没建过"的标记。
+        string signature = (health?.DeviceName ?? "") + "|" +
+            string.Join("|", peers.Select(p => p.Id + ":" + p.Name + ":" + p.Connected));
+        if (_targetSignature is not null && signature == _targetSignature) return;
         _targetSignature = signature;
 
         string prev = _targetId;
@@ -344,6 +381,25 @@ public partial class FileTransferWindow : Window
         _tabletRoots.AddRange(res.Roots);
 
         _tabletEntries.Clear();
+
+        // ⚠️ 根目录这一层要显示**可浏览的根**（"接收目录" / "手机上的文件夹"），
+        //    不然用户看到的就是一个空列表 —— 平板返回的 entries 在根层是空的
+        //    （根不是某个目录的内容），根在 Roots 里。
+        //    之前漏了这一段，PC 端根本点不进任何目录（浏览功能等于没法用）。
+        if (_tabletPath.Length == 0)
+        {
+            foreach (var r in res.Roots)
+            {
+                _tabletEntries.Add(new TabletEntry
+                {
+                    RelPath = r.Id,
+                    Name = r.Name,
+                    Icon = "📁",
+                    IsDir = true,
+                });
+            }
+        }
+
         foreach (var e in res.Entries)
         {
             _tabletEntries.Add(new TabletEntry
@@ -372,6 +428,10 @@ public partial class FileTransferWindow : Window
 
     private void UpdateTabletPathText()
     {
+        // 在根层时「上一级」没意义（不能再往上了）—— 置灰，
+        // 别让用户点了发现什么也没发生。
+        if (BtnTabletUp is not null) BtnTabletUp.IsEnabled = _tabletPath.Length > 0;
+
         // 相对路径的第一段是「根 id」（recv / saf），显示成根的名字更好看，
         // 后面的段就是普通的目录名。
         var segs = _tabletPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -404,9 +464,10 @@ public partial class FileTransferWindow : Window
 
     private void OnTabletRefreshClick(object sender, RoutedEventArgs e) => RequestTabletList();
 
-    private void OnTabletItemClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void OnTabletItemClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement fe && fe.DataContext is TabletEntry entry)
+        // 行是 Button，数据项在 Tag 里
+        if (sender is FrameworkElement fe && fe.Tag is TabletEntry entry)
         {
             if (entry.IsDir)
             {
@@ -476,6 +537,13 @@ public partial class FileTransferWindow : Window
 
     private void RebuildHistory(TransferStatus st)
     {
+        // 先算个便宜的签名，内容没变就**什么都不做** ——
+        // 每 500ms 重建一遍行还要挨个 File.Exists（100 条 = 每秒 200 次 stat）太浪费。
+        string sig = string.Join("|", st.History.Select(r =>
+            r.Direction + ":" + r.Name + ":" + r.Size + ":" + r.Path + ":" + r.At + ":" + r.Ok));
+        if (sig == _historySignature) return;
+        _historySignature = sig;
+
         var rows = new List<HistoryRow>(st.History.Count);
         foreach (var r in st.History)
         {
@@ -487,19 +555,17 @@ public partial class FileTransferWindow : Window
                 SizeText = r.Size > 0 ? FormatSize(r.Size) : "",
                 TimeText = FormatTime(r.At),
                 Ok = r.Ok,
+                Path = r.Direction == "in" ? r.Path : "",
             });
         }
-
-        // 内容没变就别动集合（每 500ms 重建会让滚动条一直跳）
-        if (rows.Count == _history.Count &&
-            rows.Select(x => x.Name + x.Direction + x.TimeText + x.SizeText + x.Ok)
-                .SequenceEqual(_history.Select(x => x.Name + x.Direction + x.TimeText + x.SizeText + x.Ok)))
-            return;
 
         _history.Clear();
         foreach (var r in rows) _history.Add(r);
         HistoryEmpty.Visibility = _history.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    /// <summary>历史记录上次的内容签名（变了才重建）。</summary>
+    private string? _historySignature;
 
     // ---------------- 队列操作 ----------------
 
@@ -648,6 +714,77 @@ public partial class FileTransferWindow : Window
         }
     }
 
+    /// <summary>历史记录里的「打开」：用默认程序打开那个文件。</summary>
+    private void OnOpenHistoryClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: HistoryRow row } && row.Path.Length > 0)
+            OpenLocalFile(row.Path);
+    }
+
+    /// <summary>双击历史记录：同样是打开文件（只对"发到电脑"的记录有效）。</summary>
+    private void OnHistoryRowClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: HistoryRow row } ||
+            row.Direction != "in" || row.Path.Length == 0)
+            return;
+
+        // 行现在是 Button（可聚焦、可 Invoke），但仍然没有"双击"这个语义 ——
+        // 自己按两次点击的时间间隔判断（400ms 是系统默认值）。
+        long now = Environment.TickCount64;
+        if (now - _lastHistoryClick < 400)
+        {
+            _lastHistoryClick = 0;
+            OpenLocalFile(row.Path);
+            e.Handled = true;
+        }
+        else
+        {
+            _lastHistoryClick = now;
+        }
+    }
+
+    /// <summary>上一次点击历史记录的时刻（用来判断双击）。</summary>
+    private long _lastHistoryClick;
+
+    /// <summary>
+    /// 打开一个本地文件。
+    ///
+    /// 先用 explorer `/select,` —— 它会打开资源管理器并**选中这个文件**：
+    /// 比直接启动文件更好，因为用户能顺便看到同目录还有什么、
+    /// 以及文件的确切位置（这正是"收到的东西在哪"的问题）。
+    /// 直接启动失败（没有关联程序）时再退回"打开所在文件夹"。
+    /// </summary>
+    private void OpenLocalFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                MessageBox.Show(this, Loc.Get("Files_Open_Missing", path), Loc.Get("Files_Title"),
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"")
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("打开文件失败: " + ex.Message);
+            // explorer /select 偶尔会被当成"用 explorer 打开这个文件"而报错 ——
+            // 退一步：直接打开所在文件夹。
+            try
+            {
+                string dir = Path.GetDirectoryName(path) ?? "";
+                if (dir.Length > 0)
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+            catch { }
+        }
+    }
+
     // ---------------- 多语言 ----------------
 
     private void OnLanguageChanged(object? sender, EventArgs e)
@@ -667,8 +804,12 @@ public partial class FileTransferWindow : Window
             // 浏览区：路径里的根名字、错误提示都是本地化的
             UpdateTabletPathText();
             RefreshLinkStatus();
+            RefreshReceivePath();
             if (_tabletEntries.Count == 0)
                 TabletEmpty.Text = Loc.Get("Files_Tablet_Empty");
+
+            // 底部那句用法提示
+            if (HistoryHint is not null) HistoryHint.Text = Loc.Get("Files_History_Hint");
         }
         catch (Exception ex)
         {
