@@ -141,6 +141,13 @@
     <string name="cad_desc">Secure Attention Sequence (SAS): Windows delivers it to the physical console session; use it on the lock screen to bring up the sign-in / security options</string>
     <string name="btn_send_cad">Send Ctrl+Alt+Del</string>
     <string name="btn_remote_logon">Sign in to Windows remotely (enter user and password)</string>
+    <string name="btn_send_file">Send file to PC</string>
+    <string name="btn_send_file_waiting">Sending file to PC…</string>
+    <string name="toast_file_sent">File sent to PC</string>
+    <string name="toast_file_received">Received file from PC: %s</string>
+    <string name="toast_file_send_failed">Failed to send file</string>
+    <string name="toast_file_pick_failed">No file selected</string>
+    <string name="toast_file_transfer_busy">File transfer in progress, please wait</string>
 
     <!-- ================= Remote logon dialog ================= -->
     <string name="logon_title">Sign in to Windows remotely</string>

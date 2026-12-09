@@ -430,6 +430,17 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
 - `DisplayList(0x1D)` / `SelectDisplay(0x1E)`：副屏选择
 - 跨语言字节一致性测试：`android/app/src/test/.../DisplayListCrossLangTest.kt`
   （用 `MfTest.exe displayhex` 导出的真实字节做断言）
+- **文件传输（2026-12-09 上线）**：`FileBegin(0x1F)` / `FileChunk(0x20)` / `FileEnd(0x21)` / `FileAck(0x22)`，
+  payload 布局：`FileBegin = nameLen:u16 + name:utf8 + totalSize:u32`（无填充）；
+  `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。
+  复用同一套类型，靠"谁先发 Begin"决定发起方（PC→平板 / 平板→PC 共用）。
+  分块大小 `FileChunkSize = 256 * 1024`（C# `ProtocolCodec`，Android `ScreenLinkService.FILE_TRANSFER_CHUNK_SIZE`）。
+- PC → 平板触发：Agent 轮询 `%ProgramData%\ScreenLink\send-file.flag`（内容 = 要发的 Windows 本地路径），
+  到则删 flag 并发 `LinkSessionRunner.SendFileAsync` → `SendFileBegin/Chunk/EndAsync`。
+- 平板 → PC 触发：平板设置面板「发送文件到电脑」按钮 → `ScreenLinkService.sendFileToWindows`（SAF `ACTION_GET_CONTENT`）→
+  等 Windows `FileAck` → `Listener.onFileSent`。
+- 文件落盘目录：平板 = `context.getExternalFilesDir(null)`；Windows（Agent）= `%USERPROFILE%\Downloads\ScreenLink\`。
+
 - `Win32.IsSecureDesktop()`：拆成了 `TryIsSecureDesktop(out bool)`，
   **判不出来时一律当安全桌面**（保守）—— 判错成"不是"正是那次 40 分钟断链的触发条件
 - `ThreadedCapture` 的采集区域 **Y 坐标**以前被静默丢弃（已修：BitBlt/DXGI/FindMonitorDC 全用真 Y）

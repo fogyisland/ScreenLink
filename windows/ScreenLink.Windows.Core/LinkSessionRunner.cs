@@ -850,6 +850,27 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>平板端请求切换到某个 Windows 会话。</summary>
     public event Action<int>? SelectSessionRequested;
 
+    /// <summary>
+    /// 文件传输：对端（接收方）开始传文件，参数是文件名 + 总大小。
+    ///
+    /// 只在**我们是接收方**（对端是发起方）时触发。
+    /// </summary>
+    public event Action<string, long>? FileTransferStarted;
+
+    /// <summary>
+    /// 文件传输：收到完整文件（接收方已落盘）。
+    ///
+    /// 参数：文件名、实际大小、文件内容。
+    /// 由接收方的调用方负责写入磁盘（传给接收方的 UI/服务），
+    /// 落盘完成后再回 <see cref="SendFileAckAsync"/>。
+    /// </summary>
+    public event Action<string, long, byte[]>? FileTransferReceived;
+
+    /// <summary>
+    /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
+    /// </summary>
+    public event Action<string>? FileTransferAcked;
+
     /// <summary>最近一次测到的链路往返延迟（毫秒，Ping/Pong）。</summary>
     public double LinkRttMs => _link.RttMs;
 
@@ -948,6 +969,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _link.KeyEventReceived += (vk, ch, down, mods) => OnKeyEvent(vk, ch, down, mods);
         _link.CtrlAltDelReceived += OnCtrlAltDel;
         _link.RemoteLogonReceived += OnRemoteLogon;
+        _link.FileTransferStarted += (name, size) => FileTransferStarted?.Invoke(name, size);
+        _link.FileTransferReceived += (name, size, data) => FileTransferReceived?.Invoke(name, size, data);
+        _link.FileTransferAcked += savedPath => FileTransferAcked?.Invoke(savedPath);
 
         // 桌面 attach 的结果变化时记一笔 ——
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
@@ -1952,6 +1976,46 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     private bool _streamConfigSent;
 
     /// <summary>
+    /// 发送一个文件到平板（协议 FileBegin / FileChunk / FileEnd）。
+    ///
+    /// 从 filePath 分块读取并发发；对端收到完整文件后会回 FileAck，
+    /// 成功会通过 <see cref="LinkSession.FileTransferAcked"/> 事件上报保存路径。
+    ///
+    /// 注意：只有**已建立的链路**（连接/手动连接）上有效。
+    /// </summary>
+    public Task SendFileAsync(string filePath, CancellationToken ct = default)
+    {
+        var info = new FileInfo(filePath);
+        if (!info.Exists)
+            throw new FileNotFoundException("要发送的文件不存在", filePath);
+
+        long size = info.Length;
+        string name = Path.GetFileName(filePath);
+
+        return SendFileChunkedAsync(name, size, filePath, ct);
+    }
+
+    private async Task SendFileChunkedAsync(string name, long size, string filePath, CancellationToken ct)
+    {
+        await _link.SendFileBeginAsync(name, size, ct);
+
+        var buffer = new byte[ProtocolCodec.FileChunkSize];
+        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, ProtocolCodec.FileChunkSize, true);
+        long sent = 0;
+        int n;
+        while ((n = await fs.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
+        {
+            await _link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
+            sent += n;
+        }
+
+        await _link.SendFileEndAsync(ct);
+    }
+
+    /// <summary>对端确认收到文件已保存（回复 FileEnd 的回执）。</summary>
+    public Task SendFileAckAsync(string savedPath, CancellationToken ct = default)
+        => _link.SendFileAckAsync(savedPath, ct);
+
     /// <summary>
     /// 确保知道平板的原生分辨率。
     ///

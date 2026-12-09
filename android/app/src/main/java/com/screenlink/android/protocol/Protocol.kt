@@ -77,6 +77,30 @@ object MsgType {
      */
     const val SELECT_DISPLAY = 0x1E
 
+    /**
+     * 文件传输：发起方开始传文件（文件开始）。
+     *
+     * payload: nameLen:u16, name:utf8, totalSize:u32
+     */
+    const val FILE_BEGIN = 0x1F
+
+    /**
+     * 文件传输：文件数据块，payload 就是原始文件字节。
+     */
+    const val FILE_CHUNK = 0x20
+
+    /**
+     * 文件传输：文件传输结束（接收方写盘后回 FileAck）。
+     * payload: 无
+     */
+    const val FILE_END = 0x21
+
+    /**
+     * 文件传输：接收方确认已把文件落盘（回复 FileEnd）。
+     * payload: savedPathLen:u16, savedPath:utf8
+     */
+    const val FILE_ACK = 0x22
+
     /** SelectDisplay 里表示"整个虚拟桌面"的值 */
     const val DISPLAY_INDEX_ALL = 0xFFFFFFFFL
 
@@ -130,6 +154,10 @@ object MsgType {
         REMOTE_LOGON -> "RemoteLogon"
         DISPLAY_LIST -> "DisplayList"
         SELECT_DISPLAY -> "SelectDisplay"
+        FILE_BEGIN -> "FileBegin"
+        FILE_CHUNK -> "FileChunk"
+        FILE_END -> "FileEnd"
+        FILE_ACK -> "FileAck"
         else -> "Unknown(0x" + Integer.toHexString(type) + ")"
     }
 }
@@ -369,6 +397,42 @@ fun buildRemoteLogonPayload(user: String, password: String): ByteArray {
     payload[off] = (p.size and 0xFF).toByte()
     payload[off + 1] = ((p.size shr 8) and 0xFF).toByte()
     p.copyInto(payload, off + 2)
+    return payload
+}
+
+/**
+ * 构造 FileBegin 的负载。
+ *
+ * 格式：nameLen:u16, name:utf8, totalSize:u32
+     *
+     * ⚠️ 和 C# 端 `ProtocolCodec.BuildFileBegin` 必须逐字节对齐（无填充）。
+     */
+fun buildFileBegin(fileName: String, totalSize: Long): ByteArray {
+    val name = fileName.toByteArray(Charsets.UTF_8)
+    val len = name.size
+    val payload = ByteArray(2 + len + 4)
+    payload[0] = (len and 0xFF).toByte()
+    payload[1] = ((len shr 8) and 0xFF).toByte()
+    name.copyInto(payload, 2)
+    var p = 2 + len
+    payload[p] = (totalSize and 0xFF).toByte()
+    payload[p + 1] = ((totalSize shr 8) and 0xFF).toByte()
+    payload[p + 2] = ((totalSize shr 16) and 0xFF).toByte()
+    payload[p + 3] = ((totalSize shr 24) and 0xFF).toByte()
+    return payload
+}
+
+/**
+ * 构造 FileAck 的负载：接收方确认已保存。
+ *
+ * 格式：savedPathLen:u16, savedPath:utf8
+     */
+fun buildFileAck(savedPath: String): ByteArray {
+    val p = savedPath.toByteArray(Charsets.UTF_8)
+    val payload = ByteArray(2 + p.size)
+    payload[0] = (p.size and 0xFF).toByte()
+    payload[1] = ((p.size shr 8) and 0xFF).toByte()
+    p.copyInto(payload, 2)
     return payload
 }
 

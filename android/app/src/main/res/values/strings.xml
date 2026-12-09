@@ -156,6 +156,13 @@
     <string name="cad_desc">安全注意序列（SAS）：Windows 会把它送到物理控制台会话，锁屏时用来弹出登录/安全选项界面</string>
     <string name="btn_send_cad">发送 Ctrl+Alt+Del</string>
     <string name="btn_remote_logon">远程登录 Windows（输账号密码）</string>
+    <string name="btn_send_file">发送文件到电脑</string>
+    <string name="btn_send_file_waiting">正在发送文件到电脑…</string>
+    <string name="toast_file_sent">文件已发送到电脑</string>
+    <string name="toast_file_received">已收到电脑的文件：%s</string>
+    <string name="toast_file_send_failed">文件发送失败</string>
+    <string name="toast_file_pick_failed">未选择文件</string>
+    <string name="toast_file_transfer_busy">文件传输中，请稍候</string>
 
     <!-- ================= 远程登录对话框 ================= -->
     <string name="logon_title">远程登录 Windows</string>

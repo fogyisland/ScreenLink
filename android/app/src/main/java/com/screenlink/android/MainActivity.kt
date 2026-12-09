@@ -610,6 +610,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             showRemoteLogonDialog()
         }
 
+        // 发送文件到电脑（平板 -> PC）：SAF 挑文件 -> 走文件传输协议
+        findViewById<Button>(R.id.btnSendFile).setOnClickListener { launchSendFilePicker() }
+
         // 允许用 adb 触发（自动化/远程脚本）：
         //   adb shell am start -n com.screenlink.android/.MainActivity --ez cad true
         //   adb shell am start -n com.screenlink.android/.MainActivity --es text "中文"
@@ -1447,6 +1450,42 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }, 800)
     }
 
+    // ------------------------------------------------------------------
+    // 文件传输：平板 -> PC（SAF 挑文件 -> 走文件传输协议）
+    // ------------------------------------------------------------------
+
+    /**
+     * 点「发送文件到电脑」：调起系统文件选择器（SAF / ACTION_GET_CONTENT）。
+     *
+     * 选完回调 [onActivityResult] 里拿到 [android.net.Uri]，再交给
+     * [ScreenLinkService.sendFileToWindows] 走 FileBegin/Chunk/End -> FileAck 流程。
+     */
+    private fun launchSendFilePicker() {
+        if (service?.fileTransferActive == true) {
+            Toast.makeText(this, getString(R.string.toast_file_transfer_busy), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply { type = "*/*" }
+        startActivityForResult(intent, REQUEST_SEND_FILE)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_SEND_FILE) return
+        val uri = data?.data
+        if (uri == null) {
+            Toast.makeText(this, getString(R.string.toast_file_pick_failed), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "ScreenLink_File"
+        val ok = service?.sendFileToWindows(applicationContext.contentResolver, uri, fileName) ?: false
+        if (ok) {
+            Toast.makeText(this, getString(R.string.toast_file_sent), Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, getString(R.string.toast_file_send_failed), Toast.LENGTH_SHORT).show()
+        }
+    }
+
     /**
      * 远程登录对话框：在 Windows 登录界面上用平板输入用户名/密码。
      *
@@ -1999,6 +2038,18 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         runOnUiThread { renderDisplayList(displays) }
     }
 
+    override fun onFileReceived(fileName: String, fileSize: Long, savedPath: String) {
+        runOnUiThread {
+            Toast.makeText(this@MainActivity, getString(R.string.toast_file_received, fileName), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onFileSent(fileName: String, savedPath: String) {
+        runOnUiThread {
+            Toast.makeText(this@MainActivity, getString(R.string.toast_file_sent), Toast.LENGTH_SHORT).show()
+        }
+    }
+
     /** 下拉框里的每一项：整个桌面 / 各个显示器。 */
     private data class DisplayChoice(
         val index: Int,          // -1 = 整个虚拟桌面
@@ -2228,5 +2279,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         /** 「画面被放大」提示显示多久后自动消失（毫秒）。 */
         private const val UPSCALE_HINT_MS = 10_000L
+
+        /** SAF 文件挑选（发送文件到 PC）的请求码。 */
+        private const val REQUEST_SEND_FILE = 1001
     }
 }

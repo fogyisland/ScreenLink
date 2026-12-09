@@ -71,6 +71,44 @@ public enum MessageType : byte
     ///   * 其它 = 显示器在列表里的序号
     /// </summary>
     SelectDisplay = 0x1E,
+
+    // ------------------------------------------------------------------
+    // 文件传输（FileTransfer）
+    //
+    // PC -> 平板：Windows 是发起方，平板是接收方
+    //   Windows -> Android: FileBegin / FileChunk / FileEnd
+    //   Android -> Windows: FileAck（落盘完成后回）
+    //
+    // 平板 -> PC：平板是发起方，Windows 是接收方
+    //   Android -> Windows: FileBegin / FileChunk / FileEnd
+    //   Windows -> Android: FileAck（落盘完成后回）
+    //
+    // 两条方向复用同一套消息类型（协议上是"谁先发 Begin"，谁就是发起方）。
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 文件传输：发起方开始传文件，接收方准备写入。
+    ///
+    /// payload: nameLen:u16, name:utf8, totalSize:u32
+    /// </summary>
+    FileBegin = 0x1F,
+
+    /// <summary>
+    /// 文件传输：文件数据块，payload 就是原始文件字节。
+    /// </summary>
+    FileChunk = 0x20,
+
+    /// <summary>
+    /// 文件传输：文件传输结束（接收方把累计内容写盘，随后回 FileAck）。
+    /// payload: 无
+    /// </summary>
+    FileEnd = 0x21,
+
+    /// <summary>
+    /// 文件传输：接收方确认已把文件落盘（回复 FileEnd）。
+    /// payload: savedPathLen:u16, savedPath:utf8
+    /// </summary>
+    FileAck = 0x22,
 }
 
 /// <summary>KeyEvent(0x1A) 的修饰键位。</summary>
@@ -529,6 +567,70 @@ public static class ProtocolCodec
 
         uint v = BinaryPrimitives.ReadUInt32LittleEndian(payload);
         return v == DisplayIndexAll ? -1 : (int)v;
+    }
+
+    // ------------------------------------------------------------------
+    // 文件传输（FileBegin / FileChunk / FileEnd / FileAck）
+    // ------------------------------------------------------------------
+
+    /// <summary>单次文件传输分块大小（字节）。</summary>
+    public const int FileChunkSize = 256 * 1024;
+
+    /// <summary>
+    /// 构造 FileBegin 的 payload。
+    /// 格式：nameLen:u16, name:utf8, totalSize:u32
+    /// </summary>
+    public static byte[] BuildFileBegin(string fileName, uint totalSize)
+    {
+        byte[] name = Encoding.UTF8.GetBytes(fileName ?? "");
+        var payload = new byte[2 + name.Length + 4];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)name.Length);
+        name.CopyTo(payload, 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(2 + name.Length), totalSize);
+        return payload;
+    }
+
+    /// <summary>
+    /// 解析 FileBegin 的 payload：文件名 + 总大小。
+    /// </summary>
+    public static bool TryParseFileBegin(ReadOnlySpan<byte> payload, out string fileName, out uint totalSize)
+    {
+        fileName = "";
+        totalSize = 0;
+        if (payload.Length < 2) return false;
+        int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+        if (payload.Length < 2 + nameLen + 4) return false;
+        fileName = Encoding.UTF8.GetString(payload.Slice(2, nameLen));
+        totalSize = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(2 + nameLen));
+        return true;
+    }
+
+    /// <summary>构造 FileEnd 的 payload（当前无额外字段）。</summary>
+    public static byte[] BuildFileEnd() => Array.Empty<byte>();
+
+    /// <summary>
+    /// 构造 FileAck 的 payload：savedPathLen:u16, savedPath:utf8。
+    /// </summary>
+    public static byte[] BuildFileAck(string savedPath)
+    {
+        byte[] path = Encoding.UTF8.GetBytes(savedPath ?? "");
+        var payload = new byte[2 + path.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)path.Length);
+        path.CopyTo(payload, 2);
+        return payload;
+    }
+
+    /// <summary>
+    /// 解析 FileAck 的 payload：对方保存的路径。
+    /// </summary>
+    public static bool TryParseFileAck(ReadOnlySpan<byte> payload, out string savedPath)
+    {
+        savedPath = "";
+        if (payload.Length < 2) return false;
+        int pathLen = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+        if (payload.Length < 2 + pathLen) return false;
+        savedPath = Encoding.UTF8.GetString(payload.Slice(2, pathLen));
+        return true;
     }
 }
 

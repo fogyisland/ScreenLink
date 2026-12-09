@@ -55,6 +55,11 @@ payload 内部的多字节整数一律 **小端**；浮点为 IEEE754 小端；�
 | 0x1D  | DisplayList    | W→A              | count:u32, 每项 { index:u32, left:i32, top:i32, width:u32, height:u32, flags:u8(bit0=isPrimary), nameLen:u16, name:utf8 } |
 | 0x1E  | SelectDisplay  | A→W              | index:u32（平板选中的显示器；0xFFFFFFFF = 整个虚拟桌面）        |
 
+| 0x1F  | FileBegin     | W→A / A→W       | nameLen:u16, name:utf8, totalSize:u32（**发起方**发；接收方写盘后回 FileAck） |
+| 0x20  | FileChunk     | W→A / A→W       | 原始文件字节（分块；单块 ≤ 256KB，`FileChunkSize = 256 * 1024`）      |
+| 0x21  | FileEnd       | W→A / A→W       | 无（接收方写盘后回 FileAck）                                            |
+| 0x22  | FileAck       | A→W / W→A       | savedPathLen:u16, savedPath:utf8（接收方保存成功后回，携带保存路径）     |
+
 ### DisplayList(0x1D) / SelectDisplay(0x1E)
 
 Windows 端把**可投屏的显示器列表**（主屏 / 副屏）告诉平板端，
@@ -206,6 +211,50 @@ RDP 会话里插的显示器它看不见 —— 这时候要么把平板切到�
 点一下会提示"Windows 只有一块屏幕"。想立刻试副屏效果，
 接一个副显示器，或者用 **HDMI 欺骗器**（十几块钱的假 HDMI 头，
 Windows 会认为有第二块屏，分辨率由欺骗器决定）。
+
+## 文件传输（电脑 ↔ 平板）
+
+投屏之余的"传文件"：PC → 平板（把电脑上的文件发出去）和
+平板 → PC（把平板上的文件发出去），复用同一套消息类型，
+靠**谁先发 `FileBegin` 谁就是发起方**（对端收到 `FileBegin` 后就是接收方）。
+
+### 消息类型
+
+| 值    | 名称      | 方向           | payload                                                     |
+|-------|-----------|----------------|-------------------------------------------------------------|
+| 0x1F  | FileBegin | 发起方 → 接收方 | nameLen:u16, name:utf8, totalSize:u32                       |
+| 0x20  | FileChunk | 发起方 → 接收方 | 原始文件字节（分块；单块 ≤ 256KB）                          |
+| 0x21  | FileEnd   | 发起方 → 接收方 | 无                                                            |
+| 0x22  | FileAck   | 接收方 → 发起方 | savedPathLen:u16, savedPath:utf8（接收方保存成功后回）       |
+
+### 字节布局（必须两端逐字节对齐）
+
+* `FileBegin` payload：`nameLen:u16`（UTF-8 字节数）+ `name:utf8` + `totalSize:u32`
+  （小端）—— **无填充**（和 `RemoteLogon` 同款"无填充"约定）。
+* `FileChunk` payload：就是原始文件字节。
+* `FileEnd` payload：空。
+* `FileAck` payload：`savedPathLen:u16` + `savedPath:utf8`（无填充）。
+
+### 状态机
+
+```
+发起方: FileBegin(name, totalSize) -> FileChunk* -> FileEnd
+接收方: FileBegin -> FileChunk* -> FileEnd -> FileAck(savedPath) -> 完成
+```
+
+* 发起方等收到 `FileAck` 后（C#：`LinkSession.FileTransferAcked`；
+  平板：`Listener.onFileSent`）认为传输成功，拿到对方保存的路径 `savedPath`。
+* 接收方收到 `FileEnd` 后把累计数据**写盘**（落到自己的接收目录），
+  然后回 `FileAck(savedPath)` 完成握手。
+
+### 触发方式
+
+* **PC → 平板**：Windows 端没有天然的 UI 触发点（服务模式下 UI 进程不持有链路），
+  沿用 `save-frame.flag` 等"开关文件"的习惯 —— 用户写
+  `%ProgramData%\ScreenLink\send-file.flag`，内容 = 要发送的 Windows 本地文件路径；
+  Agent 轮询（1s）到文件存在即删 flag 并发 `SendFileAsync` 发出去。
+* **平板 → PC**：平板设置面板加「发送文件到电脑」按钮（SAF `ACTION_GET_CONTENT`），
+  走 `ScreenLinkService.sendFileToWindows`（Begin → Chunk → End → 等 Ack）。
 
 ## 触摸回传的双向控制
 

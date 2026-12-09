@@ -240,11 +240,79 @@ internal static class Program
             exitEvent.Set();
         };
 
+        // 文件传输：平板 -> PC（平板是发起方，我们是接收方）。
+        // 收到完整文件后落到用户目录的「ScreenLink」子文件夹，再回 FileAck。
+        runner.FileTransferReceived += (name, size, data) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string recvDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        "Downloads", "ScreenLink");
+                    Directory.CreateDirectory(recvDir);
+                    string path = Path.Combine(recvDir, Path.GetFileName(name));
+                    await Task.Run(() => File.WriteAllBytes(path, data));
+                    Log($"已从平板接收文件: {path}（{data.Length} 字节）");
+
+                    // 回 FileAck（携带我们保存的路径），让平板那边的发送流程收尾
+                    await runner.SendFileAckAsync(path);
+                }
+                catch (Exception ex)
+                {
+                    Log($"落盘从平板收到的文件失败: {ex.Message}");
+                }
+            });
+        };
+
+        runner.FileTransferAcked += savedPath =>
+        {
+            Log($"平板已把文件保存: {savedPath}");
+        };
+
         // 采集目标：按配置解析（窗口标题可能还没打开，需要重试）
         runner.Target = CaptureTargetFactory.Create(options, Log);
 
         Log("开始自动连接（等待 USB 设备接入）…");
         runner.Start();
+
+        // ------------------------------------------------------------------
+        // 文件传输：PC -> 平板
+        //
+        // 「把电脑上的文件发出去」没有任何天然的 UI 触发点（服务模式下
+        // UI 进程不持有链路），所以沿用本项目已有的"开关文件"习惯
+        // （save-frame.flag / simulate-*.flag / capbench.flag）：
+        // 用户在 %ProgramData%\ScreenLink\send-file.flag 里写下一行
+        // 要发送的 Windows 本地文件路径，Agent 轮询到就把它发出去。
+        // ------------------------------------------------------------------
+        _ = Task.Run(async () =>
+        {
+            var flagPath = Path.Combine(OptionsStore.ConfigDirectory, "send-file.flag");
+            while (!exitEvent.IsSet)
+            {
+                try
+                {
+                    if (File.Exists(flagPath))
+                    {
+                        string? target = (File.ReadAllText(flagPath) ?? "").Trim();
+                        File.Delete(flagPath);
+                        if (!string.IsNullOrEmpty(target) && File.Exists(target))
+                        {
+                            Log($"文件发送: {target} -> 平板");
+                            await runner.SendFileAsync(target);
+                            Log("文件发送完成");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"文件发送任务异常: {ex.Message}");
+                }
+                try { await Task.Delay(1000); }
+                catch (OperationCanceledException) { break; }
+            }
+        });
 
         // 周期检查目标窗口是否还在（窗口可能被关闭/重开），必要时重新解析
         using var cts = new CancellationTokenSource();

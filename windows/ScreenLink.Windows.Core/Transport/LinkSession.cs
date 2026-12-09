@@ -85,11 +85,40 @@ public sealed class LinkSession : IAsyncDisposable
     /// <summary>平板端上报了在途帧数（已提交未显示）。</summary>
     public event Action<int>? PendingFramesReceived;
 
+    /// <summary>
+    /// 文件传输：对端（接收方）开始传文件，参数是文件名 + 总大小。
+    ///
+    /// 只在**我们是接收方**（对端是发起方）时触发。
+    /// </summary>
+    public event Action<string, long>? FileTransferStarted;
+
+    /// <summary>
+    /// 文件传输：收到完整文件（接收方已落盘）。
+    ///
+    /// 参数：文件名、实际大小、文件内容。
+    /// 由接收方的调用方负责写入磁盘（传给接收方的 UI/服务），
+    /// 落盘完成后再回 <see cref="SendFileAckAsync"/>。
+    /// </summary>
+    public event Action<string, long, byte[]>? FileTransferReceived;
+
+    /// <summary>
+    /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
+    /// </summary>
+    public event Action<string>? FileTransferAcked;
+
     /// <summary>最近一次测到的链路往返延迟（毫秒）。-1 = 还没测过。</summary>
     public double RttMs { get; private set; } = -1;
 
     /// <summary>在途的 Ping 请求（id → 发出时刻）。</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _pendingPings = new();
+
+    /// <summary>文件传输状态：是否在传输 / 自己是不是发起方。</summary>
+    private bool _fileTransferActive;
+    private bool _fileTransferLocalInitiated;
+    private string _fileTransferName = "";
+    private long _fileTransferSize;
+    private readonly MemoryStream _fileTransferBuffer = new();
+    private long _fileTransferBytesReceived;
 
     /// <summary>发送一个 Ping，用于测量链路往返延迟。</summary>
     public async Task SendPingAsync(uint id, CancellationToken ct = default)
@@ -396,6 +425,72 @@ public sealed class LinkSession : IAsyncDisposable
                     Trace($"[链路] 解析 RemoteLogon 失败: {ex.Message}");
                 }
                 break;
+
+            // ------------------------------------------------------------------
+            // 文件传输（FileBegin / FileChunk / FileEnd / FileAck）
+            // ------------------------------------------------------------------
+
+            case MessageType.FileBegin:
+                if (ProtocolCodec.TryParseFileBegin(payload, out string fileName, out uint totalSize))
+                {
+                    _fileTransferName = fileName;
+                    _fileTransferSize = totalSize;
+                    _fileTransferBytesReceived = 0;
+                    _fileTransferBuffer.SetLength(0);
+                    _fileTransferBuffer.Position = 0;
+
+                    if (_fileTransferLocalInitiated)
+                    {
+                        // 我们是发起方：开始等待对端的 FileEnd -> FileAck
+                        Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
+                    }
+                    else
+                    {
+                        // 我们是接收方：开始接收文件
+                        _fileTransferActive = true;
+                        FileTransferStarted?.Invoke(fileName, totalSize);
+                        Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
+                    }
+                }
+                break;
+
+            case MessageType.FileChunk:
+                if (_fileTransferActive && !_fileTransferLocalInitiated)
+                {
+                    // 接收方：累积到缓冲区
+                    if (_fileTransferBytesReceived + payload.Length <= _fileTransferSize || _fileTransferSize == 0)
+                    {
+                        _fileTransferBuffer.Write(payload, 0, payload.Length);
+                        _fileTransferBytesReceived += payload.Length;
+                    }
+                }
+                break;
+
+            case MessageType.FileEnd:
+                if (_fileTransferActive && !_fileTransferLocalInitiated)
+                {
+                    // 接收方：写盘交给调用方，然后回 FileAck
+                    byte[] data = _fileTransferBuffer.ToArray();
+                    string name = _fileTransferName;
+                    long size = _fileTransferSize;
+                    _fileTransferBuffer.SetLength(0);
+                    _fileTransferBytesReceived = 0;
+                    _fileTransferActive = false;
+                    FileTransferReceived?.Invoke(name, size, data);
+                }
+                break;
+
+            case MessageType.FileAck:
+                if (_fileTransferLocalInitiated && _fileTransferActive)
+                {
+                    // 发起方收到了对端的 FileAck -> 传输完成
+                    if (ProtocolCodec.TryParseFileAck(payload, out string savedPath))
+                    {
+                        _fileTransferActive = false;
+                        FileTransferAcked?.Invoke(savedPath);
+                    }
+                }
+                break;
         }
     }
 
@@ -454,6 +549,51 @@ public sealed class LinkSession : IAsyncDisposable
         FramesSent++;
         BytesSent += annexB.Length;
     }
+
+    // ------------------------------------------------------------------
+    // 文件传输（FileBegin / FileChunk / FileEnd / FileAck）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 开始一次文件传输：通知接收方「我要发一个文件」。
+    /// 之后逐块调 <see cref="SendFileChunkAsync"/>，最后调 <see cref="SendFileEndAsync"/>。
+    /// </summary>
+    public Task SendFileBeginAsync(string fileName, long fileSize, CancellationToken ct = default)
+    {
+        _fileTransferLocalInitiated = true;
+        _fileTransferActive = true;
+        _fileTransferName = fileName;
+        _fileTransferSize = fileSize;
+        _fileTransferBytesReceived = 0;
+        _fileTransferBuffer.SetLength(0);
+        _fileTransferBuffer.Position = 0;
+        return SendMessageAsync(MessageType.FileBegin, ProtocolCodec.BuildFileBegin(fileName, (uint)fileSize), ct);
+    }
+
+    /// <summary>发送一个文件数据块（payload = 原始字节）。</summary>
+    public Task SendFileChunkAsync(byte[] chunk, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileChunk, chunk, ct);
+
+    /// <summary>结束文件传输（接收方写盘后会回 FileAck）。</summary>
+    public Task SendFileEndAsync(CancellationToken ct = default)
+    {
+        // 发完 End 后不再等自己，由对端的 FileAck 来收尾（见 SendFileAckAsync）。
+        return SendMessageAsync(MessageType.FileEnd, ProtocolCodec.BuildFileEnd(), ct);
+    }
+
+    /// <summary>
+    /// 发送文件传输的结束确认（FileAck）：表示「对端已经把文件落盘到 [savedPath]」。
+    ///
+    /// 只在**我们是接收方**收到对端的 FileEnd 之后由调用方（UI/服务层）用来回复；
+    /// 发起方收到这条消息后通过 <see cref="FileTransferAcked"/> 事件拿到 savedPath。
+    /// </summary>
+    public Task SendFileAckAsync(string savedPath, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileAck, ProtocolCodec.BuildFileAck(savedPath), ct);
+
+    /// <summary>
+    /// 当前文件传输是否在进行（发起方等待对端确认 / 接收方等待数据）。
+    /// </summary>
+    public bool FileTransferActive => _fileTransferActive;
 
     /// <summary>发送一条消息（帧头 + 负载）。</summary>
     private async Task SendMessageAsync(MessageType type, byte[] payload, CancellationToken ct)

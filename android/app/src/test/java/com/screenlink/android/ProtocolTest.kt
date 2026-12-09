@@ -6,6 +6,8 @@ import com.screenlink.android.protocol.MsgType
 import com.screenlink.android.protocol.PayloadReader
 import com.screenlink.android.protocol.PayloadWriter
 import com.screenlink.android.protocol.PROTOCOL_VERSION
+import com.screenlink.android.protocol.buildFileAck
+import com.screenlink.android.protocol.buildFileBegin
 import com.screenlink.android.protocol.buildFrame
 import com.screenlink.android.protocol.parsePingId
 import com.screenlink.android.protocol.parseSessionList
@@ -65,6 +67,55 @@ class ProtocolTest {
         val r = PayloadReader(p)
         assertEquals(1L, r.u32())
         assertEquals(1L, r.u32())
+    }
+
+    @Test
+    fun `FileBegin 的 payload 是 nameLen utf8 name 加 totalSize`() {
+        // C# ProtocolCodec.BuildFileBegin: nameLen:u16 + utf8(name) + totalSize:u32（小端，无填充）
+        val p = buildFileBegin("test.txt", 9)
+        assertEquals(2 + 8 + 4, p.size)
+
+        val r = PayloadReader(p)
+        assertEquals(8, r.u16())
+        assertEquals("test.txt", r.utf8(8))
+        assertEquals(9L, r.u32())
+        assertEquals(0, r.remaining)
+    }
+
+    @Test
+    fun `FileAck 的 payload 是 savedPathLen 加 utf8 savedPath`() {
+        val p = buildFileAck("t.txt")
+        assertEquals(2 + 5, p.size)
+
+        val r = PayloadReader(p)
+        assertEquals(5, r.u16())
+        assertEquals("t.txt", r.utf8(5))
+        assertEquals(0, r.remaining)
+    }
+
+    @Test
+    fun `FileBegin 的 payload 与 C# 端 BuildFileBegin 逐字节一致`() {
+        // C# BuildFileBegin("test.txt", 9) 的真实输出：
+        //   nameLen=8 (u16 LE) + "test.txt" utf8 + totalSize=9 (u32 LE)
+        // = "0800" + "746573742e747874" + "09000000"
+        val expected = hexToBytes("0800746573742e74787409000000")
+        assertArrayEquals(expected, buildFileBegin("test.txt", 9))
+    }
+
+    @Test
+    fun `FileAck 的 payload 与 C# 端 BuildFileAck 逐字节一致`() {
+        // C# BuildFileAck("t.txt") = savedPathLen=5 (u16 LE) + "t.txt" utf8
+        // = "0500" + "742e747874"
+        val expected = hexToBytes("0500742e747874")
+        assertArrayEquals(expected, buildFileAck("t.txt"))
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.replace(" ", "")
+        require(clean.length % 2 == 0) { "hex 长度必须是偶数" }
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
     }
 
     @Test
