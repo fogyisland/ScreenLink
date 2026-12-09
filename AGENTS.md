@@ -310,6 +310,33 @@ Windows 侧 `SendScroll((int)ev.Y)` **直接截断** → 0.6 屏/秒变成 0 →
 - 手机上没装 `uiautomator` 的 dump 权限（`uiautomator dump` 拿到的
   是**别的 App** 的层级），别拿它当依据
 
+### 在这个 RDP 会话里，合成鼠标输入完全无效（2026-12-10 踩到）
+
+想让脚本点一下 Windows 界面（验证「浏览平板文件」能不能点进去），试过
+`SetCursorPos` + `mouse_event`、`SendInput` + `MOUSEEVENTF_ABSOLUTE`、
+`SetForegroundWindow` 后再点 —— **全部无效**：`SetCursorPos(1500,900)` 之后
+`GetCursorPos` 读回来是 `(0,0)`，光标压根没动。这是 RDP 会话的输入不走
+合成输入的路子（和 `CopyFromScreen` 失败是同一类问题）。
+
+**结论：别在这个会话里用合成鼠标去"点"。** 用 UIA 驱动：
+
+```powershell
+# 找到元素 → 直接 Invoke（前提：它是 Button 之类有 InvokePattern 的控件）
+$b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+```
+
+这带来的一个副作用很有价值：**WPF 里用 `Border` + `MouseLeftButtonUp` 做的
+"可点行"没法用 UIA 驱动**（Border 不可聚焦、没有 InvokePattern），
+等于键盘 / 读屏软件 / 自动化全都点不到。所以凡是"可点的行"，一律用
+`Button` + 自定义 Template（透明背景 + hover 高亮），别用 Border。
+
+### 查 WPF 按钮要按索引，别按名字
+
+`Name` 走的是 PowerShell → UIA 的编码链路，中文常被 ANSI 解码搞坏
+（`接收目录` 变成乱码）。**先 dump 出 `idx / y / x / w / namelen` 再按下标点**
+（本节上面的脚本就是这么做的）。行加 `AutomationProperties.Name` 之后
+`namelen` 才不是 0，也才好认。
+
 ### 手机上的设置面板：宽度别乱改（已还原成 760dp）
 
 设置浮层是**固定 `760dp` 宽、两列**，居中显示。
@@ -459,6 +486,12 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   界面写 `file-browse-request-<id>.json`，Agent 取走后发协议消息，
   结果写回 `file-browse-result-<id>.json`（**每个请求一个文件**，共用一个会互相覆盖）。
   结果里的 `ErrorCode` 机器可读（`not_connected`/`timeout`/`io_error`），界面据此选本地化文案。
+  - ⚠️ **根目录那一层的内容在 `Roots` 里，不在 `Entries` 里**。界面只渲染 `Entries`
+    的话，PC 端看到的是「这个文件夹是空的」→ **点不进任何目录，浏览功能等于不可用**。
+    现在根层把 `Roots` 渲染成可点的目录行（`RelPath = root.Id`，即 `recv` / `saf`）。
+  - ⚠️ 列表行必须用 `Button`，不能是 `Border` + `MouseLeftButtonUp`：
+    `Border` 不可聚焦、没有 `InvokePattern` → 键盘和读屏软件都点不到，
+    自动化（UIA）也驱动不了（本轮就是靠改成 `Button` 才测通整条链路）。
 - **大文件必须流式（双向）**：平板侧 `streamToWindows` 边读边发（不整文件进 List<ByteArray>），
   且必须用 `LinkSession.sendFrameBlocking` —— 普通 `sendFrame` 队列满（256）时会丢最旧的帧，
   对视频只是闪一下，对文件就是**坏文件还被回 Ack**。Windows 侧 `LinkSession` 接收也是
