@@ -233,6 +233,16 @@ public static class SessionCatalog
 
         /// <summary>是否开着广播模式。</summary>
         public bool BroadcastMode { get; set; }
+
+        /// <summary>
+        /// 「平板发来的文件」实际落在哪个目录。
+        ///
+        /// ⚠️ 必须由代理报上来，不能让界面自己算 ——
+        ///    代理跑在 SYSTEM 身份下（winlogon 令牌），它算出来的 UserProfile
+        ///    是 systemprofile；界面进程跑在登录用户下，算出来的是用户的 Downloads。
+        ///    两边算的不一样 → 界面「打开接收目录」会打开一个空目录。
+        /// </summary>
+        public string ReceiveDirectory { get; set; } = "";
     }
 
     /// <summary>
@@ -256,7 +266,8 @@ public static class SessionCatalog
                                     bool injectionTried = false, bool injectionWorks = false,
                                     bool linkConnected = false,
                                     List<Transport.PeerInfo>? peers = null,
-                                    bool broadcastMode = false)
+                                    bool broadcastMode = false,
+                                    string receiveDirectory = "")
     {
         try
         {
@@ -284,6 +295,7 @@ public static class SessionCatalog
                 EncoderHardware = encoderHardware,
                 Peers = peers ?? new List<Transport.PeerInfo>(),
                 BroadcastMode = broadcastMode,
+                ReceiveDirectory = receiveDirectory ?? "",
             };
             File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
         }

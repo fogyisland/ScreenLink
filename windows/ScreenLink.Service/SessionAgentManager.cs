@@ -889,6 +889,23 @@ public sealed class SessionAgentManager : IDisposable
             _log("目标桌面: (默认，会话自带的 WinSta0\\Default)");
 
             string commandLine = $"\"{_agentPath}\" --config \"{_configPath}\" --session {sessionId}";
+
+            // 告诉代理「平板发来的文件」该落在哪 ——
+            // 代理跑在 SYSTEM 身份下，它自己算出来的 UserProfile 是
+            // systemprofile，用户根本找不到（见 ResolveUserProfileDir 的注释）。
+            //
+            // ⚠️ 要用**有人登录的那个会话**的用户，不是代理所在会话的：
+            //    实测（本机 2026-12-10）物理控制台会话停在登录界面、**没有登录用户**，
+            //    而操作者人在 RDP 会话里 —— 按代理的会话去查会得到 "unknown"，
+            //    路径就又退回 systemprofile 了。
+            //    托盘图标也是放在"有任务栏的那个会话"里的，规则一致。
+            string receiveDir = ResolveReceiveDirectory();
+            if (receiveDir.Length > 0)
+            {
+                commandLine += $" --receive-dir \"{receiveDir}\"";
+                _log($"接收目录: {receiveDir}");
+            }
+
             _log($"启动命令: {commandLine}");
 
             if (!CreateProcessAsUser(launchToken, null, commandLine, IntPtr.Zero, IntPtr.Zero, false,
@@ -1726,6 +1743,82 @@ public sealed class SessionAgentManager : IDisposable
         catch { }
         finally { if (buffer != IntPtr.Zero) LocalFree(buffer); }
         return "unknown";
+    }
+
+    /// <summary>
+    /// 「平板发来的文件」该落在哪个目录。
+    ///
+    /// 规则：**有人登录的那个会话**的用户 → 他的 `Downloads\ScreenLink`。
+    ///
+    /// ⚠️ 为什么不用代理所在的会话：实测（本机 2026-12-10）物理控制台会话
+    ///    停在登录界面、**没有登录用户**，而操作者人在 RDP 会话里。
+    ///    按代理的会话去查用户 → "unknown" → 路径又退回 systemprofile，
+    ///    用户还是找不到文件。托盘图标也是放在"有任务栏的那个会话"里的，
+    ///    这里用同一个会话，规则一致。
+    ///
+    /// 找不到任何登录用户时返回空串 —— 代理会退回它自己的 UserProfile
+    /// （systemprofile），至少不会写错地方。
+    /// </summary>
+    private static string ResolveReceiveDirectory()
+    {
+        // 优先用「有人登录的会话」（= 托盘图标所在的那个会话）
+        if (TryGetActiveSession(out uint activeSid, out _, null))
+        {
+            string dir = ResolveUserProfileDir(activeSid);
+            if (dir.Length > 0) return Path.Combine(dir, "Downloads", "ScreenLink");
+        }
+
+        // 退而求其次：代理所在的会话
+        string agentDir = ResolveUserProfileDir(WTSGetActiveConsoleSessionId());
+        if (agentDir.Length > 0) return Path.Combine(agentDir, "Downloads", "ScreenLink");
+
+        return "";
+    }
+
+    /// <summary>
+    /// 目标会话里**交互式用户**的配置文件目录（如 `C:\Users\Administrator`）。
+    ///
+    /// ⚠️ 为什么需要：代理是用 **SYSTEM 令牌**启动的（winlogon 的令牌，
+    ///    TigerVNC 的做法），所以代理进程里的 `UserProfile` 是
+    ///    `C:\Windows\System32\config\systemprofile` —— 不是用户的主目录。
+    ///    "平板发来的文件"要是按那个路径落，用户根本找不到。
+    ///
+    /// 查法：先问 WTS 要会话的用户名，再去注册表的 ProfileList 里
+    /// 按**目录名**匹配（不要按 SID —— 会话→SID 的映射要另外的接口）。
+    /// 注册表里没有就按默认布局猜 `C:\Users\<用户名>`。
+    /// </summary>
+    private static string ResolveUserProfileDir(uint sessionId)
+    {
+        string user = GetSessionUserName(sessionId);
+        int slash = user.LastIndexOf('\\');
+        if (slash >= 0) user = user[(slash + 1)..];
+        if (user.Length == 0 || user == "unknown") return "";
+
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+            if (key is not null)
+            {
+                foreach (string sid in key.GetSubKeyNames())
+                {
+                    using var sub = key.OpenSubKey(sid);
+                    string path = sub?.GetValue("ProfileImagePath") as string ?? "";
+                    if (path.Length == 0) continue;
+
+                    // 取路径最后一段（用户目录名）比对
+                    string leaf = path.TrimEnd('\\');
+                    int idx = leaf.LastIndexOf('\\');
+                    if (idx >= 0) leaf = leaf[(idx + 1)..];
+
+                    if (string.Equals(leaf, user, StringComparison.OrdinalIgnoreCase))
+                        return path;
+                }
+            }
+        }
+        catch { /* 注册表读不到就按默认布局猜 */ }
+
+        return Path.Combine(@"C:\Users", user);
     }
 
     [DllImport("kernel32.dll")]

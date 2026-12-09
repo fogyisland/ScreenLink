@@ -122,8 +122,6 @@ public partial class FileTransferWindow : Window
         _queue.CollectionChanged += (_, _) => UpdateQueueUi();
         UpdateQueueUi();
 
-        ReceivePathText.Text = FileTransferChannel.ReceiveDirectory;
-
         // 拖放
         DropZone.DragOver += OnDropZoneDragOver;
         DropZone.Drop += OnDropZoneDrop;
@@ -159,6 +157,7 @@ public partial class FileTransferWindow : Window
         RefreshLinkStatus();
         RefreshTargets();
         RefreshTabletResult();
+        RefreshReceivePath();
 
         // 每 30 秒清一次过期文件（代理被杀 / 窗口先关了 → 会留下孤儿文件）
         long now = Environment.TickCount64;
@@ -168,6 +167,21 @@ public partial class FileTransferWindow : Window
             try { FileTransferChannel.CleanupBrowseFiles(TimeSpan.FromMinutes(5)); }
             catch (Exception ex) { Debug.WriteLine("清理浏览临时文件失败: " + ex.Message); }
         }
+    }
+
+    /// <summary>
+    /// 刷新「接收目录」那一行的路径。
+    ///
+    /// ⚠️ 路径**必须用代理报上来的**（健康文件里的 ReceiveDirectory），
+    ///    不能让界面自己算 —— 代理跑在 SYSTEM 身份下，
+    ///    它那边的 UserProfile 是 systemprofile，界面这边是登录用户：
+    ///    两边算的不一样，「打开接收目录」就会打开一个空目录。
+    /// </summary>
+    private void RefreshReceivePath()
+    {
+        string path = SessionCatalog.ReadHealth()?.ReceiveDirectory ?? "";
+        if (path.Length == 0) path = FileTransferChannel.ReceiveDirectory;
+        if (ReceivePathText.Text != path) ReceivePathText.Text = path;
     }
 
     /// <summary>上次清理过期浏览文件的时间。</summary>
@@ -618,7 +632,10 @@ public partial class FileTransferWindow : Window
 
     private void OnOpenReceiveClick(object sender, RoutedEventArgs e)
     {
-        string dir = FileTransferChannel.ReceiveDirectory;
+        // 用代理报上来的目录（见 RefreshReceivePath 的注释）
+        string dir = SessionCatalog.ReadHealth()?.ReceiveDirectory ?? "";
+        if (dir.Length == 0) dir = FileTransferChannel.ReceiveDirectory;
+
         try
         {
             Directory.CreateDirectory(dir);

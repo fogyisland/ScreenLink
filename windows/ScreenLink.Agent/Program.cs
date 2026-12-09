@@ -43,6 +43,17 @@ internal static class Program
         if (!string.IsNullOrEmpty(Path.GetDirectoryName(configPath)))
             Environment.SetEnvironmentVariable("SCREENLINK_CONFIG_DIR", Path.GetDirectoryName(configPath)!);
 
+        // 接收目录（服务启动时传的 = 交互式用户的 Downloads\ScreenLink）
+        //
+        // ⚠️ 必须用服务给的路径：代理跑在 SYSTEM 身份下，
+        //    它自己算出来的 UserProfile 是 systemprofile —— 用户根本找不到那地方。
+        string? receiveDir = GetArg(args, "--receive-dir");
+        if (!string.IsNullOrEmpty(receiveDir))
+        {
+            FileTransferChannel.ReceiveDirectoryOverride = receiveDir;
+            Log($"接收目录: {receiveDir}");
+        }
+
         ServiceOptions options;
         try
         {
@@ -493,7 +504,8 @@ internal static class Program
                         encoderHardware: runner.EncoderIsHardware,
                         linkConnected: runner.IsLinkConnected,
                         peers: runner.BroadcastPeers,
-                        broadcastMode: runner.BroadcastMode);
+                        broadcastMode: runner.BroadcastMode,
+                        receiveDirectory: FileTransferChannel.ReceiveDirectory);
                 }
                 catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
 

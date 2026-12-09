@@ -491,6 +491,16 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   两端发起前都要检查「有没有传输在进行」。
 - 文件落盘目录：平板 = `context.getExternalFilesDir(null)`；Windows（Agent）= `%USERPROFILE%\Downloads\ScreenLink\`
   （`FileTransferChannel.ReceiveDirectory`）。
+  ⚠️ **这个路径不能由代理自己算** —— 代理是用 **winlogon 的 SYSTEM 令牌**启动的
+  （TigerVNC 的做法：注入输入不受 UIPI / 安全桌面限制），
+  代理进程里的 `UserProfile` 是 `C:\Windows\System32\config\systemprofile`，
+  **不是登录用户的主目录** → 文件落到用户根本找不到的地方，
+  而界面进程（跑在登录用户下）算出来的是另一个路径 ——
+  两边对不上，「打开接收目录」打开的是空目录。
+  **解法**：服务解析出「**有人登录的那个会话**」的用户目录
+  （不是代理所在的会话！实测本机控制台会话停在登录界面、**没有登录用户**，
+  操作者人在 RDP 会话里），通过 `--receive-dir` 传给代理；
+  代理再把实际路径写进健康文件（`ReceiveDirectory`），界面用它显示和打开。
 
 - `Win32.IsSecureDesktop()`：拆成了 `TryIsSecureDesktop(out bool)`，
   **判不出来时一律当安全桌面**（保守）—— 判错成"不是"正是那次 40 分钟断链的触发条件

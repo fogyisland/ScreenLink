@@ -54,9 +54,28 @@ public static class FileTransferChannel
         Path.Combine(OptionsStore.ConfigDirectory, BrowseResultPrefix + id + ".json");
 
     /// <summary>平板发过来的文件落在哪（界面上的「打开接收目录」用它）。</summary>
-    public static string ReceiveDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        "Downloads", "ScreenLink");
+    public static string ReceiveDirectory =>
+        !string.IsNullOrEmpty(ReceiveDirectoryOverride)
+            ? ReceiveDirectoryOverride!
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "Downloads", "ScreenLink");
+
+    /// <summary>
+    /// 接收目录的**覆盖值**（由服务启动代理时传进来）。
+    ///
+    /// ⚠️ 为什么需要它：代理是用 **winlogon 的 SYSTEM 令牌**启动的
+    ///    （TigerVNC 的做法 —— 注入输入不受 UIPI / 安全桌面限制），
+    ///    所以代理进程里的 `UserProfile` 是
+    ///    `C:\Windows\System32\config\systemprofile`，**不是登录用户的主目录**。
+    ///    于是"平板发来的文件"会落到一个用户根本找不到的地方，
+    ///    而界面进程（跑在登录用户下）算出来的是另一个路径 ——
+    ///    两边对不上，「打开接收目录」打开的是空目录。
+    ///
+    /// 服务知道目标会话里是哪个用户，会把他的 `Downloads\ScreenLink`
+    /// 通过 `--receive-dir` 传给代理，这里就是那个值的落点。
+    /// </summary>
+    public static string? ReceiveDirectoryOverride { get; set; }
 
     // ---------------- 界面侧：发请求 ----------------
 
