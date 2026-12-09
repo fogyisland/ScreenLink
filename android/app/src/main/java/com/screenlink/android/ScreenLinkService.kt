@@ -574,7 +574,7 @@ class ScreenLinkService : Service() {
      * 从 [uri] 读取文件内容，通过协议发给 Windows（平板 -> PC）。
      *
      * 走完整流程：FileBegin(name, totalSize) -> 若干 FileChunk -> FileEnd，
-     *收到 Windows 的 FileAck 后会回调 [Listener.onFileSent]。
+     * 收到 Windows 的 FileAck 后会回调 [Listener.onFileSent]。
      *
      * @param contentResolver 读取内容用的 ContentResolver（Activity 传 applicationContext 的）。
      * @param uri 要发送的内容 [Uri]（ACTION_GET_CONTENT / SAF 等）。
@@ -591,25 +591,105 @@ class ScreenLinkService : Service() {
             return false
         }
 
-        val name = File(fileName).name
-        val out = contentResolver.openInputStream(uri) ?: return false
-        val buffer = ByteArray(FILE_TRANSFER_CHUNK_SIZE)
-        val chunks = ArrayList<ByteArray>()
-        var n = out.read(buffer)
-        while (n != -1) {
-            if (n > 0) chunks.add(buffer.copyOf(n))
-            n = out.read(buffer)
-        }
-        try { out.close() } catch (ignored: Exception) { }
+        // 大小从 SAF 元数据取（读不到就 0 = 对端不校验总长，只看 FileEnd）
+        val total = try {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+        } catch (e: Exception) { null } ?: -1L
 
-        val total = chunks.sumOf { it.size }
-        // 流程：Begin(name, totalSize) -> 若干 Chunk -> End
+        val input = try {
+            contentResolver.openInputStream(uri) ?: return false
+        } catch (e: Exception) {
+            Log.w(TAG, "打开文件失败: ${e.message}")
+            return false
+        }
+
+        return streamToWindows(s, File(fileName).name, input, total)
+    }
+
+    /**
+     * 发一个**平板上已有的本地文件**给 Windows（平板 -> PC）。
+     *
+     * 文件面板里「从电脑接收到的文件」「手机上的文件」都走这里，不用再经过 SAF。
+     */
+    fun sendLocalFileToWindows(file: File): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法发送文件")
+            return false
+        }
+        if (!s.helloAckSent) {
+            Log.w(TAG, "握手未完成，无法发送文件")
+            return false
+        }
+        if (!file.isFile) {
+            Log.w(TAG, "要发送的文件不存在: ${file.absolutePath}")
+            return false
+        }
+
+        val input = try {
+            file.inputStream()
+        } catch (e: Exception) {
+            Log.w(TAG, "读取本地文件失败: ${e.message}")
+            return false
+        }
+        return streamToWindows(s, file.name, input, file.length())
+    }
+
+    /**
+     * Begin -> 若干 Chunk -> End 的真正发送流程（两个入口共用）。
+     *
+     * ⚠️ **边读边发**，不把整个文件读进内存 —— 平板传个 1GB 视频，
+     *    整读会直接 OOM（之前 FileTransferCrossLangTest 时代只有小文件的场景）。
+     * ⚠️ 用 [LinkSession.sendFrameBlocking]：普通 sendFrame 队列满了会丢帧，
+     *    那对视频只是闪一下，对文件就是坏文件。
+     */
+    private fun streamToWindows(
+        s: LinkSession,
+        name: String,
+        input: java.io.InputStream,
+        totalBytes: Long
+    ): Boolean {
         fileTransferActive = true
-        s.sendFrame(MsgType.FILE_BEGIN, buildFileBegin(name, total.toLong()))
-        for (c in chunks) s.sendFrame(MsgType.FILE_CHUNK, c)
-        s.sendFrame(MsgType.FILE_END, PayloadWriter(0).toByteArray())
-        Log.i(TAG, "已向 Windows 发送文件: $name（${total} 字节）")
-        return true
+        pendingSentFileName = name
+        try {
+            // totalBytes < 0 表示未知；协议里 0 = 未知（对端只按 FileEnd 收尾）
+            s.sendFrameBlocking(MsgType.FILE_BEGIN, buildFileBegin(name, if (totalBytes > 0) totalBytes else 0L))
+
+            var sent = 0L
+            input.use { stream ->
+                val buffer = ByteArray(FILE_TRANSFER_CHUNK_SIZE)
+                var n = stream.read(buffer)
+                while (n != -1) {
+                    if (n > 0) {
+                        val chunk = if (n == buffer.size) buffer else buffer.copyOf(n)
+                        if (!s.sendFrameBlocking(MsgType.FILE_CHUNK, chunk)) {
+                            Log.w(TAG, "发送队列长时间阻塞，放弃发送: $name")
+                            fileTransferActive = false
+                            return false
+                        }
+                        sent += n
+                    }
+                    n = stream.read(buffer)
+                }
+            }
+
+            s.sendFrameBlocking(MsgType.FILE_END, PayloadWriter(0).toByteArray())
+            Log.i(TAG, "已向 Windows 发送文件: $name（$sent 字节）")
+
+            // 等 Windows 的 FileAck。对方一直不回（链路断了 / 旧版本不认这条消息）
+            // 就别把 fileTransferActive 永远卡在 true —— 那样文件面板再也发不出东西。
+            mainHandler.postDelayed({
+                if (fileTransferActive && pendingSentFileName == name) {
+                    Log.w(TAG, "等 FileAck 超时，复位传输状态: $name")
+                    fileTransferActive = false
+                    pendingSentFileName = null
+                }
+            }, FILE_ACK_TIMEOUT_MS)
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "发送文件失败: ${e.message}")
+            fileTransferActive = false
+            return false
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1090,20 +1170,32 @@ class ScreenLinkService : Service() {
                     }
 
                     MsgType.FILE_BEGIN -> {
-                        // 接收方：创建写入目标（Windows -> 平板方向）
+                        // 接收方：建一个 **.part 临时文件**边收边写（Windows -> 平板方向）
+                        //
+                        // ⚠️ 不直接写最终文件名：中途断线会在接收目录里留下半截文件，
+                        //    用户看到的是一个打不开的坏文件。收完再 rename，原子且干净。
                         val r = PayloadReader(frame.payload)
                         val nameLen = r.u16()
                         val fileName = r.utf8(nameLen)
                         val totalSize = r.u32()
                         synchronized(fileTransferLock) {
+                            // 上一条没收完的（异常断开）先关掉
+                            try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+
                             receivingFileName = fileName
                             receivingFileSize = totalSize
                             receivingFileBytes = 0
                             val dir = getExternalFilesDir(null)
-                            val targetFile = File(dir, File(fileName).name)
-                            val out = FileOutputStream(targetFile)
-                            receivingFileOutput = out
-                            receivingFilePath = targetFile.absolutePath
+                            if (dir == null) {
+                                Log.w(TAG, "没有可用接收目录，拒绝接收文件")
+                                receivingFileOutput = null
+                                receivingFilePath = null
+                            } else {
+                                val part = File(dir, ".recv-${System.nanoTime()}.part")
+                                val out = FileOutputStream(part)
+                                receivingFileOutput = out
+                                receivingFilePath = part.absolutePath
+                            }
                         }
                         Log.i(TAG, "收到文件传输: $fileName（${totalSize} 字节）")
                         fileTransferActive = true
@@ -1113,27 +1205,62 @@ class ScreenLinkService : Service() {
                         // 接收方：追加写入
                         val out = synchronized(fileTransferLock) { receivingFileOutput }
                         if (out != null) {
-                            out.write(frame.payload)
-                            synchronized(fileTransferLock) { receivingFileBytes += frame.payload.size }
+                            try {
+                                out.write(frame.payload)
+                                synchronized(fileTransferLock) { receivingFileBytes += frame.payload.size }
+                            } catch (e: Exception) {
+                                // 磁盘满等 —— 别让后面拿残文件回 Ack
+                                Log.w(TAG, "写接收文件失败: ${e.message}")
+                                synchronized(fileTransferLock) {
+                                    try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+                                    receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
+                                    receivingFileOutput = null
+                                    receivingFilePath = null
+                                }
+                            }
                         }
                     }
 
                     MsgType.FILE_END -> {
-                        // 接收方收尾：flush + close，回 FileAck，通知 UI
+                        // 接收方收尾：关流 -> 把 .part 改成最终名（重名加 (1)）-> 回 FileAck
                         val out = synchronized(fileTransferLock) { receivingFileOutput }
-                        val path = synchronized(fileTransferLock) { receivingFilePath }
+                        val partPath = synchronized(fileTransferLock) { receivingFilePath }
                         val name = synchronized(fileTransferLock) { receivingFileName }
                         val size = synchronized(fileTransferLock) { receivingFileBytes }
-                        synchronized(fileTransferLock) { receivingFileOutput = null }
-                        synchronized(fileTransferLock) { receivingFileName = null }
-                        if (out != null && path != null) {
+                        synchronized(fileTransferLock) {
+                            receivingFileOutput = null
+                            receivingFileName = null
+                            receivingFilePath = null
+                            receivingFileBytes = 0
+                        }
+                        if (out != null && partPath != null && name != null) {
                             try { out.flush(); out.close() } catch (e: Exception) { Log.w(TAG, "关接收文件输出流失败", e) }
+
+                            val dir = getExternalFilesDir(null)
+                            val finalFile = uniqueReceiveTarget(dir, name)
+                            var savedPath: String? = null
+                            if (finalFile != null) {
+                                try {
+                                    if (!File(partPath).renameTo(finalFile)) {
+                                        // 极少数情况 rename 失败（跨卷/被占用）→ 退回复制
+                                        File(partPath).copyTo(finalFile, overwrite = true)
+                                        try { File(partPath).delete() } catch (ignored: Exception) { }
+                                    }
+                                    savedPath = finalFile.absolutePath
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "接收文件改名失败: ${e.message}")
+                                }
+                            }
+                            if (savedPath == null) {
+                                // 改名失败就退回「就在 .part 位置」—— 至少数据还在
+                                savedPath = partPath
+                            }
+
                             // 回 FileAck：告诉 Windows 端「我已经把文件写到这个路径了」
-                            val ack = buildFileAck(path)
-                            s.sendFrame(MsgType.FILE_ACK, ack)
+                            s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath))
                             fileTransferActive = false
-                            Log.i(TAG, "文件已保存到本地: $path（${size} 字节）")
-                            mainHandler.post { listener?.onFileReceived(name ?: "", size, path) }
+                            Log.i(TAG, "文件已保存到本地: $savedPath（${size} 字节）")
+                            mainHandler.post { listener?.onFileReceived(name, size, savedPath) }
                         }
                     }
 
@@ -1163,9 +1290,11 @@ class ScreenLinkService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "会话异常", e)
         } finally {
-            // 会话不管走哪种结束（正常 break / catch / 异常）都清掉文件传输状态
+            // 会话不管走哪种结束（正常 break / catch / 异常）都清掉文件传输状态。
+            // 传到一半断线时，那个 .part 是残文件 —— 一并删掉，别让它留在接收目录里。
             synchronized(fileTransferLock) {
                 try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+                receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
                 receivingFileOutput = null
                 receivingFileName = null
                 receivingFilePath = null
@@ -1182,6 +1311,21 @@ class ScreenLinkService : Service() {
             remoteAddress = ""
             publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
         }
+    }
+
+    /**
+     * 接收目录里给 [name] 找一个不冲突的落点（重名时加 ` (1)`、` (2)`…）。
+     *
+     * 别直接覆盖：用户可能在接收目录里放了同名文件（或上次收到的同名文件），
+     * 悄悄覆盖等于无声丢数据。具体命名规则见 [com.screenlink.android.ui.UniqueName]。
+     */
+    private fun uniqueReceiveTarget(dir: File?, name: String): File? {
+        if (dir == null) return null
+        val safe = File(name).name
+        val picked = com.screenlink.android.ui.UniqueName.pick(safe) { n ->
+            File(dir, n).exists()
+        }
+        return File(dir, picked)
     }
 
     private fun handleStreamConfig(payload: ByteArray) {
@@ -1522,6 +1666,22 @@ class ScreenLinkService : Service() {
             }
         }
 
+        /**
+         * 阻塞式发送：队列满就等（最多 [timeoutMs]），**绝不丢帧**。
+         *
+         * 文件传输必须用它 —— [sendFrame] 在队列满时会把最旧的丢掉，
+         * 视频掉一帧只是闪一下，文件掉一块就是坏文件（而且对方还回"收到"）。
+         */
+        fun sendFrameBlocking(type: Int, payload: ByteArray, timeoutMs: Long = 10_000): Boolean {
+            if (closed) return false
+            val frame = buildFrame(type, payload)
+            return try {
+                outQ.offer(frame, timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                false
+            }
+        }
+
         /** Ready(0x11): version + nameLen + name + screenW + screenH */
         fun sendReady(name: String) {
             // 报告平板的原生分辨率，Windows 端据此把视频调到 1:1 像素，避免拉伸发虚
@@ -1665,6 +1825,15 @@ class ScreenLinkService : Service() {
 
         /** 文件传输单块大小（与 Windows 端 FileChunkSize 一致：256KB）。 */
         private const val FILE_TRANSFER_CHUNK_SIZE = 256 * 1024
+
+        /**
+         * 等对端 FileAck 的超时。
+         *
+         * 发完 FileEnd 后对端要写盘再回 Ack，大文件在慢存储上可能要几秒；
+         * 但一直不回就说明链路断了/对端是老版本，不能让 `fileTransferActive`
+         * 永远停在 true —— 那样文件面板会一直提示「传输中」，再也发不出东西。
+         */
+        private const val FILE_ACK_TIMEOUT_MS = 120_000L
 
         private const val CHANNEL_ID = "screenlink_service"
 

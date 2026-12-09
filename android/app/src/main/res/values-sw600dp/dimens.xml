@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    平板（最短边 ≥ 600dp）用更高的文件列表 —— 横屏可用高 ~812dp，170dp 太局促。
+    只有这一条尺寸差异，其它布局参数两端共用。
+-->
+<resources>
+    <dimen name="files_list_height">340dp</dimen>
+</resources>

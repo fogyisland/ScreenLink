@@ -36,6 +36,7 @@ public sealed class TrayIcon : IDisposable
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _showItem;
+    private readonly ToolStripMenuItem _fileTransferItem;
     private readonly ToolStripMenuItem _logItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _installItem;
@@ -54,6 +55,9 @@ public sealed class TrayIcon : IDisposable
     /// <summary>点击菜单「打开日志目录」时触发。</summary>
     public event Action? OpenLogFolderRequested;
 
+    /// <summary>点击菜单「文件传递」时触发。</summary>
+    public event Action? FileTransferRequested;
+
     /// <summary>点击菜单「启动服务 / 停止服务」时触发（参数 true = 启动）。</summary>
     public event Action<bool>? ToggleServiceRequested;
 
@@ -71,6 +75,9 @@ public sealed class TrayIcon : IDisposable
 
         _showItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_ShowMain"));
         _showItem.Click += (_, _) => ShowRequested?.Invoke();
+
+        _fileTransferItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_FileTransfer"));
+        _fileTransferItem.Click += (_, _) => FileTransferRequested?.Invoke();
 
         _logItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_OpenLogs"));
         _logItem.Click += (_, _) => OpenLogFolderRequested?.Invoke();
@@ -103,6 +110,7 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_showItem);
+        menu.Items.Add(_fileTransferItem);
         menu.Items.Add(_logItem);
         menu.Items.Add(_autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -161,6 +169,7 @@ public sealed class TrayIcon : IDisposable
         try
         {
             _showItem.Text = Loc.Get("Tray_Menu_ShowMain");
+            _fileTransferItem.Text = Loc.Get("Tray_Menu_FileTransfer");
             _logItem.Text = Loc.Get("Tray_Menu_OpenLogs");
             _autoStartItem.Text = Loc.Get("Tray_Menu_AutoStart");
             _installItem.Text = Loc.Get("Tray_Menu_Install");

@@ -27,8 +27,20 @@ public partial class App : System.Windows.Application
     private const string InstanceMutexName = @"Local\ScreenLink.Settings.Instance";
     private const string ShowEventName = @"Local\ScreenLink.Settings.Show";
 
+    /// <summary>
+    /// 「请打开文件传递窗口」的事件。
+    ///
+    /// 用途：用户把「文件传递」固定到任务栏 / 桌面快捷方式，命令行带
+    /// <c>--file-transfer</c> 启动；已有实例时用这个事件叫它把窗口打开。
+    /// </summary>
+    private const string FileEventName = @"Local\ScreenLink.Settings.FileTransfer";
+
+    /// <summary>本次启动是否要直接打开「文件传递」窗口。</summary>
+    public static bool StartWithFileTransfer { get; private set; }
+
     private Mutex? _instanceMutex;
     private EventWaitHandle? _showEvent;
+    private EventWaitHandle? _fileEvent;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -40,6 +52,12 @@ public partial class App : System.Windows.Application
         {
             if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
             {
+                StartInTray = true;
+            }
+            else if (string.Equals(arg, "--file-transfer", StringComparison.OrdinalIgnoreCase))
+            {
+                // 「文件传递」快捷方式：直接开那个窗口，不进主界面
+                StartWithFileTransfer = true;
                 StartInTray = true;
             }
         }
@@ -87,6 +105,17 @@ public partial class App : System.Windows.Application
                 // 通知不到就算了（那个实例可能正在退出）
             }
 
+            // 带 --file-transfer 启动时，请已有实例开「文件传递」窗口而不是主窗口
+            if (StartWithFileTransfer)
+            {
+                try
+                {
+                    using var fev = EventWaitHandle.OpenExisting(FileEventName);
+                    fev.Set();
+                }
+                catch { }
+            }
+
             // ⚠️ 这里必须用 Environment.Exit，**不能**用 Application.Shutdown()：
             //    此刻消息循环还没起来（base.OnStartup 都还没调），
             //    Shutdown() 会被忽略 → 这个"多余的"实例会继续活着，
@@ -99,6 +128,7 @@ public partial class App : System.Windows.Application
         try
         {
             _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+            _fileEvent = new EventWaitHandle(false, EventResetMode.AutoReset, FileEventName);
             var thread = new Thread(WaitForShowRequest)
             {
                 IsBackground = true,
@@ -115,15 +145,26 @@ public partial class App : System.Windows.Application
         base.OnStartup(e);
     }
 
-    /// <summary>等"另一个实例让我显示窗口"的请求。</summary>
+    /// <summary>等"另一个实例让我显示窗口 / 打开文件传递窗口"的请求。</summary>
     private void WaitForShowRequest()
     {
         while (true)
         {
             try
             {
-                if (_showEvent is null) return;
-                if (!_showEvent.WaitOne()) return;
+                var events = new[] { _showEvent, _fileEvent };
+                if (events[0] is null || events[1] is null) return;
+
+                // 两个事件一起等：哪个被 set 就干哪个
+                int which = System.Threading.WaitHandle.WaitAny(events!);
+                if (which == System.Threading.WaitHandle.WaitTimeout) continue;
+
+                if (which == 1)
+                {
+                    // 「文件传递」请求 —— 不要拉出主窗口
+                    Dispatcher.Invoke(() => (MainWindow as MainWindow)?.ShowFileTransferFromTray());
+                    continue;
+                }
             }
             catch
             {
@@ -144,6 +185,7 @@ public partial class App : System.Windows.Application
     protected override void OnExit(ExitEventArgs e)
     {
         try { _showEvent?.Dispose(); } catch { }
+        try { _fileEvent?.Dispose(); } catch { }
         try { _instanceMutex?.ReleaseMutex(); } catch { }
         try { _instanceMutex?.Dispose(); } catch { }
         base.OnExit(e);

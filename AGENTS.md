@@ -435,11 +435,29 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。
   复用同一套类型，靠"谁先发 Begin"决定发起方（PC→平板 / 平板→PC 共用）。
   分块大小 `FileChunkSize = 256 * 1024`（C# `ProtocolCodec`，Android `ScreenLinkService.FILE_TRANSFER_CHUNK_SIZE`）。
-- PC → 平板触发：Agent 轮询 `%ProgramData%\ScreenLink\send-file.flag`（内容 = 要发的 Windows 本地路径），
-  到则删 flag 并发 `LinkSessionRunner.SendFileAsync` → `SendFileBegin/Chunk/EndAsync`。
-- 平板 → PC 触发：平板设置面板「发送文件到电脑」按钮 → `ScreenLinkService.sendFileToWindows`（SAF `ACTION_GET_CONTENT`）→
-  等 Windows `FileAck` → `Listener.onFileSent`。
-- 文件落盘目录：平板 = `context.getExternalFilesDir(null)`；Windows（Agent）= `%USERPROFILE%\Downloads\ScreenLink\`。
+- PC → 平板触发（2026-12-10 改版）：Windows 托盘右键 →「文件传递…」独立窗口
+  （`FileTransferWindow`）选文件/拖拽 → 写 `%ProgramData%\ScreenLink\file-send-request.json`；
+  Agent 每 1s 轮询、取走即删，逐个发并用 `FileTransferReporter` 把进度写进
+  `file-transfer.json`（界面每 500ms 读，进度 200ms 节流，先 `.tmp` 再改名）。
+  旧的 `send-file.flag`（一行路径）仍兼容。
+- 平板 → PC 触发：顶栏「文件」按钮 → 文件传递面板（`filesPanel`，760dp 浮层，两个页签：
+  「电脑发来的」= `getExternalFilesDir(null)`；「手机上的」= SAF `ACTION_OPEN_DOCUMENT_TREE`
+  + `takePersistableUriPermission`）→ 点一条走 `sendLocalFileToWindows` / `sendFileToWindows`
+  → 等 Windows `FileAck` → `Listener.onFileSent`。
+- **大文件必须流式（双向）**：平板侧 `streamToWindows` 边读边发（不整文件进 List<ByteArray>），
+  且必须用 `LinkSession.sendFrameBlocking` —— 普通 `sendFrame` 队列满（256）时会丢最旧的帧，
+  对视频只是闪一下，对文件就是**坏文件还被回 Ack**。Windows 侧 `LinkSession` 接收也是
+  边收边写 `%TEMP%\screenlink-recv-*.part`，`FileTransferReceived` 交的是**临时文件路径**
+  （不是 `byte[]`），Agent 负责移进接收目录（同卷 rename，跨卷退回复制）+ 删临时文件。
+  目标文件重名时自动加 ` (1)`，不覆盖。
+- 发送侧不要在主线程调：`sendFileToWindows` / `sendLocalFileToWindows` 都是阻塞式，
+  Android 的 `sendFromPanel` / `sendUriInBackground` 放到后台线程；发出后等 `FileAck`
+  有 120s 超时（`FILE_ACK_TIMEOUT_MS`），对端不回就复位 `fileTransferActive`，
+  否则文件面板会一直卡在「传输中」再也发不出东西。
+- **回环自测**：`MfTest.exe ftloop 8` 用两个真实 `LinkSession` 走 loopback TCP 互传
+  8MB 随机数据，逐字节比对 + 验临时文件不残留。改传输代码后先跑这个，不用平板。
+- 文件落盘目录：平板 = `context.getExternalFilesDir(null)`；Windows（Agent）= `%USERPROFILE%\Downloads\ScreenLink\`
+  （`FileTransferChannel.ReceiveDirectory`）。
 
 - `Win32.IsSecureDesktop()`：拆成了 `TryIsSecureDesktop(out bool)`，
   **判不出来时一律当安全桌面**（保守）—— 判错成"不是"正是那次 40 分钟断链的触发条件

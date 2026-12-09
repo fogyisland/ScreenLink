@@ -164,6 +164,24 @@
     <string name="toast_file_pick_failed">未选择文件</string>
     <string name="toast_file_transfer_busy">文件传输中，请稍候</string>
 
+    <!-- ================= 文件面板（顶栏「文件」按钮） ================= -->
+    <string name="btn_files">文件</string>
+    <string name="cd_files">文件传递</string>
+    <string name="files_title">文件传递</string>
+    <string name="files_tab_received">电脑发来的</string>
+    <string name="files_tab_local">手机上的</string>
+    <string name="files_received_empty">还没有从电脑收到过文件。\n在电脑托盘图标上点右键 → 文件传递，就能把文件发过来。</string>
+    <string name="files_local_empty">这个文件夹是空的</string>
+    <string name="files_send_to_pc">发送到电脑</string>
+    <string name="files_up">上一级</string>
+    <string name="files_pick_other">选其他文件…</string>
+    <string name="files_size_unknown">—</string>
+    <string name="files_sent_ok">已发送到电脑</string>
+    <string name="files_sending">正在发送…</string>
+    <string name="files_saf_hint">选一个文件夹，浏览里面的文件</string>
+    <string name="files_pick_folder">选择文件夹…</string>
+    <string name="files_dir_root">选定的文件夹</string>
+
     <!-- ================= 远程登录对话框 ================= -->
     <string name="logon_title">远程登录 Windows</string>
     <string name="logon_message">Windows 正停在登录界面（安全桌面），系统不允许远程注入输入。\n在这里输入账号密码，Windows 会用它自动登录。</string>

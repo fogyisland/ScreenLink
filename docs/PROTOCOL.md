@@ -244,17 +244,31 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
 
 * 发起方等收到 `FileAck` 后（C#：`LinkSession.FileTransferAcked`；
   平板：`Listener.onFileSent`）认为传输成功，拿到对方保存的路径 `savedPath`。
-* 接收方收到 `FileEnd` 后把累计数据**写盘**（落到自己的接收目录），
-  然后回 `FileAck(savedPath)` 完成握手。
+* 接收方收到 `FileEnd` 后把收到的数据写到**临时文件**（C#：`LinkSession` 边收边写
+  `%TEMP%\screenlink-recv-*.part`；平板：直接写 `getExternalFilesDir(null)/<name>`），
+  再把它移到最终位置 / 关流，然后回 `FileAck(savedPath)` 完成握手。
+* **不要用内存缓冲整文件**：平板发个 1GB 视频，攒进 `MemoryStream` 就是 1GB 常驻，
+  x86 进程直接 OOM。两端的接收路径都必须是流式的。
+* 目标文件已存在时 Windows 端自动改名 `<名> (1).<扩展名>`，不覆盖用户已有文件。
 
 ### 触发方式
 
-* **PC → 平板**：Windows 端没有天然的 UI 触发点（服务模式下 UI 进程不持有链路），
-  沿用 `save-frame.flag` 等"开关文件"的习惯 —— 用户写
-  `%ProgramData%\ScreenLink\send-file.flag`，内容 = 要发送的 Windows 本地文件路径；
-  Agent 轮询（1s）到文件存在即删 flag 并发 `SendFileAsync` 发出去。
-* **平板 → PC**：平板设置面板加「发送文件到电脑」按钮（SAF `ACTION_GET_CONTENT`），
-  走 `ScreenLinkService.sendFileToWindows`（Begin → Chunk → End → 等 Ack）。
+* **PC → 平板**：Windows 托盘图标右键 →「文件传递…」打开独立窗口
+  （`FileTransferWindow`）——选文件 / 拖拽进队列 → 点「发送到平板」。
+  界面进程**不持有链路**（服务模式下链路在代理进程里，且两者可能在不同会话），
+  所以走 `%ProgramData%\ScreenLink\` 下的两个 JSON 文件：
+  * `file-send-request.json`（界面写、代理读）：`{ id, paths[] }`，一次性取走即删；
+  * `file-transfer.json`（代理写、界面每 500ms 读）：当前进度 + 最近 100 条传输记录。
+  代理用 `FileTransferReporter` 写这个文件（进度按 200ms 节流，先写 `.tmp` 再改名，
+  免得界面读到半截 JSON）。
+  旧的 `send-file.flag`（写一行路径）**仍然兼容**，但不再有进度回传。
+* **平板 → PC**：顶栏「文件」按钮 → 文件传递面板，两个页签：
+  「电脑发来的」（App 接收目录，点一条发回电脑）、
+  「手机上的」（SAF 选一个文件夹后浏览，`ACTION_OPEN_DOCUMENT_TREE` +
+  `takePersistableUriPermission`）。发送走 `ScreenLinkService.sendLocalFileToWindows`
+  或 `sendFileToWindows`（Begin → Chunk → End → 等 Ack），**边读边发**不整文件进内存，
+  且用 `sendFrameBlocking` —— 普通 `sendFrame` 队列满会丢帧，对视频只是闪一下，
+  对文件就是坏文件。
 
 ## 触摸回传的双向控制
 

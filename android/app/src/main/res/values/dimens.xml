@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    尺寸常量。只在真的量过两边设备之后才加 —— 加限定符的成本是双份维护。
+
+    files_list_height：文件传递面板里那个可滚列表的高度。
+      * 手机（1080x2400 @450dpi，横屏可用高 ~432dp）：
+        面板 = padding 40 + 标题 36 + 分隔 27 + 页签 38 + 目录行 44
+              + 列表 X + 底部按钮 54  →  X 必须 ≤ ~190dp，取 170dp 留余量。
+      * 平板（3048x2032 @400dpi，横屏可用高 ~812dp）：
+        170dp 太局促，用 values-sw600dp 覆盖成 340dp。
+-->
+<resources>
+    <dimen name="files_list_height">170dp</dimen>
+</resources>

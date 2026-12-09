@@ -149,6 +149,24 @@
     <string name="toast_file_pick_failed">No file selected</string>
     <string name="toast_file_transfer_busy">File transfer in progress, please wait</string>
 
+    <!-- ================= Files panel (top-bar "Files" button) ================= -->
+    <string name="btn_files">Files</string>
+    <string name="cd_files">File transfer</string>
+    <string name="files_title">File transfer</string>
+    <string name="files_tab_received">From PC</string>
+    <string name="files_tab_local">On tablet</string>
+    <string name="files_received_empty">No files received from the PC yet.\nRight-click the PC tray icon → File transfer to send one over.</string>
+    <string name="files_local_empty">This folder is empty</string>
+    <string name="files_send_to_pc">Send to PC</string>
+    <string name="files_up">Up</string>
+    <string name="files_pick_other">Pick another file…</string>
+    <string name="files_size_unknown">—</string>
+    <string name="files_sent_ok">Sent to PC</string>
+    <string name="files_sending">Sending…</string>
+    <string name="files_saf_hint">Pick a folder to browse the files inside</string>
+    <string name="files_pick_folder">Choose folder…</string>
+    <string name="files_dir_root">Selected folder</string>
+
     <!-- ================= Remote logon dialog ================= -->
     <string name="logon_title">Sign in to Windows remotely</string>
     <string name="logon_message">Windows is sitting at the sign-in screen (secure desktop), where the system blocks remote input injection.\nEnter the account and password here and Windows will use them to sign in.</string>

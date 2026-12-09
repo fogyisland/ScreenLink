@@ -240,28 +240,52 @@ internal static class Program
             exitEvent.Set();
         };
 
+        // 文件传输：PC -> 平板 + 平板 -> PC 的进度与历史。
+        // 界面进程不持有链路，所以进度写进 %ProgramData%\ScreenLink\file-transfer.json，
+        // 由「文件传递」窗口轮询显示（见 FileTransferChannel 的注释）。
+        var fileReporter = new FileTransferReporter();
+
         // 文件传输：平板 -> PC（平板是发起方，我们是接收方）。
         // 收到完整文件后落到用户目录的「ScreenLink」子文件夹，再回 FileAck。
-        runner.FileTransferReceived += (name, size, data) =>
+        //
+        // ⚠️ 参数 dataPath 是 Core 流式写得来的**临时文件**（不在内存里攒整文件），
+        //    这里只做一次移动（同卷 rename 几乎零成本）。
+        runner.FileTransferReceived += (name, size, dataPath) =>
         {
             _ = Task.Run(async () =>
             {
+                string? finalPath = null;
                 try
                 {
-                    string recvDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                        "Downloads", "ScreenLink");
+                    string recvDir = FileTransferChannel.ReceiveDirectory;
                     Directory.CreateDirectory(recvDir);
-                    string path = Path.Combine(recvDir, Path.GetFileName(name));
-                    await Task.Run(() => File.WriteAllBytes(path, data));
-                    Log($"已从平板接收文件: {path}（{data.Length} 字节）");
+                    finalPath = UniquePath(Path.Combine(recvDir, Path.GetFileName(name)));
+
+                    try
+                    {
+                        // 同卷就是 rename；%TEMP% 与 Downloads 不同卷时 File.Move 会抛
+                        // IOException，退回复制 + 删源。
+                        File.Move(dataPath, finalPath, overwrite: false);
+                    }
+                    catch (IOException)
+                    {
+                        File.Copy(dataPath, finalPath, overwrite: false);
+                        try { File.Delete(dataPath); } catch { }
+                    }
+
+                    long actual = 0;
+                    try { actual = new FileInfo(finalPath).Length; } catch { }
+                    Log($"已从平板接收文件: {finalPath}（{actual} 字节）");
+                    fileReporter.RecordIncoming(Path.GetFileName(finalPath), actual, finalPath);
 
                     // 回 FileAck（携带我们保存的路径），让平板那边的发送流程收尾
-                    await runner.SendFileAckAsync(path);
+                    await runner.SendFileAckAsync(finalPath);
                 }
                 catch (Exception ex)
                 {
                     Log($"落盘从平板收到的文件失败: {ex.Message}");
+                    // 落盘失败也要清掉临时文件，别在 %TEMP% 里积 .part
+                    try { if (File.Exists(dataPath)) File.Delete(dataPath); } catch { }
                 }
             });
         };
@@ -280,26 +304,36 @@ internal static class Program
         // ------------------------------------------------------------------
         // 文件传输：PC -> 平板
         //
-        // 「把电脑上的文件发出去」没有任何天然的 UI 触发点（服务模式下
-        // UI 进程不持有链路），所以沿用本项目已有的"开关文件"习惯
-        // （save-frame.flag / simulate-*.flag / capbench.flag）：
-        // 用户在 %ProgramData%\ScreenLink\send-file.flag 里写下一行
-        // 要发送的 Windows 本地文件路径，Agent 轮询到就把它发出去。
+        // 界面进程不持有链路（服务模式下链路在代理这边），所以「把电脑上的文件
+        // 发出去」走文件队列：
+        //   * 「文件传递」窗口写 %ProgramData%\ScreenLink\file-send-request.json
+        //   * 这里轮询，取走请求 -> 逐个发送 -> 进度写 file-transfer.json
+        //   * 兼容旧的 send-file.flag（一行路径），外部脚本可能还在用
         // ------------------------------------------------------------------
         _ = Task.Run(async () =>
         {
-            var flagPath = Path.Combine(OptionsStore.ConfigDirectory, "send-file.flag");
+            var legacyFlag = Path.Combine(OptionsStore.ConfigDirectory, "send-file.flag");
             while (!exitEvent.IsSet)
             {
                 try
                 {
-                    if (File.Exists(flagPath))
+                    // 新通道：一次可以发多个文件，且有进度回传
+                    var req = FileTransferChannel.ReadRequest();
+                    if (req is not null)
                     {
-                        string? target = (File.ReadAllText(flagPath) ?? "").Trim();
-                        File.Delete(flagPath);
+                        FileTransferChannel.ClearRequest();
+                        if (req.Paths.Count > 0)
+                            await SendFilesAsync(runner, fileReporter, req.Paths, Log);
+                    }
+
+                    // 旧通道：一行 Windows 本地路径（无进度，只记日志）
+                    if (File.Exists(legacyFlag))
+                    {
+                        string? target = (File.ReadAllText(legacyFlag) ?? "").Trim();
+                        File.Delete(legacyFlag);
                         if (!string.IsNullOrEmpty(target) && File.Exists(target))
                         {
-                            Log($"文件发送: {target} -> 平板");
+                            Log($"文件发送（send-file.flag）: {target} -> 平板");
                             await runner.SendFileAsync(target);
                             Log("文件发送完成");
                         }
@@ -978,6 +1012,77 @@ internal static class Program
         for (int i = 0; i < args.Length - 1; i++)
             if (args[i] == name) return args[i + 1];
         return null;
+    }
+
+    /// <summary>
+    /// 把一批本地文件逐个发到平板，并把进度写进共享状态文件。
+    ///
+    /// 界面上的进度条 / 历史都来自这里写的 <c>file-transfer.json</c>。
+    /// 单个文件失败不影响后面的（用户一次选了 5 个文件，坏了 1 个不该全军覆没）。
+    /// </summary>
+    private static async Task SendFilesAsync(
+        LinkSessionRunner runner,
+        FileTransferReporter reporter,
+        IReadOnlyList<string> paths,
+        Action<string> log)
+    {
+        var existing = paths.Where(p => File.Exists(p)).ToList();
+        if (existing.Count == 0)
+        {
+            // Message 留空 —— 界面会用本地化的「文件发送失败」兜底显示
+            reporter.EndBatch(false, "");
+            log("文件发送: 请求里的文件都不存在");
+            return;
+        }
+
+        reporter.BeginBatch(existing.Count);
+        log($"文件发送: 共 {existing.Count} 个文件 -> 平板");
+
+        bool allOk = true;
+        foreach (string path in existing)
+        {
+            string name = Path.GetFileName(path);
+            long size = 0;
+            try { size = new FileInfo(path).Length; } catch { }
+
+            reporter.BeginFile(name, size);
+            try
+            {
+                // 进度回调用 ValueTuple 命名成员，别写成匿名类型（IProgress 是泛型，得对上类型）
+                var progress = new Progress<(long Sent, long Total)>(
+                    p => reporter.Progress(p.Sent, p.Total));
+
+                await runner.SendFileAsync(path, progress);
+                reporter.FileDone(name, size, path);
+                log($"文件发送完成: {name}（{size} 字节）");
+            }
+            catch (Exception ex)
+            {
+                allOk = false;
+                // Message 只放异常原文（技术细节），界面标题自己本地化
+                reporter.FileFailed(name, ex.Message);
+                log($"文件发送失败: {name} -> {ex.Message}");
+            }
+        }
+
+        // 批次失败的提示**不在 Core 里拼中文**（Core 无多语言，英文界面会露出中文）——
+        // 留空 Message，界面用本地化的「发送失败」兜底；具体哪个文件失败看历史列表。
+        reporter.EndBatch(allOk, "");
+    }
+
+    /// <summary>目标文件已存在时自动加 (1)(2)… —— 别悄悄覆盖用户已有的文件。</summary>
+    private static string UniquePath(string path)
+    {
+        if (!File.Exists(path)) return path;
+        string dir = Path.GetDirectoryName(path) ?? "";
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string ext = Path.GetExtension(path);
+        for (int i = 1; i < 1000; i++)
+        {
+            string candidate = Path.Combine(dir, $"{stem} ({i}){ext}");
+            if (!File.Exists(candidate)) return candidate;
+        }
+        return path;
     }
 
 

@@ -82,6 +82,21 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private lateinit var swShowDetail: Switch
     private lateinit var swNativeScale: Switch
 
+    // 文件传递面板
+    private lateinit var filesPanel: android.view.View
+    private lateinit var filesList: LinearLayout
+    private lateinit var tvFilesDir: TextView
+    private lateinit var filesDirRow: android.view.View
+    private lateinit var btnTabReceived: Button
+    private lateinit var btnTabLocal: Button
+
+    /** 当前页签：true = 从电脑收到的，false = 手机上的文件浏览器。 */
+    private var filesShowingReceived = true
+
+    /** SAF 浏览栈：进入子目录时压栈，返回上一级时出栈。 */
+    private val filesSafStack = ArrayList<String>()
+    private val filesSafStackNames = ArrayList<String>()
+
     /** 设置面板最下面的「连接方式」说明（IP + 端口 + 发现状态）。 */
     private lateinit var tvNetworkMode: TextView
 
@@ -347,6 +362,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         txtInfo = findViewById(R.id.txtInfo)
         txtDetail = findViewById(R.id.txtDetail)
         settingsPanel = findViewById(R.id.settingsPanel)
+        filesPanel = findViewById(R.id.filesPanel)
+        filesList = findViewById(R.id.filesList)
+        tvFilesDir = findViewById(R.id.tvFilesDir)
+        filesDirRow = findViewById(R.id.filesDirRow)
+        btnTabReceived = findViewById(R.id.btnTabReceived)
+        btnTabLocal = findViewById(R.id.btnTabLocal)
         swTouchReturn = findViewById(R.id.swTouchReturn)
         swKeepScreenOn = findViewById(R.id.swKeepScreenOn)
         swShowDetail = findViewById(R.id.swShowDetail)
@@ -414,7 +435,19 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         settingsPanel.setOnClickListener { /* 防止点击穿透 */ }
         rootView.setOnClickListener {
             if (settingsPanel.visibility == View.VISIBLE) settingsPanel.visibility = View.GONE
+            if (filesPanel.visibility == View.VISIBLE) filesPanel.visibility = View.GONE
         }
+
+        // 文件传递面板（顶栏「文件」按钮）
+        filesPanel.setOnClickListener { /* 防止点击穿透 */ }
+        findViewById<Button>(R.id.btnFiles).setOnClickListener { toggleFilesPanel() }
+        findViewById<Button>(R.id.btnCloseFiles).setOnClickListener {
+            filesPanel.visibility = View.GONE
+        }
+        btnTabReceived.setOnClickListener { showFilesTab(received = true) }
+        btnTabLocal.setOnClickListener { showFilesTab(received = false) }
+        findViewById<Button>(R.id.btnFilesUp).setOnClickListener { filesGoUp() }
+        findViewById<Button>(R.id.btnFilesPickOther).setOnClickListener { launchSendFilePicker() }
 
         // 手动连接：平板主动连 Windows
         findViewById<Button>(R.id.btnConnectWindows).setOnClickListener {
@@ -1471,6 +1504,26 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        // 选了文件夹：记住授权（takePersistableUriPermission），下次直接列
+        if (requestCode == REQUEST_PICK_FOLDER) {
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) return
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "文件夹授权没能持久化: ${e.message}")
+            }
+            prefs.edit().putString(KEY_SAF_TREE, uri.toString()).apply()
+            filesSafStack.clear()
+            filesSafStackNames.clear()
+            refreshFilesList()
+            return
+        }
+
         if (requestCode != REQUEST_SEND_FILE) return
         val uri = data?.data
         if (uri == null) {
@@ -1478,13 +1531,391 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             return
         }
         val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "ScreenLink_File"
-        val ok = service?.sendFileToWindows(applicationContext.contentResolver, uri, fileName) ?: false
-        if (ok) {
-            Toast.makeText(this, getString(R.string.toast_file_sent), Toast.LENGTH_SHORT).show()
+        sendUriInBackground(uri, fileName)
+    }
+
+    /**
+     * 后台发送一个 SAF URI（`ACTION_GET_CONTENT` 选中的）。
+     *
+     * ⚠️ 不能在主线程调 `sendFileToWindows` —— 它是边读边发的阻塞式调用，
+     *    选个大视频就会 ANR。
+     */
+    private fun sendUriInBackground(uri: android.net.Uri, fileName: String) {
+        Toast.makeText(this, getString(R.string.files_sending), Toast.LENGTH_SHORT).show()
+        val resolver = applicationContext.contentResolver
+        Thread {
+            val ok = try {
+                service?.sendFileToWindows(resolver, uri, fileName) ?: false
+            } catch (e: Exception) {
+                Log.w(TAG, "发送文件失败: ${e.message}")
+                false
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(
+                    this,
+                    getString(if (ok) R.string.toast_file_sent else R.string.toast_file_send_failed),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    // ------------------------------------------------------------------
+    // 文件传递面板（顶栏「文件」按钮）
+    //
+    // 两个页签：
+    //   * 电脑发来的  —— 直接列 App 的接收目录（getExternalFilesDir），点一条发回电脑
+    //   * 手机上的    —— 用 SAF 选一个文件夹（记住选择），在里面点文件发到电脑
+    //
+    // ⚠️ 为什么「手机上的」要用 SAF 而不是直接 listFiles：
+    //    targetSdk 34 + 分区存储，`Environment.getExternalStoragePublicDirectory(DOWNLOADS)`
+    //    用 File API 列出来是**空**的（不报错，静默失败），MIUI 上尤其如此。
+    //    走 SAF 只拿用户明确授权的那个目录，既不要 MANAGE_EXTERNAL_STORAGE
+    //    （要用户去系统设置里手开、商店审核也拦），也不用猜路径。
+    // ------------------------------------------------------------------
+
+    /** 文件面板里的一行：要么是「电脑发来的」里的一个文件，要么是 SAF 里的一个条目。 */
+    private inner class FileRow(
+        val name: String,
+        val size: Long,
+        val isDir: Boolean,
+        /** 点「发送到电脑」时执行；返回 false = 发送失败。 */
+        val send: (() -> Boolean)? = null,
+        /** 目录：点整行进目录。 */
+        val enter: (() -> Unit)? = null
+    )
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun toggleFilesPanel() {
+        val showing = filesPanel.visibility != View.VISIBLE
+        if (showing) {
+            // 两个浮层互斥，同时开着会叠在一起
+            settingsPanel.visibility = View.GONE
+            filesPanel.visibility = View.VISIBLE
+            if (filesShowingReceived) showFilesTab(received = true) else showFilesTab(received = false)
         } else {
-            Toast.makeText(this, getString(R.string.toast_file_send_failed), Toast.LENGTH_SHORT).show()
+            filesPanel.visibility = View.GONE
         }
     }
+
+    private fun showFilesTab(received: Boolean) {
+        filesShowingReceived = received
+        val activeBg = 0x332288FF
+        val idleBg = 0x333A3D44
+        val activeText = 0xFFE4E6EB.toInt()
+        val idleText = 0xFFB8BEC9.toInt()
+        btnTabReceived.setBackgroundColor(if (received) activeBg else idleBg)
+        btnTabLocal.setBackgroundColor(if (received) idleBg else activeBg)
+        btnTabReceived.setTextColor(if (received) activeText else idleText)
+        btnTabLocal.setTextColor(if (received) idleText else activeText)
+        filesDirRow.visibility = if (received) View.GONE else View.VISIBLE
+        refreshFilesList()
+    }
+
+    /** 重新填一遍当前页签的列表。 */
+    private fun refreshFilesList() {
+        filesList.removeAllViews()
+        if (filesShowingReceived) {
+            listReceivedFiles()
+        } else {
+            // SAF 的 query 可能很慢（几千个文件的目录要 1~2 秒），
+            // 放主线程会 ANR —— 后台查完再回主线程画。
+            filesList.removeAllViews()
+            val tree = prefs.getString(KEY_SAF_TREE, null)
+            if (tree == null) {
+                tvFilesDir.text = "—"
+                // 授权被撤销过（清数据 / 卸载重装）—— 栈里的旧 docId 已经没意义了
+                filesSafStack.clear()
+                filesSafStackNames.clear()
+                addFilesHint(getString(R.string.files_saf_hint))
+                addFilesAction(getString(R.string.files_pick_folder)) { pickSafFolder() }
+                return
+            }
+
+            val treeUri = android.net.Uri.parse(tree)
+            val currentDocId = filesSafStack.lastOrNull()
+                ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                    .getOrNull()
+            if (currentDocId == null) {
+                // 授权失效（用户清了应用数据 / 卸载重装 / 撤销授权）
+                prefs.edit().remove(KEY_SAF_TREE).apply()
+                filesSafStack.clear()
+                filesSafStackNames.clear()
+                refreshFilesList()
+                return
+            }
+
+            tvFilesDir.text = filesSafStackNames.joinToString("/").ifEmpty {
+                getString(R.string.files_dir_root)
+            }
+
+            Thread {
+                val entries = querySafChildren(treeUri, currentDocId)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    // 期间用户可能切了页签 / 换了目录，只画还在这个页签的情况
+                    if (filesShowingReceived || filesPanel.visibility != View.VISIBLE) return@runOnUiThread
+                    // 也确认目录没变（连点「上一级」两次会同时跑两个查询）
+                    val nowDocId = filesSafStack.lastOrNull()
+                        ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                            .getOrNull()
+                    if (nowDocId != currentDocId) return@runOnUiThread
+                    renderSafEntries(treeUri, entries)
+                }
+            }.apply { isDaemon = true }.start()
+        }
+    }
+
+    /** 把 SAF 查到的条目画成列表（主线程）。 */
+    private fun renderSafEntries(treeUri: android.net.Uri, entries: List<SafEntry>) {
+        if (entries.isEmpty()) {
+            addFilesHint(getString(R.string.files_local_empty))
+            return
+        }
+        for (e in entries) {
+            if (e.isDir) {
+                addFileRow(
+                    FileRow(
+                        name = e.name,
+                        size = -1,
+                        isDir = true,
+                        enter = {
+                            filesSafStack.add(e.docId)
+                            filesSafStackNames.add(e.name)
+                            refreshFilesList()
+                        }
+                    )
+                )
+            } else {
+                val docUri = android.provider.DocumentsContract
+                    .buildDocumentUriUsingTree(treeUri, e.docId)
+                addFileRow(
+                    FileRow(
+                        name = e.name,
+                        size = e.size,
+                        isDir = false,
+                        send = {
+                            service?.sendFileToWindows(contentResolver, docUri, e.name) ?: false
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    /** 「电脑发来的」：App 接收目录里的文件（最新在前）。 */
+    private fun listReceivedFiles() {
+        val dir = getExternalFilesDir(null)
+        val files = dir?.listFiles()
+            ?.filter {
+                // 排除内部标记文件和正在接收中的 .part 临时文件
+                it.isFile && it.name != "quit.flag" && !it.name.startsWith(".recv-") &&
+                    !it.name.endsWith(".part")
+            }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+
+        if (files.isEmpty()) {
+            addFilesHint(getString(R.string.files_received_empty))
+            return
+        }
+        for (f in files) {
+            addFileRow(
+                FileRow(
+                    name = f.name,
+                    size = f.length(),
+                    isDir = false,
+                    send = { service?.sendLocalFileToWindows(f) ?: false }
+                )
+            )
+        }
+    }
+
+    /** SAF 一个目录条目。 */
+    private class SafEntry(val docId: String, val name: String, val size: Long, val isDir: Boolean)
+
+    private fun querySafChildren(treeUri: android.net.Uri, parentDocId: String): List<SafEntry> {
+        val childrenUri =
+            android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val out = ArrayList<SafEntry>()
+        try {
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    android.provider.DocumentsContract.Document.COLUMN_SIZE
+                ),
+                null, null, null
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        SafEntry(
+                            docId = c.getString(0) ?: continue,
+                            name = c.getString(1) ?: "?",
+                            size = if (c.isNull(3)) -1L else c.getLong(3),
+                            isDir = (c.getString(2) ?: "") ==
+                                android.provider.DocumentsContract.Document.MIME_TYPE_DIR
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "列 SAF 目录失败: ${e.message}")
+        }
+        // 目录在前，同类按名字排
+        return out.sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+    }
+
+    private fun filesGoUp() {
+        if (filesSafStack.isEmpty()) {
+            // 已经在树根 —— 再往上就重新选文件夹
+            pickSafFolder()
+            return
+        }
+        filesSafStack.removeAt(filesSafStack.size - 1)
+        filesSafStackNames.removeAt(filesSafStackNames.size - 1)
+        refreshFilesList()
+    }
+
+    private fun pickSafFolder() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_FOLDER
+        )
+    }
+
+    /** 加一行「空提示」文字。 */
+    private fun addFilesHint(text: String) {
+        filesList.addView(
+            TextView(this).apply {
+                this.text = text
+                setTextColor(0xFF8A909E.toInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+            }
+        )
+    }
+
+    /** 加一个整宽的次要按钮（选文件夹 / 选其他文件）。 */
+    private fun addFilesAction(text: String, onClick: () -> Unit) {
+        filesList.addView(
+            Button(this).apply {
+                this.text = text
+                setTextColor(0xFFE4E6EB.toInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+                setBackgroundColor(0x3344AA88)
+                setOnClickListener { onClick() }
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+            ).apply { topMargin = dp(8) }
+        )
+    }
+
+    /** 加一行文件 / 目录。 */
+    private fun addFileRow(row: FileRow) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(6), dp(6))
+            if (row.enter != null) setOnClickListener { row.enter.invoke() }
+        }
+
+        layout.addView(
+            TextView(this).apply {
+                text = if (row.isDir) "📁  ${row.name}" else row.name
+                setTextColor(0xFFE4E6EB.toInt())
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        if (!row.isDir) {
+            layout.addView(
+                TextView(this).apply {
+                    text = formatFileSize(row.size)
+                    setTextColor(0xFF8A909E.toInt())
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8); marginEnd = dp(8) }
+            )
+
+            layout.addView(
+                Button(this).apply {
+                    text = getString(R.string.files_send_to_pc)
+                    setTextColor(0xFFE4E6EB.toInt())
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setBackgroundColor(0x332288FF)
+                    setPadding(dp(12), 0, dp(12), 0)
+                    setOnClickListener { sendFromPanel(row) }
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)
+                )
+            )
+        }
+
+        filesList.addView(
+            layout,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    /**
+     * 点「发送到电脑」：检查状态 -> 发 -> 提示。
+     *
+     * ⚠️ 发送**必须在后台线程**：`streamToWindows` 是边读边发的阻塞式调用，
+     *    100MB 的文件在主线程上跑就是 ANR（几秒内界面完全没反应）。
+     */
+    private fun sendFromPanel(row: FileRow) {
+        val svc = service
+        if (svc == null) {
+            Toast.makeText(this, getString(R.string.toast_file_send_failed), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (svc.fileTransferActive) {
+            Toast.makeText(this, getString(R.string.toast_file_transfer_busy), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val send = row.send ?: return
+
+        // 连点两下的窗口期只有几十毫秒（service 里 streamToWindows 一开始就置位），
+        // 这里不自己动 fileTransferActive（它的 setter 是 private，状态归 service 管）。
+        Toast.makeText(this, getString(R.string.files_sending), Toast.LENGTH_SHORT).show()
+
+        Thread {
+            val ok = try {
+                send.invoke()
+            } catch (e: Exception) {
+                android.util.Log.w("ScreenLink", "文件面板发送异常: ${e.message}")
+                false
+            }
+            // 成功时 service 会在收到 FileAck（或 120s 超时）时复位，
+            // 界面这里不去碰那个标志位。
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(
+                    this,
+                    getString(if (ok) R.string.files_sent_ok else R.string.toast_file_send_failed),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun formatFileSize(bytes: Long): String =
+        com.screenlink.android.ui.FileSize.format(bytes) ?: getString(R.string.files_size_unknown)
 
     /**
      * 远程登录对话框：在 Windows 登录界面上用平板输入用户名/密码。
@@ -2282,5 +2713,11 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         /** SAF 文件挑选（发送文件到 PC）的请求码。 */
         private const val REQUEST_SEND_FILE = 1001
+
+        /** 「手机上的」页签：选一个文件夹（ACTION_OPEN_DOCUMENT_TREE）。 */
+        private const val REQUEST_PICK_FOLDER = 1002
+
+        /** 记住的文件浏览器根目录（SAF 授权过的 tree uri）。 */
+        private const val KEY_SAF_TREE = "safTree"
     }
 }

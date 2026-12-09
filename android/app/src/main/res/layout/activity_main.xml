@@ -170,6 +170,26 @@
                 android:textSize="15sp"
                 android:contentDescription="@string/cd_fullscreen" />
 
+            <!--
+                文件按钮：打开「文件传递」面板。
+                两个用途：
+                  * 浏览**从电脑收到的文件**（App 私有接收目录），点一条就发回电脑；
+                  * 浏览**手机上的文件**（下载 / 文档等），选一个发到电脑。
+                放在顶栏是因为传文件是随手操作，藏在设置里找不到。
+            -->
+            <Button
+                android:id="@+id/btnFiles"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#3322AAAA"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="@string/btn_files"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp"
+                android:contentDescription="@string/cd_files" />
+
             <!-- 齿轮：打开设置浮层 -->
             <ImageButton
                 android:id="@+id/btnSettings"
@@ -899,4 +919,149 @@
             </LinearLayout>
         </LinearLayout>
     </ScrollView>
+
+    <!-- ==================== 文件传递面板 ==================== -->
+    <!--
+        从顶栏「文件」按钮打开。和设置浮层一样是居中浮层（760dp 宽），
+        内容分两块：
+          * 电脑发来的 —— App 接收目录（getExternalFilesDir）里的文件
+          * 手机上的   —— 从 Download / Documents 起步的文件浏览器
+        点一条 → 「发送到电脑」（走 FileBegin/Chunk/End）。
+    -->
+    <LinearLayout
+        android:id="@+id/filesPanel"
+        android:layout_width="760dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
+        android:orientation="vertical"
+        android:visibility="gone"
+        android:background="#FA2A2D33"
+        android:padding="20dp"
+        android:elevation="12dp">
+
+        <!-- 标题行 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/files_title"
+                android:textColor="#FFE4E6EB"
+                android:textSize="18sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnCloseFiles"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:background="#3A3D44"
+                android:paddingLeft="18dp"
+                android:paddingRight="18dp"
+                android:text="@string/action_close"
+                android:textColor="#FFE4E6EB"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="14dp"
+            android:layout_marginBottom="12dp"
+            android:background="#33FFFFFF" />
+
+        <!-- 页签行：电脑发来的 / 手机上的 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnTabReceived"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:background="#332288FF"
+                android:text="@string/files_tab_received"
+                android:textColor="#FFE4E6EB"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnTabLocal"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:layout_marginLeft="8dp"
+                android:background="#333A3D44"
+                android:text="@string/files_tab_local"
+                android:textColor="#FFB8BEC9"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- 「手机上的」页签专用的目录行（电脑发来的隐藏） -->
+        <LinearLayout
+            android:id="@+id/filesDirRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:visibility="gone">
+
+            <Button
+                android:id="@+id/btnFilesUp"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:background="#333A3D44"
+                android:paddingLeft="12dp"
+                android:paddingRight="12dp"
+                android:text="@string/files_up"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvFilesDir"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginLeft="10dp"
+                android:textColor="#FF8A909E"
+                android:textSize="11sp"
+                android:singleLine="true"
+                android:ellipsize="middle" />
+        </LinearLayout>
+
+        <!-- 文件列表（可滚）：高度走 dimens —— 手机 170dp、平板 340dp，
+             面板本身是 wrap_content，所以列表必须是固定高度（weight 在
+             wrap_content 的父级里没有剩余空间可分，会被压成 0）。 -->
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/files_list_height"
+            android:layout_marginTop="10dp"
+            android:scrollbars="vertical">
+
+            <LinearLayout
+                android:id="@+id/filesList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+
+        <!-- 底部：选其他文件（SAF） -->
+        <Button
+            android:id="@+id/btnFilesPickOther"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:layout_marginTop="12dp"
+            android:background="#3344AA88"
+            android:text="@string/files_pick_other"
+            android:textColor="#FFE4E6EB"
+            android:textSize="14sp" />
+    </LinearLayout>
 </FrameLayout>

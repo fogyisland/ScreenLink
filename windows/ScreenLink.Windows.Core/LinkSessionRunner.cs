@@ -858,13 +858,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public event Action<string, long>? FileTransferStarted;
 
     /// <summary>
-    /// 文件传输：收到完整文件（接收方已落盘）。
+    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**。
     ///
-    /// 参数：文件名、实际大小、文件内容。
-    /// 由接收方的调用方负责写入磁盘（传给接收方的 UI/服务），
-    /// 落盘完成后再回 <see cref="SendFileAckAsync"/>。
+    /// ⚠️ 传的是磁盘上的临时文件路径，不是 byte[]（大文件整进内存会 OOM）。
+    /// 调用方把它移到最终位置、删掉临时文件，然后回 <see cref="SendFileAckAsync"/>。
     /// </summary>
-    public event Action<string, long, byte[]>? FileTransferReceived;
+    public event Action<string, long, string>? FileTransferReceived;
 
     /// <summary>
     /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
@@ -1983,7 +1982,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     ///
     /// 注意：只有**已建立的链路**（连接/手动连接）上有效。
     /// </summary>
-    public Task SendFileAsync(string filePath, CancellationToken ct = default)
+    /// <param name="progress">每块发完回调一次（已发字节, 总字节）。可为 null。</param>
+    public Task SendFileAsync(string filePath, IProgress<(long Sent, long Total)>? progress = null,
+                              CancellationToken ct = default)
     {
         var info = new FileInfo(filePath);
         if (!info.Exists)
@@ -1992,10 +1993,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         long size = info.Length;
         string name = Path.GetFileName(filePath);
 
-        return SendFileChunkedAsync(name, size, filePath, ct);
+        return SendFileChunkedAsync(name, size, filePath, progress, ct);
     }
 
-    private async Task SendFileChunkedAsync(string name, long size, string filePath, CancellationToken ct)
+    private async Task SendFileChunkedAsync(string name, long size, string filePath,
+                                            IProgress<(long, long)>? progress, CancellationToken ct)
     {
         await _link.SendFileBeginAsync(name, size, ct);
 
@@ -2007,6 +2009,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             await _link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
             sent += n;
+            progress?.Report((sent, size));
         }
 
         await _link.SendFileEndAsync(ct);

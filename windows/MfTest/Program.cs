@@ -168,6 +168,13 @@ internal static class Program
             return await EndToEndTest.RunAsync(host, port, frames);
         }
 
+        // 文件传输回环（不需要平板）：验证流式接收 + 逐字节一致性
+        if (args.Length > 0 && args[0] == "ftloop")
+        {
+            int mb = args.Length > 1 ? int.Parse(args[1]) : 8;
+            return await FileTransferLoopbackTest.RunAsync(mb);
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

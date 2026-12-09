@@ -1,0 +1,299 @@
+<Window x:Class="ScreenLink.Windows.FileTransferWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="clr-namespace:ScreenLink.Windows.Localization"
+        Title="{loc:Loc Key=Files_Title}"
+        Width="820" Height="510"
+        MinWidth="640" MinHeight="420"
+        WindowStartupLocation="CenterScreen"
+        Background="#15171B"
+        Foreground="#E6E8EE"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="13"
+        UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display">
+
+    <!--
+        文件传递窗口（托盘右键 →「文件传递」）。
+
+        和主窗口是**两个独立窗口**：主窗口管投屏参数，这个只管传文件。
+        为什么独立：传文件是偶尔用一次的功能，塞进主窗口会把"设置"那几栏挤乱；
+        而且托盘右键直接就能开，不用先找主窗口。
+
+        ⚠️ 本窗口不持有链路（服务模式下链路在代理进程中）。
+           点「发送」只是往 %ProgramData%\ScreenLink\file-send-request.json 写一个请求，
+           由代理取走并发送；进度从 file-transfer.json 轮询回来。
+    -->
+
+    <Window.Resources>
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="#1E2127"/>
+            <Setter Property="BorderBrush" Value="#2C313A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="Padding" Value="16,14"/>
+        </Style>
+
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#DDE1EA"/>
+            <Setter Property="FontSize" Value="13.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+
+        <Style x:Key="Hint" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#79808E"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="LineHeight" Value="17"/>
+        </Style>
+
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#2A2E36"/>
+            <Setter Property="Foreground" Value="#DCE0E8"/>
+            <Setter Property="Padding" Value="16,8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="BorderBrush" Value="#363B45"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#343945"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3C4250"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#2F7AD6"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#2F7AD6"/>
+            <Setter Property="Padding" Value="22,9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3A8BE8"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#2768B8"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 进度条：默认 WPF 那个太亮，换一条细的 -->
+        <Style x:Key="ThinProgress" TargetType="ProgressBar">
+            <Setter Property="Height" Value="6"/>
+            <Setter Property="Background" Value="#262A31"/>
+            <Setter Property="Foreground" Value="#2F7AD6"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="3" ClipToBounds="True">
+                            <Grid>
+                                <Border x:Name="PART_Track"/>
+                                <Border x:Name="PART_Indicator" Background="{TemplateBinding Foreground}"
+                                        CornerRadius="3" HorizontalAlignment="Left"/>
+                            </Grid>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 历史记录一行：方向徽章 + 文件名 + 大小 + 时间 -->
+        <DataTemplate x:Key="HistoryTemplate">
+            <Border Padding="0,6" BorderBrush="#23262C" BorderThickness="0,0,0,1">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" CornerRadius="4" Padding="6,2"
+                            Background="#2A3550" VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="DirText" FontSize="10.5" Foreground="#9EB6E8"
+                                   Text="{Binding DirText}"/>
+                    </Border>
+
+                    <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#DCE0E8" FontSize="12.5"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+
+                    <TextBlock Grid.Column="2" Text="{Binding SizeText}" Foreground="#79808E" FontSize="11.5"
+                               VerticalAlignment="Center" Margin="10,0"/>
+
+                    <TextBlock Grid.Column="3" Text="{Binding TimeText}" Foreground="#61687A" FontSize="11"
+                               VerticalAlignment="Center" MinWidth="66" TextAlignment="Right"/>
+                </Grid>
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Ok}" Value="False">
+                                <Setter Property="Opacity" Value="0.6"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+            </Border>
+        </DataTemplate>
+    </Window.Resources>
+
+    <!-- 整体可滚动：窗口被用户拉小、或系统缩放很大时，不至于把内容裁掉 -->
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>   <!-- 0 标题 -->
+            <RowDefinition Height="Auto"/>   <!-- 1 待发送清单 + 按钮 -->
+            <RowDefinition Height="Auto"/>   <!-- 2 进度 -->
+            <RowDefinition Height="Auto"/>   <!-- 3 历史 -->
+            <RowDefinition Height="Auto"/>   <!-- 4 底部：接收目录 -->
+        </Grid.RowDefinitions>
+
+        <!-- ===== 0. 标题 ===== -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock Text="{loc:Loc Key=Files_Header}" FontSize="19" FontWeight="Bold" Foreground="#E9ECF3"/>
+            <TextBlock Text="{loc:Loc Key=Files_Subtitle}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+        </StackPanel>
+
+        <!-- ===== 1. 待发送清单 ===== -->
+        <Border Grid.Row="1" Style="{StaticResource Card}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Orientation="Horizontal">
+                    <TextBlock Text="{loc:Loc Key=Files_Queue_Title}" Style="{StaticResource SectionTitle}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="QueueCountText" Foreground="#79808E" FontSize="11.5"
+                               VerticalAlignment="Center" Margin="8,1,0,0"/>
+                </StackPanel>
+
+                <!-- 拖放区 + 文件列表 -->
+                <Border Grid.Row="1" x:Name="DropZone" Margin="0,10,0,0" Height="110"
+                        Background="#191C21" BorderBrush="#2E333C" BorderThickness="1"
+                        CornerRadius="8" AllowDrop="True">
+                    <Grid>
+                        <TextBlock x:Name="DropHintText" Text="{loc:Loc Key=Files_Drop_Hint}"
+                                   Foreground="#5C6373" FontSize="12.5"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   TextAlignment="Center" IsHitTestVisible="False"/>
+
+                        <ScrollViewer x:Name="QueueScroll" VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      Padding="6,4">
+                            <ItemsControl x:Name="QueueList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding Name}" Foreground="#DCE0E8" FontSize="12.5"
+                                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding Path}"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding SizeText}" Foreground="#6F7686"
+                                                       FontSize="11.5" VerticalAlignment="Center" Margin="10,0"/>
+                                            <Button Grid.Column="2" Content="✕" FontSize="11" Padding="8,2"
+                                                    Tag="{Binding}" Click="OnRemoveItemClick"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+                <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                    <Button x:Name="BtnPick" Content="{loc:Loc Key=Files_Btn_Pick}" Click="OnPickClick"/>
+                    <Button x:Name="BtnClear" Content="{loc:Loc Key=Files_Btn_Clear}" Click="OnClearClick"
+                            Margin="8,0,0,0"/>
+                    <Button x:Name="BtnSend" Content="{loc:Loc Key=Files_Btn_Send}" Style="{StaticResource PrimaryButton}"
+                            Click="OnSendClick" Margin="8,0,0,0"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ===== 2. 进度 ===== -->
+        <Border Grid.Row="2" x:Name="ProgressCard" Style="{StaticResource Card}" Margin="0,12,0,0"
+                Visibility="Collapsed">
+            <StackPanel>
+                <Grid>
+                    <TextBlock x:Name="ProgressTitle" Style="{StaticResource SectionTitle}"
+                               Text="{loc:Loc Key=Files_Progress_Title}"/>
+                    <TextBlock x:Name="ProgressPercent" HorizontalAlignment="Right" Foreground="#8FA8D8"
+                               FontSize="12" FontWeight="SemiBold"/>
+                </Grid>
+                <ProgressBar x:Name="ProgressBar" Style="{StaticResource ThinProgress}" Margin="0,8,0,0"
+                             Minimum="0" Maximum="100" Value="0"/>
+                <TextBlock x:Name="ProgressDetail" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- ===== 3. 历史 ===== -->
+        <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,12,0,0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Text="{loc:Loc Key=Files_History_Title}" Style="{StaticResource SectionTitle}"
+                           Margin="0,0,0,8"/>
+
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Height="200">
+                    <Grid>
+                        <TextBlock x:Name="HistoryEmpty" Text="{loc:Loc Key=Files_History_Empty}"
+                                   Style="{StaticResource Hint}"/>
+                        <ItemsControl x:Name="HistoryList" ItemTemplate="{StaticResource HistoryTemplate}"/>
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <!-- ===== 4. 底部 ===== -->
+        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,10,0,0">
+            <Button x:Name="BtnOpenReceive" Content="{loc:Loc Key=Files_Btn_OpenReceive}" Click="OnOpenReceiveClick"/>
+            <TextBlock x:Name="ReceivePathText" Style="{StaticResource Hint}" VerticalAlignment="Center"
+                       Margin="12,0,0,0" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+    </Grid>
+    </ScrollViewer>
+</Window>

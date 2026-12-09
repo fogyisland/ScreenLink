@@ -18,6 +18,7 @@ android/keystore.properties
 [Oo]bj/
 build/
 UP/
+windows/publish/
 installer/staging/
 installer/output/
 *.apk

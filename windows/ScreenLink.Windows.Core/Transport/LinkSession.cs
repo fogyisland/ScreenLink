@@ -93,13 +93,14 @@ public sealed class LinkSession : IAsyncDisposable
     public event Action<string, long>? FileTransferStarted;
 
     /// <summary>
-    /// 文件传输：收到完整文件（接收方已落盘）。
+    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**。
     ///
-    /// 参数：文件名、实际大小、文件内容。
-    /// 由接收方的调用方负责写入磁盘（传给接收方的 UI/服务），
-    /// 落盘完成后再回 <see cref="SendFileAckAsync"/>。
+    /// ⚠️ 传的是磁盘上的临时文件**路径**，不是 byte[] —— 平板发个 1GB 视频，
+    ///    整文件塞进内存会直接吃掉 1GB（x86 进程直接就 OOM 了）。
+    /// 调用方负责把临时文件移到最终位置（同卷是 rename，跨卷是复制），
+    /// 处理完要删掉临时文件；落盘后再回 <see cref="SendFileAckAsync"/>。
     /// </summary>
-    public event Action<string, long, byte[]>? FileTransferReceived;
+    public event Action<string, long, string>? FileTransferReceived;
 
     /// <summary>
     /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
@@ -117,8 +118,33 @@ public sealed class LinkSession : IAsyncDisposable
     private bool _fileTransferLocalInitiated;
     private string _fileTransferName = "";
     private long _fileTransferSize;
-    private readonly MemoryStream _fileTransferBuffer = new();
+
+    /// <summary>
+    /// 接收文件时的临时落盘文件（流式写入，不在内存里攒）。
+    ///
+    /// 用临时文件而不是 MemoryStream：平板发个 1GB 视频，攒进内存就是 1GB 常驻。
+    /// 临时文件放 `%TEMP%`，收完由调用方移到最终位置（同卷 rename 几乎零成本）。
+    /// </summary>
+    private FileStream? _fileTransferTemp;
+    private string _fileTransferTempPath = "";
     private long _fileTransferBytesReceived;
+
+    /// <summary>关掉并删掉接收用的临时文件（异常路径 / 断线 / 对端发新的 Begin 时都要调）。</summary>
+    private void DiscardReceiveTemp()
+    {
+        var fs = _fileTransferTemp;
+        _fileTransferTemp = null;
+        if (fs is not null)
+        {
+            try { fs.Dispose(); } catch { }
+        }
+        string path = _fileTransferTempPath;
+        _fileTransferTempPath = "";
+        if (path.Length > 0)
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+    }
 
     /// <summary>发送一个 Ping，用于测量链路往返延迟。</summary>
     public async Task SendPingAsync(uint id, CancellationToken ct = default)
@@ -436,8 +462,6 @@ public sealed class LinkSession : IAsyncDisposable
                     _fileTransferName = fileName;
                     _fileTransferSize = totalSize;
                     _fileTransferBytesReceived = 0;
-                    _fileTransferBuffer.SetLength(0);
-                    _fileTransferBuffer.Position = 0;
 
                     if (_fileTransferLocalInitiated)
                     {
@@ -446,7 +470,24 @@ public sealed class LinkSession : IAsyncDisposable
                     }
                     else
                     {
-                        // 我们是接收方：开始接收文件
+                        // 我们是接收方：开一个临时文件流式写（不在内存里攒）
+                        DiscardReceiveTemp();
+                        try
+                        {
+                            _fileTransferTempPath = Path.Combine(
+                                Path.GetTempPath(),
+                                $"screenlink-recv-{Guid.NewGuid():N}.part");
+                            _fileTransferTemp = new FileStream(
+                                _fileTransferTempPath, FileMode.CreateNew, FileAccess.Write,
+                                FileShare.None, 4096, FileOptions.SequentialScan);
+                        }
+                        catch (Exception ex)
+                        {
+                            Trace($"[链路] 创建接收临时文件失败: {ex.Message}");
+                            _fileTransferTemp = null;
+                            _fileTransferTempPath = "";
+                        }
+
                         _fileTransferActive = true;
                         FileTransferStarted?.Invoke(fileName, totalSize);
                         Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
@@ -457,11 +498,23 @@ public sealed class LinkSession : IAsyncDisposable
             case MessageType.FileChunk:
                 if (_fileTransferActive && !_fileTransferLocalInitiated)
                 {
-                    // 接收方：累积到缓冲区
-                    if (_fileTransferBytesReceived + payload.Length <= _fileTransferSize || _fileTransferSize == 0)
+                    // 接收方：**边收边写磁盘**（以前是攒进 MemoryStream，大文件直接吃满内存）
+                    var fs = _fileTransferTemp;
+                    if (fs is not null)
                     {
-                        _fileTransferBuffer.Write(payload, 0, payload.Length);
-                        _fileTransferBytesReceived += payload.Length;
+                        try
+                        {
+                            fs.Write(payload, 0, payload.Length);
+                            _fileTransferBytesReceived += payload.Length;
+                        }
+                        catch (Exception ex)
+                        {
+                            // 写盘失败（磁盘满 / 临时文件被删）→ 放弃这次传输，
+                            // 别让后面的 FileEnd 拿一个残文件去回 Ack
+                            Trace($"[链路] 写接收临时文件失败: {ex.Message}");
+                            DiscardReceiveTemp();
+                            _fileTransferActive = false;
+                        }
                     }
                 }
                 break;
@@ -469,14 +522,32 @@ public sealed class LinkSession : IAsyncDisposable
             case MessageType.FileEnd:
                 if (_fileTransferActive && !_fileTransferLocalInitiated)
                 {
-                    // 接收方：写盘交给调用方，然后回 FileAck
-                    byte[] data = _fileTransferBuffer.ToArray();
+                    // 接收方收尾：关流 → 把临时文件路径交给调用方，由它移动 + 回 Ack
                     string name = _fileTransferName;
                     long size = _fileTransferSize;
-                    _fileTransferBuffer.SetLength(0);
+                    long received = _fileTransferBytesReceived;
+                    string tempPath = _fileTransferTempPath;
+
+                    var fs = _fileTransferTemp;
+                    _fileTransferTemp = null;
+                    _fileTransferTempPath = "";
                     _fileTransferBytesReceived = 0;
                     _fileTransferActive = false;
-                    FileTransferReceived?.Invoke(name, size, data);
+
+                    if (fs is not null)
+                    {
+                        try { fs.Dispose(); } catch { }
+                    }
+
+                    if (tempPath.Length > 0)
+                    {
+                        Trace($"[链路] 文件接收完成: {name}（{received} 字节）");
+                        FileTransferReceived?.Invoke(name, received > 0 ? received : size, tempPath);
+                    }
+                    else
+                    {
+                        Trace($"[链路] 文件接收失败（没有可用的临时文件）: {name}");
+                    }
                 }
                 break;
 
@@ -565,8 +636,8 @@ public sealed class LinkSession : IAsyncDisposable
         _fileTransferName = fileName;
         _fileTransferSize = fileSize;
         _fileTransferBytesReceived = 0;
-        _fileTransferBuffer.SetLength(0);
-        _fileTransferBuffer.Position = 0;
+        // 我们变成发起方了，之前残留的接收临时文件作废
+        DiscardReceiveTemp();
         return SendMessageAsync(MessageType.FileBegin, ProtocolCodec.BuildFileBegin(fileName, (uint)fileSize), ct);
     }
 
@@ -629,6 +700,9 @@ public sealed class LinkSession : IAsyncDisposable
     {
         // 让在途的接收循环作废：它随后读到的异常不该再改状态
         Interlocked.Increment(ref _connectionEpoch);
+
+        // 传到一半断线：临时文件作废（否则 %TEMP% 里会积一堆 .part）
+        DiscardReceiveTemp();
 
         try { _stream?.Dispose(); } catch { }
         try { _client?.Dispose(); } catch { }

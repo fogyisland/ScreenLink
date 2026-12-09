@@ -1,0 +1,29 @@
+{
+  "Tray_Menu_FileTransfer": "File transfer…",
+
+  "Files_Title": "File transfer",
+  "Files_Header": "File transfer",
+  "Files_Subtitle": "Send files from this PC to the tablet. Files the tablet sends you show up below. Pick files and press Send — no need to connect first.",
+
+  "Files_Queue_Title": "Queue",
+  "Files_Queue_Count": "{0} file(s)",
+  "Files_Drop_Hint": "Drop files or folders here,\nor use “Choose files…” below",
+  "Files_Btn_Pick": "Choose files…",
+  "Files_Btn_Clear": "Clear",
+  "Files_Btn_Send": "Send to tablet",
+  "Files_Btn_OpenReceive": "Open receive folder",
+
+  "Files_Pick_Title": "Choose files to send",
+
+  "Files_Progress_Title": "Sending",
+  "Files_Progress_File": "{0} ({1}) · file {2}",
+  "Files_Progress_Waiting": "{0} done",
+  "Files_Progress_WaitingForAgent": "Handed to the background agent…",
+  "Files_Send_Failed": "File transfer failed",
+  "Files_Send_Done": "Sent {0} file(s)",
+
+  "Files_History_Title": "Recent transfers",
+  "Files_History_Empty": "No transfers yet.",
+  "Files_History_Out": "To tablet",
+  "Files_History_In": "To PC"
+}

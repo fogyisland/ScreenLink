@@ -37,6 +37,9 @@ public partial class MainWindow : Window
     private bool _reallyExit;
     private bool _quitting;
 
+    /// <summary>「文件传递」窗口（单例，关掉只是隐藏）。</summary>
+    private FileTransferWindow? _fileWindow;
+
     /// <summary>
     /// 磁盘上原来的采集源值，以及用户有没有动过采集源那组单选框。
     /// 见 <see cref="SaveOptionsToDisk"/>：界面上没有选项的模式（<c>session0</c>）
@@ -128,6 +131,7 @@ public partial class MainWindow : Window
 
         _tray = new TrayIcon();
         _tray.ShowRequested += ShowFromTray;
+        _tray.FileTransferRequested += ShowFileTransfer;
         _tray.OpenLogFolderRequested += OpenLogFolder;
         _tray.ToggleServiceRequested += ToggleService;
         // 托盘里点「安装服务…」→ 同样弹确认窗口
@@ -174,6 +178,35 @@ public partial class MainWindow : Window
         ReloadOptionsFromDisk();
         LoadServiceLogs();
         _ = RefreshDevicesAsync();
+    }
+
+    /// <summary>
+    /// 打开「文件传递」窗口（托盘右键 → 文件传递）。
+    ///
+    /// 单例：窗口关掉只是隐藏，再点不会开第二个（否则会有两个轮询器抢着读状态文件）。
+    /// </summary>
+    public void ShowFileTransfer() => ShowFileTransferCore();
+
+    /// <summary>供 <see cref="App"/> 的跨实例事件调用（--file-transfer 启动参数）。</summary>
+    public void ShowFileTransferFromTray() => ShowFileTransferCore();
+
+    private void ShowFileTransferCore()
+    {
+        if (_fileWindow is null)
+        {
+            // ⚠️ 故意**不设 Owner**：主窗口在托盘模式下是 Hide() 的，
+            //    WPF 会把「有隐藏 Owner 的 Owned 窗口」一起藏起来 —— 一开就看不见。
+            _fileWindow = new FileTransferWindow();
+            _fileWindow.Closed += (_, _) => _fileWindow = null;
+        }
+
+        _fileWindow.Show();
+        if (_fileWindow.WindowState == WindowState.Minimized)
+            _fileWindow.WindowState = WindowState.Normal;
+        _fileWindow.Activate();
+        _fileWindow.Topmost = true;
+        _fileWindow.Topmost = false;
+        _fileWindow.Focus();
     }
 
     /// <summary>用资源管理器打开日志目录（界面按钮 + 托盘菜单都调它）。</summary>
@@ -743,6 +776,9 @@ public partial class MainWindow : Window
         }
 
         if (App.StartInTray) Hide();
+
+        // --file-transfer 启动（快捷方式）：主窗口照旧留在托盘，直接把文件传递窗口开出来
+        if (App.StartWithFileTransfer) ShowFileTransferCore();
 
         StartStatusPolling();
     }

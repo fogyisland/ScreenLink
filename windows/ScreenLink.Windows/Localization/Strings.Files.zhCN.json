@@ -1,0 +1,29 @@
+{
+  "Tray_Menu_FileTransfer": "文件传递…",
+
+  "Files_Title": "文件传递",
+  "Files_Header": "文件传递",
+  "Files_Subtitle": "把电脑上的文件发到平板，平板上的文件也会出现在下面。选好文件点「发送」即可，不用先连上。",
+
+  "Files_Queue_Title": "待发送",
+  "Files_Queue_Count": "共 {0} 个文件",
+  "Files_Drop_Hint": "把文件或文件夹拖到这里\n或点下面的「选择文件…」",
+  "Files_Btn_Pick": "选择文件…",
+  "Files_Btn_Clear": "清空",
+  "Files_Btn_Send": "发送到平板",
+  "Files_Btn_OpenReceive": "打开接收目录",
+
+  "Files_Pick_Title": "选择要发送的文件",
+
+  "Files_Progress_Title": "正在发送",
+  "Files_Progress_File": "{0}（{1}）· 第 {2} 个",
+  "Files_Progress_Waiting": "已完成 {0}",
+  "Files_Progress_WaitingForAgent": "已交给后台发送…",
+  "Files_Send_Failed": "文件发送失败",
+  "Files_Send_Done": "已发送 {0} 个文件",
+
+  "Files_History_Title": "最近传输",
+  "Files_History_Empty": "还没有传输记录。",
+  "Files_History_Out": "发到平板",
+  "Files_History_In": "发到电脑"
+}
