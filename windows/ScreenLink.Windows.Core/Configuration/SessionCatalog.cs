@@ -190,6 +190,16 @@ public static class SessionCatalog
         public string Transport { get; set; } = "";
 
         /// <summary>
+        /// 链路**是否真的已连接**（平板的 TCP 握手已完成）。
+        ///
+        /// ⚠️ 为什么不能只看 <see cref="Transport"/>：代理在"等设备接入 / 等平板
+        ///    打开 App"时常驻着，<c>Transport</c> 也是空串，界面无法区分
+        ///    "没连上"和"正在连"。有了这个字段，「文件传递」窗口就能在发送前
+        ///    明确告诉用户"还没连上平板"，而不是让请求默默排队。
+        /// </summary>
+        public bool LinkConnected { get; set; }
+
+        /// <summary>
         /// 控制台会话（物理屏）当前的显示模式，如 "1920x1080@60Hz"。
         /// 不在控制台会话时为空（那个会话看到的显示器不是物理屏）。
         /// </summary>
@@ -232,7 +242,8 @@ public static class SessionCatalog
                                     string transport = "",
                                     string displayMode = "", List<string>? displayModes = null,
                                     bool encoderHardware = false,
-                                    bool injectionTried = false, bool injectionWorks = false)
+                                    bool injectionTried = false, bool injectionWorks = false,
+                                    bool linkConnected = false)
     {
         try
         {
@@ -254,6 +265,7 @@ public static class SessionCatalog
                 InjectionTried = injectionTried,
                 InjectionWorks = injectionWorks,
                 Transport = transport ?? "",
+                LinkConnected = linkConnected,
                 DisplayMode = displayMode ?? "",
                 DisplayModes = displayModes ?? new List<string>(),
                 EncoderHardware = encoderHardware,

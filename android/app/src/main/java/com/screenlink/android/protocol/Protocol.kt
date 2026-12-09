@@ -80,7 +80,13 @@ object MsgType {
     /**
      * 文件传输：发起方开始传文件（文件开始）。
      *
-     * payload: nameLen:u16, name:utf8, totalSize:u32
+     * payload: nameLen:u16, name:utf8, totalSize:u32 [, reqIdLen:u16, reqId:utf8]
+     *
+     * reqId 是可选尾巴（见 [buildFileBegin]）：
+     *   * 用户在平板上自己点发送 → 空串；
+     *   * Windows 请求下载（[FILE_GET_REQ]）→ 回带同一个 id，这样 PC 端能把
+     *     "这个文件是我刚请求的"和用户手动发的区分开。
+     * 老版本 Windows 只读前三段，多出来的那段它自然忽略。
      */
     const val FILE_BEGIN = 0x1F
 
@@ -97,9 +103,43 @@ object MsgType {
 
     /**
      * 文件传输：接收方确认已把文件落盘（回复 FileEnd）。
-     * payload: savedPathLen:u16, savedPath:utf8
+     * payload: savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8]
      */
     const val FILE_ACK = 0x22
+
+    /**
+     * Windows -> Android：列一个目录。
+     *
+     * payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8
+     *
+     * `relPath` 是**相对路径**（相对平板的可浏览根，用 `/` 分隔，"" 表示根）。
+     * 平板自己把相对路径映射到真实文件 / SAF document id，
+     * Windows 端不需要（也不应该）知道 `/storage/emulated/0/...` 这种绝对路径。
+     */
+    const val FILE_LIST_REQ = 0x23
+
+    /**
+     * Android -> Windows：目录列表结果。
+     *
+     * payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8,
+     *          rootCount:u8, { rootIdLen:u16, rootId:utf8, rootNameLen:u16, rootName:utf8 }*,
+     *          count:u32, { nameLen:u16, name:utf8, size:u32, flags:u8, mtime:u64 }*
+     *   flags: bit0 = 是目录
+     *
+     * `rootCount` 只在 `relPath` 为空（列根）时有内容 —— PC 端用它展示
+     * 「接收目录」「手机上的（SAF）」几个根，让用户选进哪个。
+     */
+    const val FILE_LIST_RESP = 0x24
+
+    /**
+     * Windows -> Android：请把某个文件发给我（平板作为发起方回传）。
+     *
+     * payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8
+     *
+     * 平板收到后立刻用 FILE_BEGIN/CHUNK/END 回传，并在 FILE_BEGIN 里
+     * 带回同一个 reqId。
+     */
+    const val FILE_GET_REQ = 0x25
 
     /** SelectDisplay 里表示"整个虚拟桌面"的值 */
     const val DISPLAY_INDEX_ALL = 0xFFFFFFFFL
@@ -158,6 +198,9 @@ object MsgType {
         FILE_CHUNK -> "FileChunk"
         FILE_END -> "FileEnd"
         FILE_ACK -> "FileAck"
+        FILE_LIST_REQ -> "FileListReq"
+        FILE_LIST_RESP -> "FileListResp"
+        FILE_GET_REQ -> "FileGetReq"
         else -> "Unknown(0x" + Integer.toHexString(type) + ")"
     }
 }
@@ -403,14 +446,18 @@ fun buildRemoteLogonPayload(user: String, password: String): ByteArray {
 /**
  * 构造 FileBegin 的负载。
  *
- * 格式：nameLen:u16, name:utf8, totalSize:u32
-     *
-     * ⚠️ 和 C# 端 `ProtocolCodec.BuildFileBegin` 必须逐字节对齐（无填充）。
-     */
-fun buildFileBegin(fileName: String, totalSize: Long): ByteArray {
+ * 格式：nameLen:u16, name:utf8, totalSize:u32 [, reqIdLen:u16, reqId:utf8]
+ *
+ * ⚠️ 和 C# 端 `ProtocolCodec.BuildFileBegin` 必须逐字节对齐（无填充）。
+ * [reqId] 为空时**只写前三段**（老格式）—— 老版本 Windows 只认这个长度，
+ * 多写一段会让它按老布局解析出垃圾。
+ */
+fun buildFileBegin(fileName: String, totalSize: Long, reqId: String = ""): ByteArray {
     val name = fileName.toByteArray(Charsets.UTF_8)
     val len = name.size
-    val payload = ByteArray(2 + len + 4)
+    val id = reqId.toByteArray(Charsets.UTF_8)
+    val extra = if (id.isNotEmpty()) 2 + id.size else 0
+    val payload = ByteArray(2 + len + 4 + extra)
     payload[0] = (len and 0xFF).toByte()
     payload[1] = ((len shr 8) and 0xFF).toByte()
     name.copyInto(payload, 2)
@@ -419,21 +466,155 @@ fun buildFileBegin(fileName: String, totalSize: Long): ByteArray {
     payload[p + 1] = ((totalSize shr 8) and 0xFF).toByte()
     payload[p + 2] = ((totalSize shr 16) and 0xFF).toByte()
     payload[p + 3] = ((totalSize shr 24) and 0xFF).toByte()
+    if (id.isNotEmpty()) {
+        val q = p + 4
+        payload[q] = (id.size and 0xFF).toByte()
+        payload[q + 1] = ((id.size shr 8) and 0xFF).toByte()
+        id.copyInto(payload, q + 2)
+    }
     return payload
+}
+
+/**
+ * 解析 FileBegin 的负载：文件名 + 总大小（+ 可选的 reqId）。
+ *
+ * 老格式（没有 reqId 尾巴）也能解析，[reqId] 返回空串。
+ */
+class FileBeginInfo(val name: String, val totalSize: Long, val reqId: String)
+
+fun parseFileBegin(payload: ByteArray): FileBeginInfo? {
+    if (payload.size < 2) return null
+    val nameLen = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+    if (payload.size < 2 + nameLen + 4) return null
+    val name = String(payload, 2, nameLen, Charsets.UTF_8)
+    var p = 2 + nameLen
+    val total = (payload[p].toLong() and 0xFF) or
+        ((payload[p + 1].toLong() and 0xFF) shl 8) or
+        ((payload[p + 2].toLong() and 0xFF) shl 16) or
+        ((payload[p + 3].toLong() and 0xFF) shl 24)
+    p += 4
+    var reqId = ""
+    if (payload.size >= p + 2) {
+        val idLen = (payload[p].toInt() and 0xFF) or ((payload[p + 1].toInt() and 0xFF) shl 8)
+        if (payload.size >= p + 2 + idLen) {
+            reqId = String(payload, p + 2, idLen, Charsets.UTF_8)
+        }
+    }
+    return FileBeginInfo(name, total, reqId)
 }
 
 /**
  * 构造 FileAck 的负载：接收方确认已保存。
  *
- * 格式：savedPathLen:u16, savedPath:utf8
-     */
-fun buildFileAck(savedPath: String): ByteArray {
+ * 格式：savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8]
+ *
+ * ⚠️ reqId 必须放**尾部** —— 老版本 Windows 按 `路径` 解析，
+ *    放前面会被当成路径长度读出乱码。
+ */
+fun buildFileAck(savedPath: String, reqId: String = ""): ByteArray {
     val p = savedPath.toByteArray(Charsets.UTF_8)
-    val payload = ByteArray(2 + p.size)
+    val id = reqId.toByteArray(Charsets.UTF_8)
+    val extra = if (id.isNotEmpty()) 2 + id.size else 0
+    val payload = ByteArray(2 + p.size + extra)
     payload[0] = (p.size and 0xFF).toByte()
     payload[1] = ((p.size shr 8) and 0xFF).toByte()
     p.copyInto(payload, 2)
+    if (id.isNotEmpty()) {
+        val q = 2 + p.size
+        payload[q] = (id.size and 0xFF).toByte()
+        payload[q + 1] = ((id.size shr 8) and 0xFF).toByte()
+        id.copyInto(payload, q + 2)
+    }
     return payload
+}
+
+/**
+ * 解析 FileAck 的负载：对方保存的路径（+ 可选的 reqId）。
+ */
+class FileAckInfo(val savedPath: String, val reqId: String)
+
+fun parseFileAck(payload: ByteArray): FileAckInfo? {
+    if (payload.size < 2) return null
+    val pathLen = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+    if (payload.size < 2 + pathLen) return null
+    val path = String(payload, 2, pathLen, Charsets.UTF_8)
+    var reqId = ""
+    val tail = 2 + pathLen
+    if (payload.size >= tail + 2) {
+        val idLen = (payload[tail].toInt() and 0xFF) or ((payload[tail + 1].toInt() and 0xFF) shl 8)
+        if (payload.size >= tail + 2 + idLen) {
+            reqId = String(payload, tail + 2, idLen, Charsets.UTF_8)
+        }
+    }
+    return FileAckInfo(path, reqId)
+}
+
+// ------------------------------------------------------------------
+// 平板文件浏览（FILE_LIST_REQ / FILE_LIST_RESP / FILE_GET_REQ）
+// ------------------------------------------------------------------
+
+/** 一个可浏览的根（App 接收目录 / 用户授权的 SAF 文件夹）。 */
+class BrowseRoot(val id: String, val name: String)
+
+/** 目录里的一个条目。 */
+class BrowseEntry(val name: String, val size: Long, val isDir: Boolean, val mtime: Long)
+
+class BrowseRequest(val reqId: String, val relPath: String)
+
+/**
+ * 构造 FILE_LIST_REQ / FILE_GET_REQ 的负载
+ * （两个消息布局完全一样，只是语义不同）。
+ */
+fun buildBrowseRequest(reqId: String, relPath: String): ByteArray {
+    val id = reqId.toByteArray(Charsets.UTF_8)
+    val path = relPath.toByteArray(Charsets.UTF_8)
+    val payload = ByteArray(2 + id.size + 2 + path.size)
+    payload[0] = (id.size and 0xFF).toByte()
+    payload[1] = ((id.size shr 8) and 0xFF).toByte()
+    id.copyInto(payload, 2)
+    var p = 2 + id.size
+    payload[p] = (path.size and 0xFF).toByte()
+    payload[p + 1] = ((path.size shr 8) and 0xFF).toByte()
+    path.copyInto(payload, p + 2)
+    return payload
+}
+
+/** 解析 FILE_LIST_REQ / FILE_GET_REQ 的负载。 */
+fun parseBrowseRequest(payload: ByteArray): BrowseRequest? {
+    if (payload.size < 2) return null
+    val idLen = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+    if (payload.size < 2 + idLen + 2) return null
+    val reqId = String(payload, 2, idLen, Charsets.UTF_8)
+    var p = 2 + idLen
+    val pathLen = (payload[p].toInt() and 0xFF) or ((payload[p + 1].toInt() and 0xFF) shl 8)
+    if (payload.size < p + 2 + pathLen) return null
+    val relPath = String(payload, p + 2, pathLen, Charsets.UTF_8)
+    return BrowseRequest(reqId, relPath)
+}
+
+/** 构造 FILE_LIST_RESP 的负载。 */
+fun buildFileListResp(
+    reqId: String,
+    relPath: String,
+    roots: List<BrowseRoot>,
+    entries: List<BrowseEntry>
+): ByteArray {
+    val w = PayloadWriter(256)
+    w.utf8(reqId)
+    w.utf8(relPath)
+    w.u8(roots.size.coerceAtMost(255))
+    for (r in roots.take(255)) {
+        w.utf8(r.id)
+        w.utf8(r.name)
+    }
+    w.u32(entries.size.toLong())
+    for (e in entries) {
+        w.utf8(e.name)
+        w.u32(e.size.coerceAtLeast(0))
+        w.u8(if (e.isDir) 1 else 0)
+        w.u64(e.mtime)
+    }
+    return w.toByteArray()
 }
 
 /** 触摸事件类型 */
@@ -498,6 +679,12 @@ class PayloadWriter(initialCapacity: Int = 64) {
 
     fun i32(v: Int): PayloadWriter = u32(v.toLong() and 0xFFFFFFFFL)
 
+    fun u64(v: Long): PayloadWriter {
+        ensure(8)
+        for (i in 0 until 8) buf[pos++] = ((v shr (8 * i)) and 0xFF).toByte()
+        return this
+    }
+
     fun f32(v: Float): PayloadWriter {
         val b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(v).array()
         ensure(4)
@@ -561,6 +748,14 @@ class PayloadReader(private val buf: ByteArray) {
     }
 
     fun i32(): Int = u32().toInt()
+
+    fun u64(): Long {
+        need(8)
+        var v = 0L
+        for (i in 0 until 8) v = v or ((buf[pos + i].toLong() and 0xFF) shl (8 * i))
+        pos += 8
+        return v
+    }
 
     fun f32(): Float {
         need(4)

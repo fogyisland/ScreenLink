@@ -175,17 +175,23 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <Grid Margin="22">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>   <!-- 0 标题 -->
+            <RowDefinition Height="Auto"/>   <!-- 0 标题 + 链路状态 -->
             <RowDefinition Height="Auto"/>   <!-- 1 待发送清单 + 按钮 -->
             <RowDefinition Height="Auto"/>   <!-- 2 进度 -->
-            <RowDefinition Height="Auto"/>   <!-- 3 历史 -->
-            <RowDefinition Height="Auto"/>   <!-- 4 底部：接收目录 -->
+            <RowDefinition Height="Auto"/>   <!-- 3 平板上的文件 -->
+            <RowDefinition Height="Auto"/>   <!-- 4 历史 -->
+            <RowDefinition Height="Auto"/>   <!-- 5 底部：接收目录 -->
         </Grid.RowDefinitions>
 
-        <!-- ===== 0. 标题 ===== -->
+        <!-- ===== 0. 标题 + 链路状态 ===== -->
         <StackPanel Grid.Row="0" Margin="0,0,0,14">
             <TextBlock Text="{loc:Loc Key=Files_Header}" FontSize="19" FontWeight="Bold" Foreground="#E9ECF3"/>
             <TextBlock Text="{loc:Loc Key=Files_Subtitle}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                <Ellipse x:Name="LinkDot" Width="8" Height="8" VerticalAlignment="Center" Fill="#61687A"/>
+                <TextBlock x:Name="LinkStatusText" Style="{StaticResource Hint}" Margin="7,0,0,0"
+                           VerticalAlignment="Center"/>
+            </StackPanel>
         </StackPanel>
 
         <!-- ===== 1. 待发送清单 ===== -->
@@ -267,8 +273,63 @@
             </StackPanel>
         </Border>
 
-        <!-- ===== 3. 历史 ===== -->
+        <!-- ===== 3. 平板上的文件（浏览 / 下载） ===== -->
         <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,12,0,0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,8">
+                    <TextBlock Text="{loc:Loc Key=Files_Tablet_Title}" Style="{StaticResource SectionTitle}"
+                               VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="BtnTabletUp" Content="{loc:Loc Key=Files_Tablet_Up}"
+                                Click="OnTabletUpClick" Padding="12,5" Margin="0,0,8,0"/>
+                        <Button x:Name="BtnTabletRefresh" Content="{loc:Loc Key=Files_Tablet_Refresh}"
+                                Click="OnTabletRefreshClick" Padding="12,5"/>
+                    </StackPanel>
+                </Grid>
+
+                <TextBlock Grid.Row="1" x:Name="TabletPathText" Style="{StaticResource Hint}"
+                           Margin="0,0,0,8" TextTrimming="CharacterEllipsis"/>
+
+                <Grid Grid.Row="2">
+                    <TextBlock x:Name="TabletEmpty" Text="{loc:Loc Key=Files_Tablet_Hint}"
+                               Style="{StaticResource Hint}"/>
+                    <ItemsControl x:Name="TabletList">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border x:Name="RowBd" Padding="0,5" Background="Transparent"
+                                        BorderBrush="#23262C" BorderThickness="0,0,0,1"
+                                        Cursor="Hand" MouseLeftButtonUp="OnTabletItemClick">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock Grid.Column="0" Text="{Binding Icon}" FontSize="12.5"
+                                                   VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Foreground="#DCE0E8"
+                                                   FontSize="12.5" VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Grid.Column="2" Text="{Binding SizeText}" Foreground="#6F7686"
+                                                   FontSize="11.5" VerticalAlignment="Center" Margin="10,0"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- ===== 4. 历史 ===== -->
+        <Border Grid.Row="4" Style="{StaticResource Card}" Margin="0,12,0,0">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -288,8 +349,8 @@
             </Grid>
         </Border>
 
-        <!-- ===== 4. 底部 ===== -->
-        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,10,0,0">
+        <!-- ===== 5. 底部 ===== -->
+        <StackPanel Grid.Row="5" Orientation="Horizontal" Margin="0,10,0,0">
             <Button x:Name="BtnOpenReceive" Content="{loc:Loc Key=Files_Btn_OpenReceive}" Click="OnOpenReceiveClick"/>
             <TextBlock x:Name="ReceivePathText" Style="{StaticResource Hint}" VerticalAlignment="Center"
                        Margin="12,0,0,0" TextTrimming="CharacterEllipsis"/>

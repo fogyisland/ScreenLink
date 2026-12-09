@@ -25,6 +25,12 @@ public static class FileTransferChannel
     /// <summary>代理 → 界面：当前进度 + 最近传输记录。</summary>
     public const string StatusFileName = "file-transfer.json";
 
+    /// <summary>界面 → 代理：想看平板上的哪个目录 / 想下载哪个文件。</summary>
+    public const string BrowseRequestPrefix = "file-browse-request-";
+
+    /// <summary>代理 → 界面：目录列表结果 / 下载结果。</summary>
+    public const string BrowseResultPrefix = "file-browse-result-";
+
     /// <summary>历史记录最多保留多少条。</summary>
     public const int MaxRecords = 100;
 
@@ -38,6 +44,14 @@ public static class FileTransferChannel
     public static string RequestPath => Path.Combine(OptionsStore.ConfigDirectory, RequestFileName);
 
     public static string StatusPath => Path.Combine(OptionsStore.ConfigDirectory, StatusFileName);
+
+    /// <summary>某个浏览请求对应的文件（每个请求一个文件，见类的注释）。</summary>
+    public static string BrowseRequestPath(string id) =>
+        Path.Combine(OptionsStore.ConfigDirectory, BrowseRequestPrefix + id + ".json");
+
+    /// <summary>某个浏览请求对应的结果文件。</summary>
+    public static string BrowseResultPath(string id) =>
+        Path.Combine(OptionsStore.ConfigDirectory, BrowseResultPrefix + id + ".json");
 
     /// <summary>平板发过来的文件落在哪（界面上的「打开接收目录」用它）。</summary>
     public static string ReceiveDirectory => Path.Combine(
@@ -58,6 +72,145 @@ public static class FileTransferChannel
         };
         WriteAtomic(RequestPath, JsonSerializer.Serialize(req, Json));
         return req.Id;
+    }
+
+    // ---------------- 界面侧：浏览平板文件 ----------------
+    //
+    // ⚠️ 每个请求一个文件（不是共用一个），原因：
+    //    * 用户可能连点两个文件 → 两个请求同时在飞，共用一个文件会互相覆盖；
+    //    * 代理处理请求要花时间（列目录 1~2 秒、下载几十 MB 更久），
+    //      这期间界面可能又发了新请求 —— 共用一个文件的话新请求会被旧的清掉。
+    // 代理扫目录把 `file-browse-request-*.json` 全取走，结果写回同名的 result 文件。
+
+    /// <summary>请代理列平板的某个目录（<paramref name="relPath"/> 为空 = 列可浏览的根）。</summary>
+    public static string RequestBrowseList(string relPath)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        var req = new BrowseRequest
+        {
+            Id = id,
+            Kind = "list",
+            RelPath = relPath ?? "",
+        };
+        WriteAtomic(BrowseRequestPath(id), JsonSerializer.Serialize(req, Json));
+        return id;
+    }
+
+    /// <summary>请代理把平板的某个文件下载到电脑（落到接收目录）。</summary>
+    public static string RequestBrowseDownload(string relPath)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        var req = new BrowseRequest
+        {
+            Id = id,
+            Kind = "get",
+            RelPath = relPath ?? "",
+        };
+        WriteAtomic(BrowseRequestPath(id), JsonSerializer.Serialize(req, Json));
+        return id;
+    }
+
+    /// <summary>
+    /// 列出所有待处理的浏览请求（代理用）。
+    ///
+    /// 按写入时间排序 —— 先来的先处理，界面上的操作顺序才不会乱。
+    ///
+    /// 返回值第二项是**坏文件的个数**：解析不了的请求会被直接删掉
+    /// （不然它会被每秒重读一次，永远读不出来，日志里还一点痕迹都没有）。
+    /// </summary>
+    public static (List<BrowseRequest> Requests, int Invalid) ReadBrowseRequests()
+    {
+        var outList = new List<BrowseRequest>();
+        int invalid = 0;
+        try
+        {
+            if (!Directory.Exists(OptionsStore.ConfigDirectory)) return (outList, invalid);
+            var files = Directory.GetFiles(OptionsStore.ConfigDirectory, BrowseRequestPrefix + "*.json");
+            foreach (var f in files.OrderBy(f => File.GetLastWriteTimeUtc(f)))
+            {
+                BrowseRequest? req = null;
+                try
+                {
+                    string text = File.ReadAllText(f);
+                    req = JsonSerializer.Deserialize<BrowseRequest>(text, Json);
+                }
+                catch { /* 坏文件 */ }
+
+                if (req is null)
+                {
+                    invalid++;
+                    try { File.Delete(f); } catch { }
+                    continue;
+                }
+                outList.Add(req);
+            }
+        }
+        catch { }
+        return (outList, invalid);
+    }
+
+    /// <summary>删掉某个浏览请求文件（代理取走之后）。</summary>
+    public static void ClearBrowseRequest(string id)
+    {
+        try
+        {
+            string path = BrowseRequestPath(id);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    /// <summary>读某个浏览请求的结果（界面每 0.5 秒调一次）。</summary>
+    public static BrowseResult? ReadBrowseResult(string id)
+    {
+        try
+        {
+            string path = BrowseResultPath(id);
+            if (!File.Exists(path)) return null;
+            string text = File.ReadAllText(path);
+            if (text.Length == 0) return null;
+            return JsonSerializer.Deserialize<BrowseResult>(text, Json);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>读完之后删掉结果文件（一个结果只读一次）。</summary>
+    public static void ClearBrowseResult(string id)
+    {
+        try
+        {
+            string path = BrowseResultPath(id);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
+    }
+
+    /// <summary>供代理落盘浏览结果用。</summary>
+    public static void WriteBrowseResult(BrowseResult result)
+        => WriteAtomic(BrowseResultPath(result.Id), JsonSerializer.Serialize(result, Json));
+
+    /// <summary>
+    /// 清掉过期的浏览请求 / 结果文件。
+    ///
+    /// 什么时候会留下孤儿：代理进程被杀掉（结果没人写）、或者界面在结果回来之前
+    /// 就关掉了窗口（结果没人读）。这些文件不会自己消失，会在 ProgramData 里越积越多。
+    /// </summary>
+    public static void CleanupBrowseFiles(TimeSpan maxAge)
+    {
+        try
+        {
+            if (!Directory.Exists(OptionsStore.ConfigDirectory)) return;
+            var cutoff = DateTime.UtcNow - maxAge;
+            foreach (var f in Directory.GetFiles(OptionsStore.ConfigDirectory, BrowseRequestPrefix + "*.json"))
+            {
+                try { if (File.GetLastWriteTimeUtc(f) < cutoff) File.Delete(f); } catch { }
+            }
+            foreach (var f in Directory.GetFiles(OptionsStore.ConfigDirectory, BrowseResultPrefix + "*.json"))
+            {
+                try { if (File.GetLastWriteTimeUtc(f) < cutoff) File.Delete(f); } catch { }
+            }
+        }
+        catch { }
     }
 
     /// <summary>读待处理请求（代理用）。</summary>
@@ -130,6 +283,68 @@ public sealed class SendRequest
 
     /// <summary>要发送的本地文件绝对路径（按顺序发）。</summary>
     public List<string> Paths { get; set; } = new();
+}
+
+/// <summary>界面 → 代理的浏览 / 下载请求。</summary>
+public sealed class BrowseRequest
+{
+    public string Id { get; set; } = "";
+
+    /// <summary>"list" = 列目录；"get" = 下载文件。</summary>
+    public string Kind { get; set; } = "list";
+
+    /// <summary>平板上的相对路径（"" = 列根）。</summary>
+    public string RelPath { get; set; } = "";
+}
+
+/// <summary>代理 → 界面的浏览结果。</summary>
+public sealed class BrowseResult
+{
+    /// <summary>对应请求的 id（界面用它判断结果是不是自己当前想问的）。</summary>
+    public string Id { get; set; } = "";
+
+    /// <summary>"list" / "get"。</summary>
+    public string Kind { get; set; } = "list";
+
+    /// <summary>列的是哪个相对路径 / 下载的是哪个。</summary>
+    public string RelPath { get; set; } = "";
+
+    /// <summary>失败原因（技术细节，界面用本地化文案兜底）。</summary>
+    public string Error { get; set; } = "";
+
+    /// <summary>
+    /// 机器可读的错误码（界面据此选本地化文案，不依赖 <see cref="Error"/> 的措辞）。
+    /// 空串 = 成功。取值：not_connected / timeout / not_found / io_error。
+    /// </summary>
+    public string ErrorCode { get; set; } = "";
+
+    /// <summary>可浏览的根（只有列根时非空）。</summary>
+    public List<BrowseRootInfo> Roots { get; set; } = new();
+
+    /// <summary>目录条目。</summary>
+    public List<BrowseEntryInfo> Entries { get; set; } = new();
+
+    /// <summary>下载完成后的本地路径（kind=get 时用）。</summary>
+    public string SavedPath { get; set; } = "";
+
+    /// <summary>Unix ms。</summary>
+    public long Stamp { get; set; }
+}
+
+/// <summary>平板上的一个可浏览根。</summary>
+public sealed class BrowseRootInfo
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+}
+
+/// <summary>平板目录里的一个条目。</summary>
+public sealed class BrowseEntryInfo
+{
+    public string Name { get; set; } = "";
+    public long Size { get; set; }
+    public bool IsDir { get; set; }
+    public long ModifiedUnixMs { get; set; }
 }
 
 /// <summary>代理 → 界面的状态与历史。</summary>

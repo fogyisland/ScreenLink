@@ -175,6 +175,12 @@ internal static class Program
             return await FileTransferLoopbackTest.RunAsync(mb);
         }
 
+        // 浏览平板文件协议的回环（不需要平板）：模拟端用裸 socket 独立解析
+        if (args.Length > 0 && args[0] == "ftbrowse")
+        {
+            return await FileBrowseLoopbackTest.RunAsync();
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

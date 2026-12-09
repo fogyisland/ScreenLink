@@ -166,6 +166,8 @@
     <string name="files_saf_hint">Pick a folder to browse the files inside</string>
     <string name="files_pick_folder">Choose folder…</string>
     <string name="files_dir_root">Selected folder</string>
+    <string name="files_root_recv">Received files</string>
+    <string name="files_root_saf">Phone folder</string>
 
     <!-- ================= Remote logon dialog ================= -->
     <string name="logon_title">Sign in to Windows remotely</string>

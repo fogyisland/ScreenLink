@@ -435,6 +435,17 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。
   复用同一套类型，靠"谁先发 Begin"决定发起方（PC→平板 / 平板→PC 共用）。
   分块大小 `FileChunkSize = 256 * 1024`（C# `ProtocolCodec`，Android `ScreenLinkService.FILE_TRANSFER_CHUNK_SIZE`）。
+- **reqId（2026-12-09 加）**：`FileBegin` / `FileAck` 的 payload **末尾**可选跟
+  `reqIdLen:u16 + reqId:utf8`。用户手动发送 = 空串（字节数与老格式一样）；
+  PC 请求下载 = 带上 id，平板原样带回。
+  ⚠️ **必须放尾部**：老版本平板按 `savedPathLen + savedPath` 解析，
+  放前面它会把 reqId 长度当成路径长度 → 乱码路径。
+- **浏览平板文件（2026-12-09 加）**：`FileListReq(0x23)` / `FileListResp(0x24)` / `FileGetReq(0x25)`。
+  PC → 平板问"你有哪些文件"，平板 → PC 回列表；下载复用 `FileBegin/Chunk/End`（带 reqId）。
+  - 路径一律**相对路径**（`recv/...` = App 接收目录，`saf/...` = 用户授权的 SAF 文件夹），
+    空 = 根。**不要传绝对路径**（Android 11+ 读不到，PC 也不该依赖平板的存储布局）。
+  - 任何一段是 `..` / 含斜杠 / 空段 → 整条拒掉（跨端输入不可信，否则能爬出 App 目录）。
+  - Android 侧实现见 `FileBrowser.kt`。
 - PC → 平板触发（2026-12-10 改版）：Windows 托盘右键 →「文件传递…」独立窗口
   （`FileTransferWindow`）选文件/拖拽 → 写 `%ProgramData%\ScreenLink\file-send-request.json`；
   Agent 每 1s 轮询、取走即删，逐个发并用 `FileTransferReporter` 把进度写进
@@ -444,6 +455,10 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   「电脑发来的」= `getExternalFilesDir(null)`；「手机上的」= SAF `ACTION_OPEN_DOCUMENT_TREE`
   + `takePersistableUriPermission`）→ 点一条走 `sendLocalFileToWindows` / `sendFileToWindows`
   → 等 Windows `FileAck` → `Listener.onFileSent`。
+- **PC 浏览平板文件**：同一个「文件传递」窗口里的「平板上的文件」区域。
+  界面写 `file-browse-request-<id>.json`，Agent 取走后发协议消息，
+  结果写回 `file-browse-result-<id>.json`（**每个请求一个文件**，共用一个会互相覆盖）。
+  结果里的 `ErrorCode` 机器可读（`not_connected`/`timeout`/`io_error`），界面据此选本地化文案。
 - **大文件必须流式（双向）**：平板侧 `streamToWindows` 边读边发（不整文件进 List<ByteArray>），
   且必须用 `LinkSession.sendFrameBlocking` —— 普通 `sendFrame` 队列满（256）时会丢最旧的帧，
   对视频只是闪一下，对文件就是**坏文件还被回 Ack**。Windows 侧 `LinkSession` 接收也是
@@ -454,8 +469,26 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   Android 的 `sendFromPanel` / `sendUriInBackground` 放到后台线程；发出后等 `FileAck`
   有 120s 超时（`FILE_ACK_TIMEOUT_MS`），对端不回就复位 `fileTransferActive`，
   否则文件面板会一直卡在「传输中」再也发不出东西。
-- **回环自测**：`MfTest.exe ftloop 8` 用两个真实 `LinkSession` 走 loopback TCP 互传
-  8MB 随机数据，逐字节比对 + 验临时文件不残留。改传输代码后先跑这个，不用平板。
+- **发送前必须确认链路已连接**（界面 + Agent 各确认一次）：
+  界面看健康文件里的 `LinkConnected`（为此专门加的字段 —— 光看 `Transport` 不行，
+  代理在等设备接入时常驻着，那时 `Transport` 也是空串）；
+  Agent 在 `SendFilesAsync` 里再确认一次（两边隔了最多 1s，平板可能刚好在这秒掉线）。
+  不确认的话就是「把文件发给空气」：文件被标记成已发，平板其实什么都没收到。
+- **回环自测**：
+  - `MfTest.exe ftloop 8` —— 两个真实 `LinkSession` 走 loopback TCP 互传，
+    逐字节比对 + 验临时文件不残留；末尾还有一条**回归用例**：
+    「PC 发过一次之后，平板再发过来」（守着下面那个方向判定的 bug）。
+  - `MfTest.exe ftbrowse` —— 浏览协议自测。模拟端用**裸 TcpClient**（不是 LinkSession），
+    故意独立解析一遍字节布局 —— 两端都用 LinkSession 的话，
+    写错了也会"自己对自己通过"，测不出问题。
+- ⚠️ **收到 `FileBegin` 一定意味着「对端是发起方」**。
+  早先 C# 端用「我是不是发起方」的标志判断方向，而那个标志**从不复位** ——
+  于是「电脑发过一次文件之后，平板再发过来的文件会被静默丢弃**
+  （不建临时文件 → 不触发事件 → 文件没了，日志里也看不出异常）。
+  现在一律按接收方处理，`ftloop` 的回归用例守着这条。
+- ⚠️ **同一时刻只允许一个文件传输**：协议没有传输 id，两个方向交叉时
+  两边的 Chunk 会互相串到对方的文件里 —— 两个坏文件，而且双方都以为成功了。
+  两端发起前都要检查「有没有传输在进行」。
 - 文件落盘目录：平板 = `context.getExternalFilesDir(null)`；Windows（Agent）= `%USERPROFILE%\Downloads\ScreenLink\`
   （`FileTransferChannel.ReceiveDirectory`）。
 

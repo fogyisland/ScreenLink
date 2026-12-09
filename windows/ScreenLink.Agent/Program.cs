@@ -250,8 +250,14 @@ internal static class Program
         //
         // ⚠️ 参数 dataPath 是 Core 流式写得来的**临时文件**（不在内存里攒整文件），
         //    这里只做一次移动（同卷 rename 几乎零成本）。
-        runner.FileTransferReceived += (name, size, dataPath) =>
+        //
+        // ⚠️ reqId 非空 = 这是我们自己在「浏览平板」里请求的下载，
+        //    那边（HandleBrowseAsync）会自己落盘并回 Ack —— 这里必须跳过，
+        //    否则同一个文件会被落两次、还会多回一条 Ack。
+        runner.FileTransferReceived += (name, size, dataPath, reqId) =>
         {
+            if (reqId.Length > 0) return;   // 浏览下载，交给 HandleBrowseAsync 处理
+
             _ = Task.Run(async () =>
             {
                 string? finalPath = null;
@@ -290,9 +296,11 @@ internal static class Program
             });
         };
 
-        runner.FileTransferAcked += savedPath =>
+        runner.FileTransferAcked += (savedPath, reqId) =>
         {
-            Log($"平板已把文件保存: {savedPath}");
+            // reqId 非空 = 我们请求的下载（平板回 Ack），那边自己记日志
+            if (reqId.Length == 0)
+                Log($"平板已把文件保存: {savedPath}");
         };
 
         // 采集目标：按配置解析（窗口标题可能还没打开，需要重试）
@@ -317,6 +325,18 @@ internal static class Program
             {
                 try
                 {
+                    // 浏览平板文件（列目录 / 下载）：也要在这里轮询，
+                    // 因为只有代理持有链路。
+                    // 每个请求一个文件，全取走（用户可能同时点了几个）。
+                    var (browseReqs, browseInvalid) = FileTransferChannel.ReadBrowseRequests();
+                    if (browseInvalid > 0)
+                        Log($"浏览请求格式不对（JSON 解析失败），已丢弃 {browseInvalid} 个");
+                    foreach (var browse in browseReqs)
+                    {
+                        FileTransferChannel.ClearBrowseRequest(browse.Id);
+                        await HandleBrowseAsync(runner, fileReporter, browse, Log);
+                    }
+
                     // 新通道：一次可以发多个文件，且有进度回传
                     var req = FileTransferChannel.ReadRequest();
                     if (req is not null)
@@ -324,6 +344,15 @@ internal static class Program
                         FileTransferChannel.ClearRequest();
                         if (req.Paths.Count > 0)
                             await SendFilesAsync(runner, fileReporter, req.Paths, Log);
+                    }
+                    else if (File.Exists(FileTransferChannel.RequestPath))
+                    {
+                        // ⚠️ 文件在，但读不出内容 —— 多半是 JSON 坏了
+                        //    （手写请求时 Windows 路径里的反斜杠没转义就会这样）。
+                        //    不删掉的话，这个坏文件会被每秒读一次、永远读不出来，
+                        //    而且**日志里一条痕迹都没有**（用户只看到"点了没反应"）。
+                        Log("文件发送请求格式不对（JSON 解析失败），已丢弃");
+                        FileTransferChannel.ClearRequest();
                     }
 
                     // 旧通道：一行 Windows 本地路径（无进度，只记日志）
@@ -456,7 +485,8 @@ internal static class Program
                         transport: runner.ActiveTransport,
                         displayMode: disp.Mode,
                         displayModes: disp.Modes,
-                        encoderHardware: runner.EncoderIsHardware);
+                        encoderHardware: runner.EncoderIsHardware,
+                        linkConnected: runner.IsLinkConnected);
                 }
                 catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
 
@@ -1035,6 +1065,27 @@ internal static class Program
             return;
         }
 
+        // ⚠️ 发送前先确认链路真的连着。
+        //
+        // 界面那边也会查一遍（健康文件里的 LinkConnected），但两边的判断
+        // 隔了最多 1 秒（代理轮询周期）—— 平板可能刚好在这一秒掉线。
+        // 这里再确认一次，避免"把文件发给空气"：文件会被标记成已发，
+        // 平板那边其实什么都没收到。
+        if (!runner.IsLinkConnected)
+        {
+            reporter.EndBatch(false, "");
+            log("文件发送: 链路未连接，放弃发送");
+            return;
+        }
+
+        // 同一时刻只允许一个文件传输（协议没有传输 id，两个方向交叉会互相串数据）
+        if (runner.FileTransferActive)
+        {
+            reporter.EndBatch(false, "");
+            log("文件发送: 已有传输在进行中，放弃本次发送");
+            return;
+        }
+
         reporter.BeginBatch(existing.Count);
         log($"文件发送: 共 {existing.Count} 个文件 -> 平板");
 
@@ -1068,6 +1119,170 @@ internal static class Program
         // 批次失败的提示**不在 Core 里拼中文**（Core 无多语言，英文界面会露出中文）——
         // 留空 Message，界面用本地化的「发送失败」兜底；具体哪个文件失败看历史列表。
         reporter.EndBatch(allOk, "");
+    }
+
+    /// <summary>
+    /// 处理界面发来的「浏览平板文件」请求（列目录 / 下载单个文件）。
+    ///
+    /// 界面进程不持有链路，所以它只写一个 JSON 请求；这里发协议消息，
+    /// 拿到结果后再写一个 JSON 回执。界面每 0.5s 轮询读回执。
+    /// </summary>
+    private static async Task HandleBrowseAsync(
+        LinkSessionRunner runner,
+        FileTransferReporter reporter,
+        BrowseRequest req,
+        Action<string> log)
+    {
+        var result = new BrowseResult
+        {
+            Id = req.Id,
+            Kind = req.Kind,
+            RelPath = req.RelPath,
+            Stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+
+        // 发送前先确认链路 —— 没连上就明确回「未连接」，别让界面一直转圈。
+        if (!runner.IsLinkConnected)
+        {
+            result.ErrorCode = "not_connected";
+            FileTransferChannel.WriteBrowseResult(result);
+            log("浏览平板文件失败: 链路未连接");
+            return;
+        }
+
+        try
+        {
+            if (req.Kind == "get")
+            {
+                await BrowseDownloadAsync(runner, reporter, req, result, log);
+            }
+            else
+            {
+                await BrowseListAsync(runner, req, result, log);
+            }
+        }
+        catch (Exception ex)
+        {
+            result.Error = ex.Message;
+            result.ErrorCode = "io_error";
+            log($"浏览平板文件失败: {ex.Message}");
+        }
+
+        result.Stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        FileTransferChannel.WriteBrowseResult(result);
+    }
+
+    /// <summary>列平板的某个目录（等平板回 FileListResp）。</summary>
+    private static async Task BrowseListAsync(LinkSessionRunner runner, BrowseRequest req,
+                                              BrowseResult result, Action<string> log)
+    {
+        var tcs = new TaskCompletionSource<(List<FileRoot>, List<FileEntry>)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnList(string reqId, string relPath, List<FileRoot> roots,
+                    List<FileEntry> entries)
+        {
+            if (reqId != req.Id) return;   // 不是这次的回复（可能有并发的旧请求）
+            tcs.TrySetResult((roots, entries));
+        }
+
+        runner.RemoteListReceived += OnList;
+        try
+        {
+            await runner.RequestRemoteListAsync(req.Id, req.RelPath);
+            var (roots, entries) = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            result.Roots = roots.Select(r => new BrowseRootInfo { Id = r.Id, Name = r.Name }).ToList();
+            result.Entries = entries.Select(e => new BrowseEntryInfo
+            {
+                Name = e.Name,
+                Size = e.Size,
+                IsDir = e.IsDir,
+                ModifiedUnixMs = e.ModifiedUnixMs,
+            }).ToList();
+            log($"浏览平板目录 {req.RelPath}: {result.Entries.Count} 项");
+        }
+        catch (TimeoutException)
+        {
+            result.ErrorCode = "timeout";
+            log($"浏览平板目录超时: {req.RelPath}");
+        }
+        finally
+        {
+            runner.RemoteListReceived -= OnList;
+        }
+    }
+
+    /// <summary>
+    /// 下载平板上的一个文件到本机接收目录。
+    ///
+    /// 平板会用 FileBegin/Chunk/End 把文件回传（FileBegin 里带同一个 reqId），
+    /// 所以这里等的是 <see cref="LinkSessionRunner.FileTransferReceived"/>。
+    /// </summary>
+    private static async Task BrowseDownloadAsync(LinkSessionRunner runner,
+                                                  FileTransferReporter reporter,
+                                                  BrowseRequest req, BrowseResult result,
+                                                  Action<string> log)
+    {
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnReceived(string name, long size, string tempPath, string reqId)
+        {
+            if (reqId != req.Id) return;   // 不是这次请求的回传（别的传输）
+
+            // 落到本机接收目录（和「平板发来的文件」同一个地方，用户好找）
+            _ = Task.Run(async () =>
+            {
+                string? finalPath = null;
+                try
+                {
+                    string recvDir = FileTransferChannel.ReceiveDirectory;
+                    Directory.CreateDirectory(recvDir);
+                    finalPath = UniquePath(Path.Combine(recvDir, Path.GetFileName(name)));
+                    try
+                    {
+                        File.Move(tempPath, finalPath, overwrite: false);
+                    }
+                    catch (IOException)
+                    {
+                        File.Copy(tempPath, finalPath, overwrite: false);
+                        try { File.Delete(tempPath); } catch { }
+                    }
+
+                    long actual = 0;
+                    try { actual = new FileInfo(finalPath).Length; } catch { }
+                    reporter.RecordIncoming(Path.GetFileName(finalPath), actual, finalPath);
+                    log($"已下载平板文件: {finalPath}（{actual} 字节）");
+
+                    // 回 FileAck（带 reqId），平板的发送流程才会收尾
+                    await runner.SendFileAckAsync(finalPath, reqId);
+                    tcs.TrySetResult(finalPath);
+                }
+                catch (Exception ex)
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    log($"保存下载文件失败: {ex.Message}");
+                    tcs.TrySetException(ex);
+                }
+            });
+        }
+
+        runner.FileTransferReceived += OnReceived;
+        try
+        {
+            await runner.RequestRemoteFileAsync(req.Id, req.RelPath);
+            // 大文件下载得慢，给足时间（5 分钟）
+            result.SavedPath = await tcs.Task.WaitAsync(TimeSpan.FromMinutes(5));
+        }
+        catch (TimeoutException)
+        {
+            result.ErrorCode = "timeout";
+            log($"下载平板文件超时: {req.RelPath}");
+        }
+        finally
+        {
+            runner.FileTransferReceived -= OnReceived;
+        }
     }
 
     /// <summary>目标文件已存在时自动加 (1)(2)… —— 别悄悄覆盖用户已有的文件。</summary>

@@ -220,43 +220,102 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
 
 ### 消息类型
 
-| 值    | 名称      | 方向           | payload                                                     |
-|-------|-----------|----------------|-------------------------------------------------------------|
-| 0x1F  | FileBegin | 发起方 → 接收方 | nameLen:u16, name:utf8, totalSize:u32                       |
-| 0x20  | FileChunk | 发起方 → 接收方 | 原始文件字节（分块；单块 ≤ 256KB）                          |
-| 0x21  | FileEnd   | 发起方 → 接收方 | 无                                                            |
-| 0x22  | FileAck   | 接收方 → 发起方 | savedPathLen:u16, savedPath:utf8（接收方保存成功后回）       |
+| 值    | 名称        | 方向           | payload                                                     |
+|-------|-------------|----------------|-------------------------------------------------------------|
+| 0x1F  | FileBegin   | 发起方 → 接收方 | nameLen:u16, name:utf8, totalSize:u32 [, reqIdLen:u16, reqId:utf8] |
+| 0x20  | FileChunk   | 发起方 → 接收方 | 原始文件字节（分块；单块 ≤ 256KB）                          |
+| 0x21  | FileEnd     | 发起方 → 接收方 | 无                                                            |
+| 0x22  | FileAck     | 接收方 → 发起方 | savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8] |
+| 0x23  | FileListReq | PC → 平板      | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
+| 0x24  | FileListResp| 平板 → PC      | 见下                                                         |
+| 0x25  | FileGetReq  | PC → 平板      | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
 
 ### 字节布局（必须两端逐字节对齐）
 
 * `FileBegin` payload：`nameLen:u16`（UTF-8 字节数）+ `name:utf8` + `totalSize:u32`
   （小端）—— **无填充**（和 `RemoteLogon` 同款"无填充"约定）。
+  末尾可选再跟 `reqIdLen:u16` + `reqId:utf8`（见「请求 id」一节）。
 * `FileChunk` payload：就是原始文件字节。
 * `FileEnd` payload：空。
-* `FileAck` payload：`savedPathLen:u16` + `savedPath:utf8`（无填充）。
+* `FileAck` payload：`savedPathLen:u16` + `savedPath:utf8`（无填充），
+  末尾可选再跟 `reqIdLen:u16` + `reqId:utf8`。
+
+⚠️ **`reqId` 必须放在 payload 的尾部**，不能插在前面：
+老版本平板按 `savedPathLen:u16 + savedPath:utf8` 解析，
+`reqId` 一旦放前面，它会把 reqId 的长度当成路径长度 —— 解析出乱码路径。
+放尾部时老解析器读完路径就停，多出来的字节自然忽略，完全兼容。
+
+### 请求 id（reqId）
+
+`reqId` 用来把「一次请求」和「它对应的应答」配对起来。
+
+* 用户自己在平板上点的发送 → **空串**（不带这一段，字节数与老格式完全一样）；
+* PC 端「浏览平板文件」请求下载某个文件 → PC 生成一个 id，
+  平板在 `FileBegin` 里**原样带回**，PC 收到文件时就知道「这个是我请求的那个」，
+  不会和用户手动发的文件混在一起。
+
+没有 reqId 时行为与从前完全一致 —— 老版本平板/PC 不带这一段也能互通。
 
 ### 状态机
 
 ```
-发起方: FileBegin(name, totalSize) -> FileChunk* -> FileEnd
-接收方: FileBegin -> FileChunk* -> FileEnd -> FileAck(savedPath) -> 完成
+发起方: FileBegin(name, totalSize[, reqId]) -> FileChunk* -> FileEnd
+接收方: FileBegin -> FileChunk* -> FileEnd -> FileAck(savedPath[, reqId]) -> 完成
 ```
 
 * 发起方等收到 `FileAck` 后（C#：`LinkSession.FileTransferAcked`；
   平板：`Listener.onFileSent`）认为传输成功，拿到对方保存的路径 `savedPath`。
 * 接收方收到 `FileEnd` 后把收到的数据写到**临时文件**（C#：`LinkSession` 边收边写
-  `%TEMP%\screenlink-recv-*.part`；平板：直接写 `getExternalFilesDir(null)/<name>`），
-  再把它移到最终位置 / 关流，然后回 `FileAck(savedPath)` 完成握手。
+  `%TEMP%\screenlink-recv-*.part`；平板：写 `getExternalFilesDir(null)/.recv-*.part`），
+  再把它移到最终位置 / 改名，然后回 `FileAck(savedPath)` 完成握手。
 * **不要用内存缓冲整文件**：平板发个 1GB 视频，攒进 `MemoryStream` 就是 1GB 常驻，
   x86 进程直接 OOM。两端的接收路径都必须是流式的。
-* 目标文件已存在时 Windows 端自动改名 `<名> (1).<扩展名>`，不覆盖用户已有文件。
+* 目标文件已存在时两端都自动改名 `<名> (1).<扩展名>`，不覆盖用户已有文件。
+* ⚠️ **收到 `FileBegin` 一定意味着「对端是发起方」**。
+  早先 C# 端用「我是不是发起方」的标志来判断方向，而那个标志从不复位 ——
+  于是「电脑发过一次文件之后，平板再发过来的文件会被静默丢弃」
+  （不建临时文件 → 不触发事件 → 文件没了，日志里也看不出异常）。
+  现在收到 `FileBegin` 一律按接收方处理，`MfTest.exe ftloop` 有回归用例守着这条。
+* ⚠️ **同一时刻只允许一个文件传输**。协议没有传输 id，两个方向的传输一旦交叉，
+  两边的 `FileChunk` 会互相串到对方的文件里 —— 两个坏文件，而且双方都以为成功了。
+  两端都在发起前检查「有没有传输在进行」。
+
+### 浏览平板上的文件（PC 主动发起）
+
+```
+PC -> 平板: FileListReq(reqId, relPath)
+平板 -> PC: FileListResp(reqId, relPath, roots[], entries[])
+PC -> 平板: FileGetReq(reqId, relPath)
+平板 -> PC: FileBegin(name, size, reqId) -> FileChunk* -> FileEnd
+PC -> 平板: FileAck(savedPath, reqId)
+```
+
+* `relPath` 是**相对路径**（用 `/` 分隔，`""` 表示根），
+  第一段是「根」的 id：
+  * `recv` —— App 自己的接收目录（`getExternalFilesDir(null)`），普通 `File` 就能读；
+  * `saf` —— 用户在平板「手机上的」页签里选的文件夹（SAF 树），
+    覆盖相册 / 下载 / U 盘等任意位置。
+
+  ⚠️ **不要传绝对路径**（`/storage/emulated/0/...`）：Android 11+ 上也读不到，
+  而且 PC 端不该依赖平板的存储布局（换台机器路径就变了）。
+  平板自己把相对路径映射成真实的 SAF document id。
+* 相对路径里任何一段是 `..` / 含斜杠 / 空段 → **整条路径拒掉**
+  （否则 PC 端传 `recv/../../../data/data/...` 就能爬出 App 目录）。
+  这是**跨端输入**，必须当不可信处理。
+* `FileListResp` payload：
+  `reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8` +
+  `rootCount:u8` + `{ rootIdLen:u16, rootId:utf8, rootNameLen:u16, rootName:utf8 }*` +
+  `count:u32` + `{ nameLen:u16, name:utf8, size:u32, flags:u8, mtime:u64 }*`
+  （`flags` bit0 = 是目录；`rootCount` 只在列根时有内容）。
+* 下载走的是**已有的** `FileBegin/Chunk/End`，只是 `FileBegin` 里带上了 reqId ——
+  不需要新的传输类型。
 
 ### 触发方式
 
 * **PC → 平板**：Windows 托盘图标右键 →「文件传递…」打开独立窗口
   （`FileTransferWindow`）——选文件 / 拖拽进队列 → 点「发送到平板」。
   界面进程**不持有链路**（服务模式下链路在代理进程里，且两者可能在不同会话），
-  所以走 `%ProgramData%\ScreenLink\` 下的两个 JSON 文件：
+  所以走 `%ProgramData%\ScreenLink\` 下的文件：
   * `file-send-request.json`（界面写、代理读）：`{ id, paths[] }`，一次性取走即删；
   * `file-transfer.json`（代理写、界面每 500ms 读）：当前进度 + 最近 100 条传输记录。
   代理用 `FileTransferReporter` 写这个文件（进度按 200ms 节流，先写 `.tmp` 再改名，
@@ -269,6 +328,26 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
   或 `sendFileToWindows`（Begin → Chunk → End → 等 Ack），**边读边发**不整文件进内存，
   且用 `sendFrameBlocking` —— 普通 `sendFrame` 队列满会丢帧，对视频只是闪一下，
   对文件就是坏文件。
+* **PC 浏览平板文件**：同一个「文件传递」窗口里的「平板上的文件」区域。
+  界面写 `%ProgramData%\ScreenLink\file-browse-request-<id>.json`，
+  代理取走后发协议消息，再把结果写回 `file-browse-result-<id>.json`，界面轮询读。
+  * **每个请求一个文件**（不是共用一个）：用户可能连点两个文件，
+    共用一个文件会互相覆盖；代理处理请求要时间（列目录 1~2 秒、下载几十 MB 更久），
+    这期间界面可能又发了新请求 —— 共用一个文件的话新请求会被旧的清掉。
+  * 结果里的 `ErrorCode` 是**机器可读的**（`not_connected` / `timeout` / `io_error`），
+    界面据此选本地化文案，不去依赖 `Error` 的措辞。
+
+### 发送前先确认链路
+
+界面点「发送」和代理真正发送**都要确认链路已连接**：
+
+* 界面看代理写的健康文件（`agent-health.txt`）里的 `LinkConnected`；
+* 代理在 `SendFilesAsync` 里再确认一次（`LinkSessionRunner.IsLinkConnected`）。
+
+两边隔了最多 1 秒（代理轮询周期），平板可能刚好在这一秒掉线 ——
+不确认的话就是「把文件发给空气」：文件被标记成已发，平板其实什么都没收到。
+`LinkConnected` 字段是为此专门加的（光看 `Transport` 不行 ——
+代理在等设备接入时常驻着，那时 `Transport` 也是空串）。
 
 ## 触摸回传的双向控制
 

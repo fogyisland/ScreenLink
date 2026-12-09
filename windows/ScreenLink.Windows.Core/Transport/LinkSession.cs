@@ -93,19 +93,31 @@ public sealed class LinkSession : IAsyncDisposable
     public event Action<string, long>? FileTransferStarted;
 
     /// <summary>
-    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**。
+    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**、reqId。
     ///
     /// ⚠️ 传的是磁盘上的临时文件**路径**，不是 byte[] —— 平板发个 1GB 视频，
     ///    整文件塞进内存会直接吃掉 1GB（x86 进程直接就 OOM 了）。
     /// 调用方负责把临时文件移到最终位置（同卷是 rename，跨卷是复制），
     /// 处理完要删掉临时文件；落盘后再回 <see cref="SendFileAckAsync"/>。
+    ///
+    /// <c>reqId</c> 为空 = 用户自己在平板上点的发送；
+    /// 非空 = 我们在 <see cref="RequestRemoteFileAsync"/> 里请求的下载
+    /// （那种情况不会走这个事件，见那里的注释）。
     /// </summary>
-    public event Action<string, long, string>? FileTransferReceived;
+    public event Action<string, long, string, string>? FileTransferReceived;
 
     /// <summary>
     /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
+    ///
+    /// 第二个参数是这轮传输的 reqId（我们用 <see cref="SendFileBeginAsync"/> 带出去的）。
     /// </summary>
-    public event Action<string>? FileTransferAcked;
+    public event Action<string, string>? FileTransferAcked;
+
+    /// <summary>
+    /// 收到平板的目录列表（回复 <see cref="RequestRemoteListAsync"/>）。
+    /// 参数：reqId、列的是哪个相对路径、可浏览的根（只有列根时非空）、条目。
+    /// </summary>
+    public event Action<string, string, List<FileRoot>, List<FileEntry>>? RemoteListReceived;
 
     /// <summary>最近一次测到的链路往返延迟（毫秒）。-1 = 还没测过。</summary>
     public double RttMs { get; private set; } = -1;
@@ -118,6 +130,9 @@ public sealed class LinkSession : IAsyncDisposable
     private bool _fileTransferLocalInitiated;
     private string _fileTransferName = "";
     private long _fileTransferSize;
+
+    /// <summary>当前这轮文件传输的请求 id（空 = 用户手动发起）。</summary>
+    private string _fileTransferReqId = "";
 
     /// <summary>
     /// 接收文件时的临时落盘文件（流式写入，不在内存里攒）。
@@ -457,41 +472,55 @@ public sealed class LinkSession : IAsyncDisposable
             // ------------------------------------------------------------------
 
             case MessageType.FileBegin:
-                if (ProtocolCodec.TryParseFileBegin(payload, out string fileName, out uint totalSize))
+                if (ProtocolCodec.TryParseFileBegin(payload, out string fileName, out uint totalSize,
+                                                    out string incomingReqId))
                 {
+                    // ⚠️⚠️ 收到 FileBegin = **对端是发起方，我们一定是接收方**。
+                    //
+                    // 以前这里是 `if (_fileTransferLocalInitiated)` —— 靠"我们是不是发起方"
+                    // 的标志来判断方向。但那个标志只在发送时置 true、**从来没有复位过**，
+                    // 于是"电脑发过一次文件之后，平板再发过来的文件会被静默丢掉**：
+                    //   FileBegin → 以为还是自己在发 → 不建临时文件
+                    //   FileChunk → 条件不满足，丢弃
+                    //   FileEnd   → 条件不满足，什么都不做
+                    // 文件就这么没了，日志里也看不出异常（2026-12-09 发现）。
+                    //
+                    // 协议上"谁先发 Begin 谁是发起方"是确定的，没有歧义。
+                    if (_fileTransferLocalInitiated)
+                    {
+                        // 我们正在发一个文件，对端同时也开始发了 —— 协议不支持并发传输，
+                        // 以对端这次为准（我们的发送状态作废），至少别把对面的文件弄丢。
+                        Trace("[链路] 对端开始传文件（与我们正在发的文件重叠，以对端为准）");
+                        _fileTransferLocalInitiated = false;
+                    }
+                    _fileTransferActive = false;   // 上一轮（如果有）作废
+
                     _fileTransferName = fileName;
                     _fileTransferSize = totalSize;
                     _fileTransferBytesReceived = 0;
+                    _fileTransferReqId = incomingReqId;
 
-                    if (_fileTransferLocalInitiated)
+                    // 接收方：开一个临时文件流式写（不在内存里攒）
+                    DiscardReceiveTemp();
+                    try
                     {
-                        // 我们是发起方：开始等待对端的 FileEnd -> FileAck
-                        Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
+                        _fileTransferTempPath = Path.Combine(
+                            Path.GetTempPath(),
+                            $"screenlink-recv-{Guid.NewGuid():N}.part");
+                        _fileTransferTemp = new FileStream(
+                            _fileTransferTempPath, FileMode.CreateNew, FileAccess.Write,
+                            FileShare.None, 4096, FileOptions.SequentialScan);
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        // 我们是接收方：开一个临时文件流式写（不在内存里攒）
-                        DiscardReceiveTemp();
-                        try
-                        {
-                            _fileTransferTempPath = Path.Combine(
-                                Path.GetTempPath(),
-                                $"screenlink-recv-{Guid.NewGuid():N}.part");
-                            _fileTransferTemp = new FileStream(
-                                _fileTransferTempPath, FileMode.CreateNew, FileAccess.Write,
-                                FileShare.None, 4096, FileOptions.SequentialScan);
-                        }
-                        catch (Exception ex)
-                        {
-                            Trace($"[链路] 创建接收临时文件失败: {ex.Message}");
-                            _fileTransferTemp = null;
-                            _fileTransferTempPath = "";
-                        }
+                        Trace($"[链路] 创建接收临时文件失败: {ex.Message}");
+                        _fileTransferTemp = null;
+                        _fileTransferTempPath = "";
+                    }
 
-                        _fileTransferActive = true;
-                        FileTransferStarted?.Invoke(fileName, totalSize);
-                        Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
-                    }
+                    _fileTransferActive = true;
+                    FileTransferStarted?.Invoke(fileName, totalSize);
+                    Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
                 }
                 break;
 
@@ -527,12 +556,14 @@ public sealed class LinkSession : IAsyncDisposable
                     long size = _fileTransferSize;
                     long received = _fileTransferBytesReceived;
                     string tempPath = _fileTransferTempPath;
+                    string reqId = _fileTransferReqId;
 
                     var fs = _fileTransferTemp;
                     _fileTransferTemp = null;
                     _fileTransferTempPath = "";
                     _fileTransferBytesReceived = 0;
                     _fileTransferActive = false;
+                    _fileTransferReqId = "";
 
                     if (fs is not null)
                     {
@@ -542,7 +573,7 @@ public sealed class LinkSession : IAsyncDisposable
                     if (tempPath.Length > 0)
                     {
                         Trace($"[链路] 文件接收完成: {name}（{received} 字节）");
-                        FileTransferReceived?.Invoke(name, received > 0 ? received : size, tempPath);
+                        FileTransferReceived?.Invoke(name, received > 0 ? received : size, tempPath, reqId);
                     }
                     else
                     {
@@ -555,11 +586,27 @@ public sealed class LinkSession : IAsyncDisposable
                 if (_fileTransferLocalInitiated && _fileTransferActive)
                 {
                     // 发起方收到了对端的 FileAck -> 传输完成
-                    if (ProtocolCodec.TryParseFileAck(payload, out string savedPath))
+                    if (ProtocolCodec.TryParseFileAck(payload, out string savedPath, out string ackReqId))
                     {
                         _fileTransferActive = false;
-                        FileTransferAcked?.Invoke(savedPath);
+                        // 复位发起方标志 —— 不复位的话，下一次收到对端的 FileBegin
+                        // 会被误判成"我们还在发"，对面的文件就被静默丢掉了。
+                        _fileTransferLocalInitiated = false;
+                        FileTransferAcked?.Invoke(savedPath, ackReqId);
                     }
+                }
+                break;
+
+            // ------------------------------------------------------------------
+            // 平板文件浏览
+            // ------------------------------------------------------------------
+
+            case MessageType.FileListResp:
+                if (ProtocolCodec.TryParseFileListResp(payload, out string listReqId, out string listPath,
+                                                       out List<FileRoot> listRoots, out List<FileEntry> listEntries))
+                {
+                    Trace($"[链路] 平板目录 {listPath}: {listEntries.Count} 项");
+                    RemoteListReceived?.Invoke(listReqId, listPath, listRoots, listEntries);
                 }
                 break;
         }
@@ -628,17 +675,27 @@ public sealed class LinkSession : IAsyncDisposable
     /// <summary>
     /// 开始一次文件传输：通知接收方「我要发一个文件」。
     /// 之后逐块调 <see cref="SendFileChunkAsync"/>，最后调 <see cref="SendFileEndAsync"/>。
+    ///
+    /// <paramref name="reqId"/> 只在「这是我们请求别人发的」时用（见
+    /// <see cref="RequestRemoteFileAsync"/>），用户手动发送留空。
     /// </summary>
     public Task SendFileBeginAsync(string fileName, long fileSize, CancellationToken ct = default)
+        => SendFileBeginAsync(fileName, fileSize, "", ct);
+
+    /// <summary>带 reqId 的 <see cref="SendFileBeginAsync(string, long, CancellationToken)"/>。</summary>
+    public Task SendFileBeginAsync(string fileName, long fileSize, string reqId,
+                                   CancellationToken ct = default)
     {
         _fileTransferLocalInitiated = true;
         _fileTransferActive = true;
         _fileTransferName = fileName;
         _fileTransferSize = fileSize;
+        _fileTransferReqId = reqId ?? "";
         _fileTransferBytesReceived = 0;
         // 我们变成发起方了，之前残留的接收临时文件作废
         DiscardReceiveTemp();
-        return SendMessageAsync(MessageType.FileBegin, ProtocolCodec.BuildFileBegin(fileName, (uint)fileSize), ct);
+        return SendMessageAsync(MessageType.FileBegin,
+                                ProtocolCodec.BuildFileBegin(fileName, (uint)fileSize, reqId), ct);
     }
 
     /// <summary>发送一个文件数据块（payload = 原始字节）。</summary>
@@ -657,9 +714,40 @@ public sealed class LinkSession : IAsyncDisposable
     ///
     /// 只在**我们是接收方**收到对端的 FileEnd 之后由调用方（UI/服务层）用来回复；
     /// 发起方收到这条消息后通过 <see cref="FileTransferAcked"/> 事件拿到 savedPath。
+    ///
+    /// <paramref name="reqId"/> 要原样带回对端 FileBegin 里的那个（对端用它配对）。
     /// </summary>
     public Task SendFileAckAsync(string savedPath, CancellationToken ct = default)
-        => SendMessageAsync(MessageType.FileAck, ProtocolCodec.BuildFileAck(savedPath), ct);
+        => SendFileAckAsync(savedPath, "", ct);
+
+    /// <summary>带 reqId 的 <see cref="SendFileAckAsync(string, CancellationToken)"/>。</summary>
+    public Task SendFileAckAsync(string savedPath, string reqId, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileAck, ProtocolCodec.BuildFileAck(savedPath, reqId), ct);
+
+    // ------------------------------------------------------------------
+    // 平板文件浏览（我们要看平板上有哪些文件）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 请平板列一个目录（<paramref name="relPath"/> 为空 = 列可浏览的根）。
+    ///
+    /// 结果通过 <see cref="RemoteListReceived"/> 回来。
+    /// </summary>
+    public Task RequestRemoteListAsync(string reqId, string relPath, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileListReq,
+                            ProtocolCodec.BuildFileBrowseRequest(reqId, relPath), ct);
+
+    /// <summary>
+    /// 请平板把某个文件发给我（平板会用 FileBegin/Chunk/End 回传）。
+    ///
+    /// ⚠️ 平板回传时会在 FileBegin 里带回同一个 <paramref name="reqId"/>，
+    ///    所以结果走的是 <see cref="FileTransferReceived"/>（它的 reqId 非空）；
+    ///    调用方靠 reqId 区分「用户主动下载」和「平板主动发来的文件」，
+    ///    两者落盘位置 / 界面提示可以不同。
+    /// </summary>
+    public Task RequestRemoteFileAsync(string reqId, string relPath, CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileGetReq,
+                            ProtocolCodec.BuildFileBrowseRequest(reqId, relPath), ct);
 
     /// <summary>
     /// 当前文件传输是否在进行（发起方等待对端确认 / 接收方等待数据）。
@@ -703,6 +791,11 @@ public sealed class LinkSession : IAsyncDisposable
 
         // 传到一半断线：临时文件作废（否则 %TEMP% 里会积一堆 .part）
         DiscardReceiveTemp();
+
+        // 传输状态也一并复位（重连后不能还留着上一条连接的"我在发起"标志）
+        _fileTransferActive = false;
+        _fileTransferLocalInitiated = false;
+        _fileTransferReqId = "";
 
         try { _stream?.Dispose(); } catch { }
         try { _client?.Dispose(); } catch { }

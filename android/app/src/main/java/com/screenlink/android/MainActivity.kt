@@ -898,6 +898,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     private fun shouldLetUiHandleKeys(): Boolean {
         if (::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE) return true
+        // 文件面板打开时也一样：用户是在选文件，不是在操作远程桌面
+        if (::filesPanel.isInitialized && filesPanel.visibility == View.VISIBLE) return true
 
         val focused = currentFocus ?: return false
         return focused is EditText && focused.id != R.id.hiddenInput
@@ -2128,6 +2130,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         when {
             ::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE -> {
                 settingsPanel.visibility = View.GONE
+            }
+            // 文件面板也是浮层：返回键先关它，别直接退出 App
+            ::filesPanel.isInitialized && filesPanel.visibility == View.VISIBLE -> {
+                filesPanel.visibility = View.GONE
             }
             fullscreen -> setFullscreen(false)
             else -> {

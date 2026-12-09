@@ -3,7 +3,7 @@
 
   "Files_Title": "文件传递",
   "Files_Header": "文件传递",
-  "Files_Subtitle": "把电脑上的文件发到平板，平板上的文件也会出现在下面。选好文件点「发送」即可，不用先连上。",
+  "Files_Subtitle": "把电脑上的文件发到平板；下面的「平板上的文件」可以直接浏览和下载。需要先连上平板。",
 
   "Files_Queue_Title": "待发送",
   "Files_Queue_Count": "共 {0} 个文件",
@@ -25,5 +25,20 @@
   "Files_History_Title": "最近传输",
   "Files_History_Empty": "还没有传输记录。",
   "Files_History_Out": "发到平板",
-  "Files_History_In": "发到电脑"
+  "Files_History_In": "发到电脑",
+
+  "Files_Tablet_Title": "平板上的文件",
+  "Files_Tablet_Hint": "点文件夹进入，点文件下载到电脑（存到接收目录）。",
+  "Files_Tablet_Up": "上一级",
+  "Files_Tablet_Refresh": "刷新",
+  "Files_Tablet_Root": "根目录",
+  "Files_Tablet_Empty": "这个文件夹是空的。",
+  "Files_Tablet_Downloading": "正在下载 {0}…",
+  "Files_Tablet_Downloaded": "已下载到 {0}",
+  "Files_Tablet_NotConnected": "还没连上平板。连上之后再试（顶部状态可以看当前连接）。",
+  "Files_Tablet_Timeout": "平板没有响应（超时）。",
+  "Files_Tablet_Error": "读不到平板上的文件。",
+  "Files_Link_Connected": "已连接：{0}",
+  "Files_Link_ConnectedAnon": "已连接平板",
+  "Files_Link_Disconnected": "未连接平板"
 }

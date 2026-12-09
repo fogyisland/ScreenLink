@@ -43,13 +43,13 @@ internal static class FileTransferLoopbackTest
         sender.Log += m => Console.WriteLine("[sender] " + m);
         receiver.Log += m => Console.WriteLine("[recv]   " + m);
 
-        receiver.FileTransferReceived += (name, size, tempPath) =>
+        receiver.FileTransferReceived += (name, size, tempPath, reqId) =>
         {
             tempReceived = tempPath;
             receivedSize = size;
             done.TrySetResult(name);
         };
-        sender.FileTransferAcked += path => acked.TrySetResult(path);
+        sender.FileTransferAcked += (path, reqId) => acked.TrySetResult(path);
 
         // 接收方拨号，发送方接上这条已建立的连接（和真实的两种连接方向等价）
         var connectTask = receiver.ConnectAsync(System.Net.IPAddress.Loopback, port);
@@ -97,6 +97,41 @@ internal static class FileTransferLoopbackTest
             Console.WriteLine($"[FAIL] 临时文件没被移走: {tempReceived}");
             rc = 1;
         }
+
+        // ================================================================
+        // 回归测试：**先发后收**（PC 发过一次之后，平板再发过来）
+        //
+        // ⚠️ 以前 `_fileTransferLocalInitiated` 只置 true 从不复位，
+        //    于是 PC 发完一个文件后，平板再发来的文件会被**静默丢弃**
+        //    （不建临时文件 → 不触发事件 → 文件没了，日志里也看不出异常）。
+        //    这个用例就是守这条的。
+        //
+        //    注意方向：这一轮里 receiver 是发起方，所以**收文件的是 sender**
+        //    —— 也就是那个"先发过一次"的那一端，正是出问题的那一端。
+        // ================================================================
+        Console.WriteLine("\n=== 回归：PC 发过一次之后，平板再发过来 ===");
+        var backReceived = new TaskCompletionSource<(string Name, string TempPath)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        sender.FileTransferReceived += (name, size, tempPath, reqId) =>
+            backReceived.TrySetResult((name, tempPath));
+
+        // 现在反过来：receiver 当发起方，发给 sender
+        await SendFileChunkedAsync(receiver, srcPath);
+
+        var back = await backReceived.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Console.WriteLine($"  收到平板发来的文件: {back.Name}");
+        long backSize = 0;
+        try { backSize = new FileInfo(back.TempPath).Length; } catch { }
+        if (backSize != total)
+        {
+            Console.WriteLine($"[FAIL] 反向传输的文件大小不对: 期望 {total}，实际 {backSize}");
+            rc = 1;
+        }
+        else
+        {
+            Console.WriteLine("[OK] 反向传输的文件收到了");
+        }
+        try { File.Delete(back.TempPath); } catch { }
 
         try { File.Delete(srcPath); } catch { }
         try { File.Delete(finalPath); } catch { }

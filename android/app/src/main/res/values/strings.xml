@@ -181,6 +181,8 @@
     <string name="files_saf_hint">选一个文件夹，浏览里面的文件</string>
     <string name="files_pick_folder">选择文件夹…</string>
     <string name="files_dir_root">选定的文件夹</string>
+    <string name="files_root_recv">接收目录</string>
+    <string name="files_root_saf">手机上的文件夹</string>
 
     <!-- ================= 远程登录对话框 ================= -->
     <string name="logon_title">远程登录 Windows</string>

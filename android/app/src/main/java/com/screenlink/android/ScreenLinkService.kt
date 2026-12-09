@@ -26,9 +26,16 @@ import com.screenlink.android.protocol.SessionEntry
 import com.screenlink.android.protocol.DisplayEntry
 import com.screenlink.android.protocol.buildFileAck
 import com.screenlink.android.protocol.buildFileBegin
+import com.screenlink.android.protocol.buildFileListResp
 import com.screenlink.android.protocol.buildFrame
 import com.screenlink.android.protocol.buildKeyEvent
 import com.screenlink.android.protocol.buildSelectDisplay
+import com.screenlink.android.protocol.buildBrowseRequest
+import com.screenlink.android.protocol.parseBrowseRequest
+import com.screenlink.android.protocol.parseFileAck
+import com.screenlink.android.protocol.parseFileBegin
+import com.screenlink.android.protocol.BrowseRoot
+import com.screenlink.android.protocol.BrowseEntry
 import com.screenlink.android.protocol.buildRemoteLogonPayload
 import com.screenlink.android.protocol.parseDisplayList
 import com.screenlink.android.protocol.parsePingId
@@ -253,6 +260,10 @@ class ScreenLinkService : Service() {
 
     @Volatile
     private var receivingFilePath: String? = null
+
+    /** 正在接收的这轮传输的 reqId（PC 端请求下载时非空，用于回 FileAck 配对）。 */
+    @Volatile
+    private var receivingReqId: String = ""
 
     private val fileTransferLock = Any()
 
@@ -635,24 +646,45 @@ class ScreenLinkService : Service() {
     }
 
     /**
-     * Begin -> 若干 Chunk -> End 的真正发送流程（两个入口共用）。
+     * Begin -> 若干 Chunk -> End 的真正发送流程（三个入口共用）。
      *
      * ⚠️ **边读边发**，不把整个文件读进内存 —— 平板传个 1GB 视频，
      *    整读会直接 OOM（之前 FileTransferCrossLangTest 时代只有小文件的场景）。
      * ⚠️ 用 [LinkSession.sendFrameBlocking]：普通 sendFrame 队列满了会丢帧，
      *    那对视频只是闪一下，对文件就是坏文件。
+     *
+     * @param reqId 非空 = 这是 PC 端请求的下载（见 FILE_GET_REQ），
+     *              回带在 FileBegin 里让 PC 端配对；用户手动发文件时为空。
      */
     private fun streamToWindows(
         s: LinkSession,
         name: String,
         input: java.io.InputStream,
-        totalBytes: Long
+        totalBytes: Long,
+        reqId: String = ""
     ): Boolean {
-        fileTransferActive = true
-        pendingSentFileName = name
+        // ⚠️ 同一时刻只允许一个文件传输。
+        //
+        // 协议没有"传输 id"，两个方向的传输一旦交叉，两边的 Chunk 会互相串到
+        // 对方的文件里 —— 结果就是两个坏文件，而且双方都以为成功了。
+        // 所以这里直接拒绝并发（用户可以等一下再发）。
+        synchronized(fileTransferLock) {
+            if (fileTransferActive) {
+                Log.w(TAG, "已有文件传输在进行中，拒绝并发发送: $name")
+                try { input.close() } catch (ignored: Exception) { }
+                return false
+            }
+            fileTransferActive = true
+        }
+        // 只有「用户自己点的发送」才在这里登记名字（收到 Ack 时界面要提示"已发送"）。
+        // PC 端请求的下载不用提示，也不该顶掉用户正在发的那个名字。
+        if (reqId.isEmpty()) pendingSentFileName = name
         try {
             // totalBytes < 0 表示未知；协议里 0 = 未知（对端只按 FileEnd 收尾）
-            s.sendFrameBlocking(MsgType.FILE_BEGIN, buildFileBegin(name, if (totalBytes > 0) totalBytes else 0L))
+            s.sendFrameBlocking(
+                MsgType.FILE_BEGIN,
+                buildFileBegin(name, if (totalBytes > 0) totalBytes else 0L, reqId)
+            )
 
             var sent = 0L
             input.use { stream ->
@@ -678,7 +710,7 @@ class ScreenLinkService : Service() {
             // 等 Windows 的 FileAck。对方一直不回（链路断了 / 旧版本不认这条消息）
             // 就别把 fileTransferActive 永远卡在 true —— 那样文件面板再也发不出东西。
             mainHandler.postDelayed({
-                if (fileTransferActive && pendingSentFileName == name) {
+                if (reqId.isEmpty() && fileTransferActive && pendingSentFileName == name) {
                     Log.w(TAG, "等 FileAck 超时，复位传输状态: $name")
                     fileTransferActive = false
                     pendingSentFileName = null
@@ -1174,10 +1206,10 @@ class ScreenLinkService : Service() {
                         //
                         // ⚠️ 不直接写最终文件名：中途断线会在接收目录里留下半截文件，
                         //    用户看到的是一个打不开的坏文件。收完再 rename，原子且干净。
-                        val r = PayloadReader(frame.payload)
-                        val nameLen = r.u16()
-                        val fileName = r.utf8(nameLen)
-                        val totalSize = r.u32()
+                        val begin = parseFileBegin(frame.payload)
+                        val fileName = begin?.name ?: ""
+                        val totalSize = begin?.totalSize ?: 0L
+                        val reqId = begin?.reqId ?: ""
                         synchronized(fileTransferLock) {
                             // 上一条没收完的（异常断开）先关掉
                             try { receivingFileOutput?.close() } catch (ignored: Exception) { }
@@ -1185,6 +1217,7 @@ class ScreenLinkService : Service() {
                             receivingFileName = fileName
                             receivingFileSize = totalSize
                             receivingFileBytes = 0
+                            receivingReqId = reqId
                             val dir = getExternalFilesDir(null)
                             if (dir == null) {
                                 Log.w(TAG, "没有可用接收目录，拒绝接收文件")
@@ -1227,11 +1260,13 @@ class ScreenLinkService : Service() {
                         val partPath = synchronized(fileTransferLock) { receivingFilePath }
                         val name = synchronized(fileTransferLock) { receivingFileName }
                         val size = synchronized(fileTransferLock) { receivingFileBytes }
+                        val reqId = synchronized(fileTransferLock) { receivingReqId }
                         synchronized(fileTransferLock) {
                             receivingFileOutput = null
                             receivingFileName = null
                             receivingFilePath = null
                             receivingFileBytes = 0
+                            receivingReqId = ""
                         }
                         if (out != null && partPath != null && name != null) {
                             try { out.flush(); out.close() } catch (e: Exception) { Log.w(TAG, "关接收文件输出流失败", e) }
@@ -1257,7 +1292,8 @@ class ScreenLinkService : Service() {
                             }
 
                             // 回 FileAck：告诉 Windows 端「我已经把文件写到这个路径了」
-                            s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath))
+                            // reqId 原样带回去（PC 端靠它配对「这个文件是我请求的」）
+                            s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath, reqId))
                             fileTransferActive = false
                             Log.i(TAG, "文件已保存到本地: $savedPath（${size} 字节）")
                             mainHandler.post { listener?.onFileReceived(name, size, savedPath) }
@@ -1266,15 +1302,53 @@ class ScreenLinkService : Service() {
 
                     MsgType.FILE_ACK -> {
                         // 我们是发起方（平板 -> PC）：Windows 确认收到并保存了
-                        val r = PayloadReader(frame.payload)
-                        val pathLen = r.u16()
-                        val savedPath = r.utf8(pathLen)
+                        val ack = parseFileAck(frame.payload)
+                        val savedPath = ack?.savedPath ?: ""
                         Log.i(TAG, "Windows 已保存文件: $savedPath")
                         mainHandler.post {
                             pendingSentFileName?.let { n -> listener?.onFileSent(n, savedPath) }
                             pendingSentFileName = null
                         }
                         fileTransferActive = false
+                    }
+
+                    MsgType.FILE_LIST_REQ -> {
+                        // PC 端要看平板上的文件：列目录。SAF 查询可能很慢，
+                        // 放到后台线程做完再回（别把接收循环卡住 —— 视频流还在往里灌）。
+                        val req = parseBrowseRequest(frame.payload)
+                        if (req != null) {
+                            val s2 = s
+                            Thread {
+                                val browser = FileBrowser(this)
+                                val roots = if (browser.splitPath(req.relPath)?.isEmpty() == true)
+                                    browser.roots() else emptyList()
+                                val entries = browser.list(req.relPath) ?: emptyList()
+                                val payloadOut = buildFileListResp(
+                                    req.reqId,
+                                    req.relPath,
+                                    roots.map { BrowseRoot(it.id, it.name) },
+                                    entries.map { BrowseEntry(it.name, it.size, it.isDir, it.mtime) }
+                                )
+                                s2.sendFrameBlocking(MsgType.FILE_LIST_RESP, payloadOut)
+                            }.apply { isDaemon = true }.start()
+                        }
+                    }
+
+                    MsgType.FILE_GET_REQ -> {
+                        // PC 端要下载某个文件：平板作为发起方回传，FileBegin 里带回 reqId。
+                        val req = parseBrowseRequest(frame.payload)
+                        if (req != null) {
+                            val s2 = s
+                            Thread {
+                                val opened = FileBrowser(this).open(req.relPath)
+                                if (opened == null) {
+                                    Log.w(TAG, "PC 请求的文件打不开: ${req.relPath}")
+                                } else {
+                                    streamToWindows(s2, opened.name, opened.stream,
+                                                    opened.size, req.reqId)
+                                }
+                            }.apply { isDaemon = true }.start()
+                        }
                     }
 
                     else -> {

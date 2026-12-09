@@ -50,8 +50,38 @@ public partial class FileTransferWindow : Window
         public bool Ok { get; init; } = true;
     }
 
+    /// <summary>平板目录里的一个条目。</summary>
+    public sealed class TabletEntry
+    {
+        /// <summary>相对路径（平板侧用它定位这个文件）。</summary>
+        public string RelPath { get; init; } = "";
+        public string Name { get; init; } = "";
+        public string Icon { get; init; } = "";
+        public bool IsDir { get; init; }
+        public long Size { get; init; }
+        public string SizeText => IsDir ? "" : FormatSize(Size);
+    }
+
     private readonly ObservableCollection<QueueItem> _queue = new();
     private readonly ObservableCollection<HistoryRow> _history = new();
+    private readonly ObservableCollection<TabletEntry> _tabletEntries = new();
+
+    /// <summary>
+    /// 平板上当前浏览的相对路径（"" = 根）。
+    ///
+    /// ⚠️ 只用相对路径 —— Windows 端不该知道平板的绝对路径
+    ///    （Android 11+ 上也读不到绝对路径）。
+    /// </summary>
+    private string _tabletPath = "";
+
+    /// <summary>当前请求的 id —— 用来判断回来的结果是不是自己这次问的。</summary>
+    private string _tabletReqId = "";
+
+    /// <summary>平板上可浏览的根（列根时拿到的）。</summary>
+    private readonly List<BrowseRootInfo> _tabletRoots = new();
+
+    /// <summary>上次下载的文件名（用来在界面上提示"正在下载"）。</summary>
+    private string _tabletDownloading = "";
 
     private DispatcherTimer? _timer;
 
@@ -64,6 +94,7 @@ public partial class FileTransferWindow : Window
 
         QueueList.ItemsSource = _queue;
         HistoryList.ItemsSource = _history;
+        TabletList.ItemsSource = _tabletEntries;
 
         _queue.CollectionChanged += (_, _) => UpdateQueueUi();
         UpdateQueueUi();
@@ -81,6 +112,9 @@ public partial class FileTransferWindow : Window
         {
             StartPolling();
             RefreshFromStatus();
+            RefreshLinkStatus();
+            // 一进来就列一次平板的根目录
+            RequestTabletList();
         };
     }
 
@@ -96,7 +130,183 @@ public partial class FileTransferWindow : Window
 
     private void StopPolling() => _timer?.Stop();
 
-    private void OnTick(object? sender, EventArgs e) => RefreshFromStatus();
+    private void OnTick(object? sender, EventArgs e)
+    {
+        RefreshFromStatus();
+        RefreshLinkStatus();
+        RefreshTabletResult();
+
+        // 每 30 秒清一次过期文件（代理被杀 / 窗口先关了 → 会留下孤儿文件）
+        long now = Environment.TickCount64;
+        if (now - _lastCleanupAt > 30_000)
+        {
+            _lastCleanupAt = now;
+            try { FileTransferChannel.CleanupBrowseFiles(TimeSpan.FromMinutes(5)); }
+            catch (Exception ex) { Debug.WriteLine("清理浏览临时文件失败: " + ex.Message); }
+        }
+    }
+
+    /// <summary>上次清理过期浏览文件的时间。</summary>
+    private long _lastCleanupAt = Environment.TickCount64;
+
+    // ---------------- 链路状态 ----------------
+
+    /// <summary>
+    /// 显示"当前有没有连上平板"。
+    ///
+    /// 数据来自代理写的健康文件（agent-health.txt）——
+    /// 界面进程不持有链路，只能这样看。
+    /// </summary>
+    private void RefreshLinkStatus()
+    {
+        var health = SessionCatalog.ReadHealth();
+        bool connected = health?.LinkConnected == true;
+
+        LinkDot.Fill = new System.Windows.Media.SolidColorBrush(
+            connected
+                ? System.Windows.Media.Color.FromRgb(0x4C, 0xC2, 0x7A)
+                : System.Windows.Media.Color.FromRgb(0x61, 0x68, 0x7A));
+
+        string name = health?.DeviceName ?? "";
+        LinkStatusText.Text = connected
+            ? (name.Length > 0 ? Loc.Get("Files_Link_Connected", name) : Loc.Get("Files_Link_ConnectedAnon"))
+            : Loc.Get("Files_Link_Disconnected");
+    }
+
+    // ---------------- 浏览平板文件 ----------------
+
+    /// <summary>列平板的当前目录。</summary>
+    private void RequestTabletList()
+    {
+        _tabletReqId = FileTransferChannel.RequestBrowseList(_tabletPath);
+        TabletEmpty.Text = Loc.Get("Files_Tablet_Hint");
+        TabletEmpty.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>读浏览结果（代理处理完会写同名文件，读完即删）。</summary>
+    private void RefreshTabletResult()
+    {
+        if (_tabletReqId.Length == 0) return;
+
+        var res = FileTransferChannel.ReadBrowseResult(_tabletReqId);
+        if (res is null) return;
+        FileTransferChannel.ClearBrowseResult(_tabletReqId);
+
+        if (res.Kind == "get")
+        {
+            if (res.ErrorCode.Length > 0)
+            {
+                TabletEmpty.Text = TabletErrorText(res.ErrorCode);
+                TabletEmpty.Visibility = Visibility.Visible;
+            }
+            else if (res.SavedPath.Length > 0)
+            {
+                TabletEmpty.Text = Loc.Get("Files_Tablet_Downloaded", res.SavedPath);
+                TabletEmpty.Visibility = Visibility.Visible;
+                _tabletReqId = "";
+            }
+            else if (_tabletDownloading.Length > 0)
+            {
+                // 还没落盘（代理正在搬）—— 保持"正在下载"的提示
+                TabletEmpty.Text = Loc.Get("Files_Tablet_Downloading", _tabletDownloading);
+                TabletEmpty.Visibility = Visibility.Visible;
+            }
+            _tabletDownloading = "";
+            return;
+        }
+
+        // 列目录
+        if (res.ErrorCode.Length > 0)
+        {
+            TabletEmpty.Text = TabletErrorText(res.ErrorCode);
+            TabletEmpty.Visibility = Visibility.Visible;
+            _tabletEntries.Clear();
+            _tabletReqId = "";
+            return;
+        }
+
+        _tabletRoots.Clear();
+        _tabletRoots.AddRange(res.Roots);
+
+        _tabletEntries.Clear();
+        foreach (var e in res.Entries)
+        {
+            _tabletEntries.Add(new TabletEntry
+            {
+                RelPath = JoinRel(_tabletPath, e.Name),
+                Name = e.Name,
+                Icon = e.IsDir ? "📁" : "📄",
+                IsDir = e.IsDir,
+                Size = e.Size,
+            });
+        }
+
+        TabletEmpty.Visibility = _tabletEntries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_tabletEntries.Count == 0) TabletEmpty.Text = Loc.Get("Files_Tablet_Empty");
+
+        UpdateTabletPathText();
+        _tabletReqId = "";
+    }
+
+    private string TabletErrorText(string code) => code switch
+    {
+        "not_connected" => Loc.Get("Files_Tablet_NotConnected"),
+        "timeout" => Loc.Get("Files_Tablet_Timeout"),
+        _ => Loc.Get("Files_Tablet_Error"),
+    };
+
+    private void UpdateTabletPathText()
+    {
+        // 相对路径的第一段是「根 id」（recv / saf），显示成根的名字更好看，
+        // 后面的段就是普通的目录名。
+        var segs = _tabletPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = new List<string>();
+
+        if (segs.Length > 0)
+        {
+            var root = _tabletRoots.FirstOrDefault(r => r.Id == segs[0]);
+            parts.Add(root?.Name ?? Loc.Get("Files_Tablet_Root"));
+            for (int i = 1; i < segs.Length; i++) parts.Add(segs[i]);
+        }
+        else
+        {
+            parts.Add(Loc.Get("Files_Tablet_Root"));
+        }
+
+        TabletPathText.Text = string.Join(" / ", parts);
+    }
+
+    private static string JoinRel(string parent, string name)
+        => parent.Length == 0 ? name : parent.TrimEnd('/') + "/" + name;
+
+    private void OnTabletUpClick(object sender, RoutedEventArgs e)
+    {
+        // 相对路径一层层往上退；到根了就停在根
+        int idx = _tabletPath.LastIndexOf('/');
+        _tabletPath = idx <= 0 ? "" : _tabletPath[..idx];
+        RequestTabletList();
+    }
+
+    private void OnTabletRefreshClick(object sender, RoutedEventArgs e) => RequestTabletList();
+
+    private void OnTabletItemClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is TabletEntry entry)
+        {
+            if (entry.IsDir)
+            {
+                _tabletPath = entry.RelPath;
+                RequestTabletList();
+            }
+            else
+            {
+                _tabletReqId = FileTransferChannel.RequestBrowseDownload(entry.RelPath);
+                _tabletDownloading = entry.Name;
+                TabletEmpty.Text = Loc.Get("Files_Tablet_Downloading", entry.Name);
+                TabletEmpty.Visibility = Visibility.Visible;
+            }
+        }
+    }
 
     /// <summary>读一次代理写的状态（进度 + 历史）。</summary>
     private void RefreshFromStatus()
@@ -258,9 +468,30 @@ public partial class FileTransferWindow : Window
 
     // ---------------- 发送 ----------------
 
+    /// <summary>
+    /// 发送前**先确认链路已连接**。
+    ///
+    /// 为什么必须先确认：请求是写进 %ProgramData% 交给后台代理的，
+    /// 代理每秒轮询一次 —— 平板没连上时它也会把文件"发"出去（发不出去），
+    /// 用户看到的只是进度条停在 0%，然后几秒后弹一句"发送失败"，
+    /// 完全不知道是"没连上"造成的。
+    /// 现在没连上就直接告诉用户，不让请求进队列。
+    /// </summary>
+    private bool EnsureLinkConnected()
+    {
+        var health = SessionCatalog.ReadHealth();
+        if (health?.LinkConnected == true) return true;
+
+        MessageBox.Show(this,
+            Loc.Get("Files_Tablet_NotConnected"),
+            Loc.Get("Files_Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+        return false;
+    }
+
     private void OnSendClick(object sender, RoutedEventArgs e)
     {
         if (_queue.Count == 0) return;
+        if (!EnsureLinkConnected()) return;
 
         var paths = _queue.Select(x => x.Path).ToList();
         try
@@ -314,6 +545,12 @@ public partial class FileTransferWindow : Window
             // 进度卡正在显示的话，文案也要换
             if (ProgressCard.Visibility == Visibility.Visible)
                 RefreshFromStatus();
+
+            // 浏览区：路径里的根名字、错误提示都是本地化的
+            UpdateTabletPathText();
+            RefreshLinkStatus();
+            if (_tabletEntries.Count == 0)
+                TabletEmpty.Text = Loc.Get("Files_Tablet_Empty");
         }
         catch (Exception ex)
         {

@@ -333,6 +333,22 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public string DeviceName { get; private set; } = "";
 
     /// <summary>
+    /// 链路是否真的已连上（TCP 握手完成）。
+    ///
+    /// 界面用它决定「能不能发文件 / 浏览平板」—— 光看 <see cref="ActiveTransport"/>
+    /// 不行：代理在等设备时常驻，那时 Transport 也是空串。
+    /// </summary>
+    public bool IsLinkConnected => _link.State == LinkState.Connected;
+
+    /// <summary>
+    /// 当前是否有文件传输在进行（我们在发，或者在收）。
+    ///
+    /// 协议没有"传输 id"，同一时刻只允许一个传输 —— 两个方向交叉的话，
+    /// Chunk 会互相串到对方的文件里，两边都变成坏文件。
+    /// </summary>
+    public bool FileTransferActive => _link.FileTransferActive;
+
+    /// <summary>
     /// 用 adb 查到的平板名字（连接之前就能显示）。
     /// </summary>
     public string AdbDeviceName { get; private set; } = "";
@@ -858,17 +874,26 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public event Action<string, long>? FileTransferStarted;
 
     /// <summary>
-    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**。
+    /// 文件传输：收到完整文件，参数是文件名、大小、**临时文件路径**、reqId。
     ///
     /// ⚠️ 传的是磁盘上的临时文件路径，不是 byte[]（大文件整进内存会 OOM）。
     /// 调用方把它移到最终位置、删掉临时文件，然后回 <see cref="SendFileAckAsync"/>。
+    ///
+    /// reqId 为空 = 平板主动发的；非空 = 我们请求的下载（见 <see cref="RequestRemoteFileAsync"/>）。
     /// </summary>
-    public event Action<string, long, string>? FileTransferReceived;
+    public event Action<string, long, string, string>? FileTransferReceived;
 
     /// <summary>
     /// 文件传输：我们发起的传输完成，对端确认把文件保存到了 [savedPath]。
+    /// 第二个参数是这轮传输的 reqId。
     /// </summary>
-    public event Action<string>? FileTransferAcked;
+    public event Action<string, string>? FileTransferAcked;
+
+    /// <summary>
+    /// 收到平板的目录列表（回复 <see cref="RequestRemoteListAsync"/>）。
+    /// 参数：reqId、相对路径、可浏览的根（只有列根时非空）、条目。
+    /// </summary>
+    public event Action<string, string, List<FileRoot>, List<FileEntry>>? RemoteListReceived;
 
     /// <summary>最近一次测到的链路往返延迟（毫秒，Ping/Pong）。</summary>
     public double LinkRttMs => _link.RttMs;
@@ -969,8 +994,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _link.CtrlAltDelReceived += OnCtrlAltDel;
         _link.RemoteLogonReceived += OnRemoteLogon;
         _link.FileTransferStarted += (name, size) => FileTransferStarted?.Invoke(name, size);
-        _link.FileTransferReceived += (name, size, data) => FileTransferReceived?.Invoke(name, size, data);
-        _link.FileTransferAcked += savedPath => FileTransferAcked?.Invoke(savedPath);
+        _link.FileTransferReceived += (name, size, data, reqId) => FileTransferReceived?.Invoke(name, size, data, reqId);
+        _link.FileTransferAcked += (savedPath, reqId) => FileTransferAcked?.Invoke(savedPath, reqId);
+        _link.RemoteListReceived += (reqId, relPath, roots, entries) =>
+            RemoteListReceived?.Invoke(reqId, relPath, roots, entries);
 
         // 桌面 attach 的结果变化时记一笔 ——
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
@@ -2018,6 +2045,22 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>对端确认收到文件已保存（回复 FileEnd 的回执）。</summary>
     public Task SendFileAckAsync(string savedPath, CancellationToken ct = default)
         => _link.SendFileAckAsync(savedPath, ct);
+
+    /// <summary>带 reqId 的 FileAck —— 对端用它配对请求。</summary>
+    public Task SendFileAckAsync(string savedPath, string reqId, CancellationToken ct = default)
+        => _link.SendFileAckAsync(savedPath, reqId, ct);
+
+    // ------------------------------------------------------------------
+    // 平板文件浏览（PC 端看平板上有哪些文件）
+    // ------------------------------------------------------------------
+
+    /// <summary>请平板列一个目录（<paramref name="relPath"/> 为空 = 列可浏览的根）。</summary>
+    public Task RequestRemoteListAsync(string reqId, string relPath, CancellationToken ct = default)
+        => _link.RequestRemoteListAsync(reqId, relPath, ct);
+
+    /// <summary>请平板把某个文件发过来（平板用 FileBegin/Chunk/End 回传，带同一个 reqId）。</summary>
+    public Task RequestRemoteFileAsync(string reqId, string relPath, CancellationToken ct = default)
+        => _link.RequestRemoteFileAsync(reqId, relPath, ct);
 
     /// <summary>
     /// 确保知道平板的原生分辨率。

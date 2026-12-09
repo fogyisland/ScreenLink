@@ -89,7 +89,11 @@ public enum MessageType : byte
     /// <summary>
     /// 文件传输：发起方开始传文件，接收方准备写入。
     ///
-    /// payload: nameLen:u16, name:utf8, totalSize:u32
+    /// payload: nameLen:u16, name:utf8, totalSize:u32, reqIdLen:u16, reqId:utf8
+    ///
+    /// reqId 是可选尾巴：走完老格式（没有 reqId）也照旧能解析，
+    /// 用来区分「用户自己点的发送」和「PC 端浏览时请求的下载」。
+    /// 老版本平板不发这一段，解析出来就是空串。
     /// </summary>
     FileBegin = 0x1F,
 
@@ -106,9 +110,58 @@ public enum MessageType : byte
 
     /// <summary>
     /// 文件传输：接收方确认已把文件落盘（回复 FileEnd）。
-    /// payload: savedPathLen:u16, savedPath:utf8
+    ///
+    /// payload: savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8]
+    ///
+    /// ⚠️ reqId 必须放在**尾部**，不能插在前面。
+    ///    老版本平板按 `savedPathLen:u16 + savedPath:utf8` 解析，
+    ///    reqId 一旦放前面，它会把 reqId 的长度当成路径长度 —— 解析出乱码路径。
+    ///    放尾部时老解析器读完路径就停，多出来的字节自然忽略，完全兼容。
     /// </summary>
     FileAck = 0x22,
+
+    // ------------------------------------------------------------------
+    // 平板文件浏览（PC -> 平板：列出目录、下载文件）
+    //
+    // PC 端「文件传递」窗口要能看平板上的文件，所以 PC 变成请求方：
+    //   Windows -> Android: FileListReq(路径) -> FileListResp(条目)
+    //   Windows -> Android: FileGetReq(路径)   -> 复用 FileBegin/Chunk/End 回传
+    //
+    // 路径一律是**相对路径**（相对平板的根：App 目录 + 已授权的 SAF 文件夹），
+    // 用 `/` 分隔，`""` 表示根。平板自己把相对路径映射成真实的 SAF document id，
+    // Windows 端不需要（也不应该）知道 /storage/emulated/0/... 这种绝对路径。
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Windows → Android：列一个目录。
+    ///
+    /// payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8
+    /// </summary>
+    FileListReq = 0x23,
+
+    /// <summary>
+    /// Android → Windows：目录列表结果。
+    ///
+    /// payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8,
+    ///          rootCount:u8, { rootIdLen:u16, rootId:utf8, rootNameLen:u16, rootName:utf8 }*,
+    ///          count:u32, { nameLen:u16, name:utf8, size:u32, flags:u8, mtime:u64 }*
+    ///   flags: bit0 = 是目录
+    ///
+    /// rootCount 只在 relPath 为空（列根）时有意义 —— PC 端用它展示
+    /// 「App 目录」「下载」等几个可浏览的根，让用户能选进哪个。
+    /// </summary>
+    FileListResp = 0x24,
+
+    /// <summary>
+    /// Windows → Android：请把某个文件发给我（平板作为发起方回传）。
+    ///
+    /// payload: reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8
+    ///
+    /// 平板收到后立刻用 FileBegin/FileChunk/FileEnd 回传该文件，
+    /// 并在 FileBegin 的 reqId 里带回同一个 id —— 这样 PC 端能对上
+    /// 「这个文件是我刚请求的」，不会和用户自己点的发送混在一起。
+    /// </summary>
+    FileGetReq = 0x25,
 }
 
 /// <summary>KeyEvent(0x1A) 的修饰键位。</summary>
@@ -578,30 +631,59 @@ public static class ProtocolCodec
 
     /// <summary>
     /// 构造 FileBegin 的 payload。
-    /// 格式：nameLen:u16, name:utf8, totalSize:u32
+    /// 格式：nameLen:u16, name:utf8, totalSize:u32, reqIdLen:u16, reqId:utf8
+    ///
+    /// <paramref name="reqId"/> 为空时**只写前三段**（老格式）——
+    /// 旧版平板只认这个长度，多写一段会让它按老布局解析出垃圾。
     /// </summary>
-    public static byte[] BuildFileBegin(string fileName, uint totalSize)
+    public static byte[] BuildFileBegin(string fileName, uint totalSize, string reqId = "")
     {
         byte[] name = Encoding.UTF8.GetBytes(fileName ?? "");
-        var payload = new byte[2 + name.Length + 4];
+        byte[] id = reqId is null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(reqId);
+        int extra = id.Length > 0 ? 2 + id.Length : 0;
+        var payload = new byte[2 + name.Length + 4 + extra];
         BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)name.Length);
         name.CopyTo(payload, 2);
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(2 + name.Length), totalSize);
+        if (id.Length > 0)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2 + name.Length + 4), (ushort)id.Length);
+            id.CopyTo(payload, 2 + name.Length + 4 + 2);
+        }
         return payload;
     }
 
     /// <summary>
-    /// 解析 FileBegin 的 payload：文件名 + 总大小。
+    /// 解析 FileBegin 的 payload：文件名 + 总大小（+ 可选的 reqId）。
+    ///
+    /// 没有 reqId 尾巴的老格式也认，<paramref name="reqId"/> 返回空串。
     /// </summary>
     public static bool TryParseFileBegin(ReadOnlySpan<byte> payload, out string fileName, out uint totalSize)
+        => TryParseFileBegin(payload, out fileName, out totalSize, out _);
+
+    /// <summary>同 <see cref="TryParseFileBegin(ReadOnlySpan{byte}, out string, out uint)"/>，额外带出 reqId。</summary>
+    public static bool TryParseFileBegin(ReadOnlySpan<byte> payload, out string fileName,
+                                         out uint totalSize, out string reqId)
     {
         fileName = "";
         totalSize = 0;
+        reqId = "";
         if (payload.Length < 2) return false;
         int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload);
         if (payload.Length < 2 + nameLen + 4) return false;
         fileName = Encoding.UTF8.GetString(payload.Slice(2, nameLen));
         totalSize = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(2 + nameLen));
+
+        // 可选尾巴：老发送方没有这一段
+        int tail = 2 + nameLen + 4;
+        if (payload.Length >= tail + 2)
+        {
+            int idLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(tail));
+            if (payload.Length >= tail + 2 + idLen)
+            {
+                reqId = Encoding.UTF8.GetString(payload.Slice(tail + 2, idLen));
+            }
+        }
         return true;
     }
 
@@ -609,29 +691,217 @@ public static class ProtocolCodec
     public static byte[] BuildFileEnd() => Array.Empty<byte>();
 
     /// <summary>
-    /// 构造 FileAck 的 payload：savedPathLen:u16, savedPath:utf8。
+    /// 构造 FileAck 的 payload：savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8]。
+    ///
+    /// <paramref name="reqId"/> 为空时只写老格式（路径），保持对旧版平板的兼容。
     /// </summary>
-    public static byte[] BuildFileAck(string savedPath)
+    public static byte[] BuildFileAck(string savedPath, string reqId = "")
     {
         byte[] path = Encoding.UTF8.GetBytes(savedPath ?? "");
-        var payload = new byte[2 + path.Length];
+        byte[] id = reqId is null ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(reqId);
+        int extra = id.Length > 0 ? 2 + id.Length : 0;
+        var payload = new byte[2 + path.Length + extra];
         BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)path.Length);
         path.CopyTo(payload, 2);
+        if (id.Length > 0)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2 + path.Length), (ushort)id.Length);
+            id.CopyTo(payload, 2 + path.Length + 2);
+        }
         return payload;
     }
 
     /// <summary>
-    /// 解析 FileAck 的 payload：对方保存的路径。
+    /// 解析 FileAck 的 payload：对方保存的路径（+ 可选的 reqId）。
     /// </summary>
     public static bool TryParseFileAck(ReadOnlySpan<byte> payload, out string savedPath)
+        => TryParseFileAck(payload, out savedPath, out _);
+
+    /// <summary>同 <see cref="TryParseFileAck(ReadOnlySpan{byte}, out string)"/>，额外带出 reqId。</summary>
+    public static bool TryParseFileAck(ReadOnlySpan<byte> payload, out string savedPath, out string reqId)
     {
         savedPath = "";
+        reqId = "";
         if (payload.Length < 2) return false;
         int pathLen = BinaryPrimitives.ReadUInt16LittleEndian(payload);
         if (payload.Length < 2 + pathLen) return false;
         savedPath = Encoding.UTF8.GetString(payload.Slice(2, pathLen));
+
+        // 可选尾巴：老接收方没有这一段
+        int tail = 2 + pathLen;
+        if (payload.Length >= tail + 2)
+        {
+            int idLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(tail));
+            if (payload.Length >= tail + 2 + idLen)
+                reqId = Encoding.UTF8.GetString(payload.Slice(tail + 2, idLen));
+        }
         return true;
     }
+
+    // ------------------------------------------------------------------
+    // 平板文件浏览（FileListReq / FileListResp / FileGetReq）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 构造 FileListReq / FileGetReq 的 payload：reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8。
+    ///
+    /// 两个消息的 payload 布局完全一样（只是语义不同），所以共用一个构造器 ——
+    /// 少一个函数就少一处写错字节的机会。
+    /// </summary>
+    public static byte[] BuildFileBrowseRequest(string reqId, string relPath)
+    {
+        byte[] id = Encoding.UTF8.GetBytes(reqId ?? "");
+        byte[] path = Encoding.UTF8.GetBytes(relPath ?? "");
+        var payload = new byte[2 + id.Length + 2 + path.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(payload, (ushort)id.Length);
+        id.CopyTo(payload, 2);
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(2 + id.Length), (ushort)path.Length);
+        path.CopyTo(payload, 2 + id.Length + 2);
+        return payload;
+    }
+
+    /// <summary>解析 FileListReq / FileGetReq 的 payload。</summary>
+    public static bool TryParseFileBrowseRequest(ReadOnlySpan<byte> payload, out string reqId, out string relPath)
+    {
+        reqId = "";
+        relPath = "";
+        if (payload.Length < 2) return false;
+        int idLen = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+        if (payload.Length < 2 + idLen + 2) return false;
+        reqId = Encoding.UTF8.GetString(payload.Slice(2, idLen));
+        int pathLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(2 + idLen));
+        if (payload.Length < 2 + idLen + 2 + pathLen) return false;
+        relPath = Encoding.UTF8.GetString(payload.Slice(2 + idLen + 2, pathLen));
+        return true;
+    }
+
+    /// <summary>构造 FileListResp 的 payload。</summary>
+    public static byte[] BuildFileListResp(
+        string reqId,
+        string relPath,
+        IReadOnlyList<FileRoot>? roots,
+        IReadOnlyList<FileEntry> entries)
+    {
+        using var ms = new MemoryStream();
+
+        void WriteStr(Stream s, string v)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(v ?? "");
+            s.Write(BitConverter.GetBytes((ushort)b.Length).AsSpan(0, 2));
+            s.Write(b);
+        }
+
+        // reqIdLen + reqId + relPathLen + relPath
+        WriteStr(ms, reqId ?? "");
+        WriteStr(ms, relPath ?? "");
+
+        // 根列表（只在目录为根时有内容）
+        roots ??= Array.Empty<FileRoot>();
+        ms.WriteByte((byte)Math.Min(roots.Count, 255));
+        foreach (var r in roots.Take(255))
+        {
+            WriteStr(ms, r.Id);
+            WriteStr(ms, r.Name);
+        }
+
+        // 条目
+        var list = entries ?? Array.Empty<FileEntry>();
+        ms.Write(BitConverter.GetBytes((uint)list.Count).AsSpan(0, 4));
+        foreach (var e in list)
+        {
+            WriteStr(ms, e.Name);
+            ms.Write(BitConverter.GetBytes((uint)Math.Max(0, e.Size)).AsSpan(0, 4));
+            ms.WriteByte(e.IsDir ? (byte)1 : (byte)0);
+            ms.Write(BitConverter.GetBytes(e.ModifiedUnixMs).AsSpan(0, 8));
+        }
+
+        return ms.ToArray();
+    }
+
+    /// <summary>解析 FileListResp 的 payload。</summary>
+    public static bool TryParseFileListResp(
+        ReadOnlySpan<byte> payload,
+        out string reqId,
+        out string relPath,
+        out List<FileRoot> roots,
+        out List<FileEntry> entries)
+    {
+        reqId = "";
+        relPath = "";
+        roots = new List<FileRoot>();
+        entries = new List<FileEntry>();
+
+        // ⚠️ 读字符串的小工具写成**静态局部函数**并把 buffer 显式传进来：
+        //    ReadOnlySpan 是 ref struct，不能被 lambda / 捕获它的局部函数引用
+        //    （CS9108）。以前把它写在闭包里直接编译不过。
+        int pos = 0;
+        static bool ReadStr(ReadOnlySpan<byte> buf, ref int p, out string value)
+        {
+            value = "";
+            if (buf.Length < p + 2) return false;
+            int len = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(p));
+            p += 2;
+            if (buf.Length < p + len) return false;
+            value = Encoding.UTF8.GetString(buf.Slice(p, len));
+            p += len;
+            return true;
+        }
+
+        if (!ReadStr(payload, ref pos, out reqId)) return false;
+        if (!ReadStr(payload, ref pos, out relPath)) return false;
+
+        if (payload.Length < pos + 1) return false;
+        int rootCount = payload[pos];
+        pos += 1;
+        for (int i = 0; i < rootCount; i++)
+        {
+            if (!ReadStr(payload, ref pos, out string id)) return false;
+            if (!ReadStr(payload, ref pos, out string name)) return false;
+            roots.Add(new FileRoot { Id = id, Name = name });
+        }
+
+        if (payload.Length < pos + 4) return false;
+        uint count = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pos));
+        pos += 4;
+        // 防御：长度明显不对就别读了（对端实现有 bug 时不要死循环 / 越界）
+        if (count > 100_000) return false;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (!ReadStr(payload, ref pos, out string name)) return false;
+            if (payload.Length < pos + 4 + 1 + 8) return false;
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(pos));
+            pos += 4;
+            bool isDir = payload[pos] != 0;
+            pos += 1;
+            long mtime = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos));
+            pos += 8;
+            entries.Add(new FileEntry { Name = name, Size = size, IsDir = isDir, ModifiedUnixMs = mtime });
+        }
+
+        return true;
+    }
+}
+
+/// <summary>平板上一个可浏览的根目录（App 目录 / 用户选的 SAF 文件夹）。</summary>
+public sealed class FileRoot
+{
+    /// <summary>相对路径前缀（PC 端后续列目录就用它）。</summary>
+    public string Id { get; set; } = "";
+
+    /// <summary>给用户看的名字。</summary>
+    public string Name { get; set; } = "";
+}
+
+/// <summary>平板上的一个文件 / 目录条目（文件名是相对改名后的显示名）。</summary>
+public sealed class FileEntry
+{
+    public string Name { get; set; } = "";
+    public long Size { get; set; }
+    public bool IsDir { get; set; }
+
+    /// <summary>修改时间（Unix ms；拿不到就是 0）。</summary>
+    public long ModifiedUnixMs { get; set; }
 }
 
 /// <summary>会话类型。</summary>

@@ -3,7 +3,7 @@
 
   "Files_Title": "File transfer",
   "Files_Header": "File transfer",
-  "Files_Subtitle": "Send files from this PC to the tablet. Files the tablet sends you show up below. Pick files and press Send — no need to connect first.",
+  "Files_Subtitle": "Send files from this PC to the tablet. “Files on the tablet” below lets you browse and download them. The tablet must be connected first.",
 
   "Files_Queue_Title": "Queue",
   "Files_Queue_Count": "{0} file(s)",
@@ -25,5 +25,20 @@
   "Files_History_Title": "Recent transfers",
   "Files_History_Empty": "No transfers yet.",
   "Files_History_Out": "To tablet",
-  "Files_History_In": "To PC"
+  "Files_History_In": "To PC",
+
+  "Files_Tablet_Title": "Files on the tablet",
+  "Files_Tablet_Hint": "Click a folder to enter, click a file to download it (saved to your receive folder).",
+  "Files_Tablet_Up": "Up",
+  "Files_Tablet_Refresh": "Refresh",
+  "Files_Tablet_Root": "Root",
+  "Files_Tablet_Empty": "This folder is empty.",
+  "Files_Tablet_Downloading": "Downloading {0}…",
+  "Files_Tablet_Downloaded": "Saved to {0}",
+  "Files_Tablet_NotConnected": "The tablet is not connected yet. Connect first (see the status above).",
+  "Files_Tablet_Timeout": "The tablet did not respond (timed out).",
+  "Files_Tablet_Error": "Could not read files on the tablet.",
+  "Files_Link_Connected": "Connected: {0}",
+  "Files_Link_ConnectedAnon": "Tablet connected",
+  "Files_Link_Disconnected": "Tablet not connected"
 }
