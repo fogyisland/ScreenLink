@@ -19,7 +19,7 @@ public partial class HelpWindow : Window
     {
         InitializeComponent();
 
-        _pages = new[] { Page0, Page1, Page2, Page3, Page4, Page5, Page6 };
+        _pages = new[] { Page0, Page1, Page2, Page3, Page4, Page5, Page6, Page7 };
 
         // 图标
         try

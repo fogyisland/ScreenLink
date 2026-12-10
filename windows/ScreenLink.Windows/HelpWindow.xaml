@@ -157,6 +157,7 @@
                          SelectionChanged="OnNavChanged">
                     <ListBoxItem Content="{loc:Loc Key=Help_Nav_QuickStart}"/>
                     <ListBoxItem Content="{loc:Loc Key=Help_Nav_Connection}"/>
+                    <ListBoxItem Content="{loc:Loc Key=Help_Nav_Files}"/>
                     <ListBoxItem Content="{loc:Loc Key=Help_Nav_Quality}"/>
                     <ListBoxItem Content="{loc:Loc Key=Help_Nav_Source}"/>
                     <ListBoxItem Content="{loc:Loc Key=Help_Nav_Tablet}"/>
@@ -226,10 +227,55 @@
                         <TextBlock Text="{loc:Loc Key=Help_Conn_Tablet_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Conn_Tablet_Body}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Conn_Broadcast_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Broadcast_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Broadcast_Body2}"/>
                     </StackPanel>
 
-                    <!-- ─────────── 3. 画质与性能 ─────────── -->
+                    <!-- ─────────── 3. 文件传递 ─────────── -->
                     <StackPanel x:Name="Page2" Visibility="Collapsed">
+                        <TextBlock Text="{loc:Loc Key=Help_Files_Title}" Style="{StaticResource H1}"/>
+                        <TextBlock Text="{loc:Loc Key=Help_Files_Intro}" Style="{StaticResource Body}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Files_PcToTablet_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_PcToTablet_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_PcToTablet_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Files_TabletToPc_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_TabletToPc_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_TabletToPc_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Files_Receive_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_Receive_Body}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Files_BrowsePc_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_BrowsePc_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_BrowsePc_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Files_BrowseTablet_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_BrowseTablet_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Files_BrowseTablet_Body2}"/>
+
+                        <Border Style="{StaticResource Note}">
+                            <TextBlock Style="{StaticResource NoteText}"
+                                       Text="{loc:Loc Key=Help_Files_Note}"/>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ─────────── 4. 画质与性能 ─────────── -->
+                    <StackPanel x:Name="Page3" Visibility="Collapsed">
                         <TextBlock Text="{loc:Loc Key=Help_Quality_Title}" Style="{StaticResource H1}"/>
                         <TextBlock Text="{loc:Loc Key=Help_Quality_Intro}" Style="{StaticResource Body}"/>
 
@@ -261,8 +307,8 @@
                         </Border>
                     </StackPanel>
 
-                    <!-- ─────────── 4. 采集源 ─────────── -->
-                    <StackPanel x:Name="Page3" Visibility="Collapsed">
+                    <!-- ─────────── 5. 采集源 ─────────── -->
+                    <StackPanel x:Name="Page4" Visibility="Collapsed">
                         <TextBlock Text="{loc:Loc Key=Help_Source_Title}" Style="{StaticResource H1}"/>
                         <TextBlock Text="{loc:Loc Key=Help_Source_Intro}" Style="{StaticResource Body}"/>
 
@@ -287,8 +333,8 @@
                                    Text="{loc:Loc Key=Help_Source_Multi_Body2}"/>
                     </StackPanel>
 
-                    <!-- ─────────── 5. 平板端功能 ─────────── -->
-                    <StackPanel x:Name="Page4" Visibility="Collapsed">
+                    <!-- ─────────── 6. 平板端功能 ─────────── -->
+                    <StackPanel x:Name="Page5" Visibility="Collapsed">
                         <TextBlock Text="{loc:Loc Key=Help_Tablet_Title}" Style="{StaticResource H1}"/>
                         <TextBlock Text="{loc:Loc Key=Help_Tablet_Intro}" Style="{StaticResource Body}"/>
 
@@ -316,9 +362,17 @@
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Tablet_Keys_Body}"/>
 
+                        <TextBlock Text="{loc:Loc Key=Help_Tablet_Sessions_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Sessions_Body}"/>
+
                         <TextBlock Text="{loc:Loc Key=Help_Tablet_Logon_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Tablet_Logon_Body}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Tablet_Lang_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Lang_Body}"/>
 
                         <TextBlock Text="{loc:Loc Key=Help_Tablet_Other_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
@@ -327,8 +381,8 @@
                                    Text="{loc:Loc Key=Help_Tablet_Other_Body2}"/>
                     </StackPanel>
 
-                    <!-- ─────────── 6. 常见问题 ─────────── -->
-                    <StackPanel x:Name="Page5" Visibility="Collapsed">
+                    <!-- ─────────── 7. 常见问题 ─────────── -->
+                    <StackPanel x:Name="Page6" Visibility="Collapsed">
                         <TextBlock Text="{loc:Loc Key=Help_Faq_Title}" Style="{StaticResource H1}"/>
 
                         <TextBlock Text="{loc:Loc Key=Help_Faq_NoConnect_Title}" Style="{StaticResource H2}"/>
@@ -363,13 +417,23 @@
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Faq_NoHwEnc_Body}"/>
 
+                        <TextBlock Text="{loc:Loc Key=Help_Faq_NoFile_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Faq_NoFile_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Faq_NoFile_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Faq_BrowseEmpty_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Faq_BrowseEmpty_Body}"/>
+
                         <TextBlock Text="{loc:Loc Key=Help_Faq_Uninstall_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Faq_Uninstall_Body}"/>
                     </StackPanel>
 
-                    <!-- ─────────── 7. 快捷键与日志 ─────────── -->
-                    <StackPanel x:Name="Page6" Visibility="Collapsed">
+                    <!-- ─────────── 8. 快捷键与日志 ─────────── -->
+                    <StackPanel x:Name="Page7" Visibility="Collapsed">
                         <TextBlock Text="{loc:Loc Key=Help_Logs_Title}" Style="{StaticResource H1}"/>
 
                         <TextBlock Text="{loc:Loc Key=Help_Logs_Shortcuts_Title}" Style="{StaticResource H2}"/>

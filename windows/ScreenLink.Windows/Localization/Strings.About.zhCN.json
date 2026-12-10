@@ -4,7 +4,7 @@
   "About_Version_Unknown": "版本 —",
 
   "About_Intro_Title": "项目介绍",
-  "About_Intro": "ScreenLink 把 Windows 桌面投到安卓平板，平板当第二块屏，支持触摸与键盘回传。\n\n链路：屏幕采集 → H.264 编码 → USB / WiFi 传输 → 平板解码显示；平板上的触摸、按键再回传到 Windows。\n\nWindows 端以服务方式常驻，用户登录后自动开始投屏。",
+  "About_Intro": "ScreenLink 把 Windows 桌面投到安卓平板，平板当第二块屏，支持触摸与键盘回传。\n\n链路：屏幕采集 → H.264 编码 → USB / WiFi 传输 → 平板解码显示；平板上的触摸、按键再回传到 Windows。\n\n除了投屏，还能双向传文件：电脑发到平板、平板发到电脑，两边都能互相浏览对方的文件。多台平板可以一起看同一块画面。\n\nWindows 端以服务方式常驻，用户登录后自动开始投屏。",
 
   "About_Label_Author": "作者",
   "About_Label_Mail": "邮箱",

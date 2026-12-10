@@ -4,7 +4,7 @@
   "About_Version_Unknown": "Version —",
 
   "About_Intro_Title": "About the project",
-  "About_Intro": "ScreenLink casts your Windows desktop to an Android tablet, turning it into a second screen with touch and keyboard input sent back.\n\nPipeline: screen capture → H.264 encoding → USB / WiFi transport → decoded and shown on the tablet; touches and key presses on the tablet go back to Windows.\n\nOn Windows it runs as a service and starts casting automatically once you sign in.",
+  "About_Intro": "ScreenLink casts your Windows desktop to an Android tablet as a second screen, with touch and keyboard sent back.\n\nPipeline: capture → H.264 encode → USB / WiFi transport → decode on the tablet; touches and keys travel back.\n\nFiles move both ways too, either side can browse the other, and several tablets can share one picture. On Windows it runs as a service and starts casting once you sign in.",
 
   "About_Label_Author": "Author",
   "About_Label_Mail": "Email",
