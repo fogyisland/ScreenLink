@@ -104,8 +104,8 @@
     <string name="net_mode_hint">打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。\n\n⚠️ 安全提醒：WiFi 模式下端口对整个局域网开放，**同一网络里的其他设备理论上也能连上**（当前版本没有配对码）。请只在可信的网络（家里 / 办公室）里使用。</string>
 
     <string name="manual_title">手动连接 Windows</string>
-    <string name="manual_desc">路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的 IP，平板直接连过去（端口 5000）。</string>
-    <string name="manual_ip_hint">Windows 的 IP，如 192.168.31.193</string>
+    <string name="manual_desc">路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的地址，平板直接连过去。跨网段/端口转发时把端口一起写上。</string>
+    <string name="manual_ip_hint">Windows 的 IP，如 192.168.31.193 或 192.168.31.193:6000</string>
     <string name="manual_need_ip">先填 Windows 的 IP（Windows 设置窗口的「连接方式」里能看到）</string>
     <string name="manual_already_connected">已经连上了 —— 要换机器请先点「断开当前连接」</string>
     <string name="manual_connecting">正在连接 %1$s …</string>

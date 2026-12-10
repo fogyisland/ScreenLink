@@ -89,9 +89,9 @@
     <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.\n\n⚠️ Security note: in WiFi mode the port is open to the whole local network, so in principle other devices on the same network could connect too (this version has no pairing code). Only use it on networks you trust (home / office).</string>
 
     <string name="manual_title">Connect to Windows manually</string>
-    <string name="manual_desc">If the router blocks broadcasts or Windows cannot find this tablet: enter the Windows IP here and the tablet dials out to it (port 5000).</string>
-    <string name="manual_ip_hint">Windows IP, e.g. 192.168.31.193</string>
-    <string name="manual_need_ip">Enter the Windows IP first (shown under \"Connection\" in the Windows settings window)</string>
+    <string name="manual_desc">If the router blocks broadcasts or Windows cannot find this tablet: enter the Windows address here and the tablet dials out to it. Across subnets / port forwarding, include the port.</string>
+    <string name="manual_ip_hint">Windows IP, e.g. 192.168.31.193 or 192.168.31.193:6000</string>
+    <string name="manual_need_ip">Enter the Windows address first (IP or IP:port; shown under \"Connection\" in the Windows settings window)</string>
     <string name="manual_already_connected">Already connected — tap \"Disconnect\" before switching machines</string>
     <string name="manual_connecting">Connecting to %1$s …</string>
     <string name="manual_busy">A connection already exists — disconnect first</string>

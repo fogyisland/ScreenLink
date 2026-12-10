@@ -2456,10 +2456,16 @@ public partial class MainWindow : Window
             }
             else
             {
-                if (WifiHostBox is not null) WifiHostBox.Text = found.Address;
+                // 发现的应答里带了对端监听端口 —— 把它一起填进去。
+                // 只填 IP 的话，对端要是没在 5000 上监听（改过端口 / 端口转发），
+                // 用户看到的地址是对的却连不上。
+                int foundPort = found.Port > 0 ? found.Port : 5000;
+                int defaultPort = options.WifiPort > 0 ? options.WifiPort : 5000;
+                if (WifiHostBox is not null)
+                    WifiHostBox.Text = ScreenLink.Windows.Core.Transport.HostPort
+                        .Format(found.Address, foundPort, defaultPort);
                 SetWifiHint("Main_Wifi_Found", found.Name, found.Address);
-                AppendLog(Loc.Get("Main_Log_WifiFound", found.Name, found.Address,
-                    found.Port > 0 ? found.Port : 5000));
+                AppendLog(Loc.Get("Main_Log_WifiFound", found.Name, found.Address, foundPort));
                 ScheduleSave(Loc.Get("Main_What_WifiHost"));
             }
         }
@@ -2488,6 +2494,14 @@ public partial class MainWindow : Window
 
         var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
         int port = options.WifiPort > 0 ? options.WifiPort : 5000;
+
+        // 地址可能带端口（跨网段做端口转发时）—— 探的必须是**真正要连的那个**
+        // 端口，否则用户看到"能连通"却连不上，比不给反馈还糟。
+        if (ScreenLink.Windows.Core.Transport.HostPort.Parse(host, port) is { } hp)
+        {
+            host = hp.Host;
+            port = hp.Port;
+        }
 
         SetWifiHint("Main_Wifi_Testing", host, port);
         bool ok = await ScreenLink.Windows.Core.Transport.LanDiscovery.ProbeTcpAsync(host, port, 1500);

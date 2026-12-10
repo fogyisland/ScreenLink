@@ -1502,8 +1502,21 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         }
 
         // 1. 找平板：手填地址优先，否则 UDP 广播发现
+        //
+        // 地址允许写成 `host:port` —— 跨网段时用户常常做端口转发，
+        // 目标端口不是 5000（见 HostPort.Parse 的注释）。
         string host = (WifiHost ?? "").Trim();
         int port = WifiPort > 0 ? WifiPort : 5000;
+
+        if (!string.IsNullOrEmpty(host))
+        {
+            var parsed = HostPort.Parse(host, port);
+            if (parsed is { } hp)
+            {
+                host = hp.Host;
+                port = hp.Port;
+            }
+        }
 
         if (string.IsNullOrEmpty(host))
         {

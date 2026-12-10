@@ -70,7 +70,7 @@
 
   "Main_Link_Title": "连接方式",
   "Main_Link_WifiHost": "平板地址",
-  "Main_Link_WifiHostTip": "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）",
+  "Main_Link_WifiHostTip": "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）。跨网段/端口转发时写成 IP:端口，如 192.168.1.5:6000",
   "Main_Btn_AutoDiscover": "自动发现",
   "Main_Btn_Searching": "查找中…",
   "Main_Link_Auto": "自动（插着 USB 走 USB，否则走 WiFi）",
@@ -96,7 +96,7 @@
   "Main_Wifi_NotFound": "没找到平板。确认平板上屏幕开着、和这台机器连的是同一个 WiFi，或者直接在地址框里填平板上的 IP。",
   "Main_Wifi_Found": "找到 {0}（{1}）—— 已填入地址。",
   "Main_Wifi_DiscoverFailed": "发现失败: {0}",
-  "Main_Wifi_EmptyHint": "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）。",
+  "Main_Wifi_EmptyHint": "留空 = 自动发现（需要平板和这台机器在同一个 WiFi）。跨网段时可写成 IP:端口（如 192.168.1.5:6000），端口默认 5000。",
   "Main_Wifi_Testing": "正在测试 {0}:{1} …",
   "Main_Wifi_Reachable": "{0}:{1} 可以连通 ✓",
   "Main_Wifi_Unreachable": "{0}:{1} 连不上。确认平板上 ScreenLink 正在运行（端口 {2}），并且这台机器和平板在同一个网段。",

@@ -232,6 +232,12 @@ internal static class Program
             return FileNameFixProbe.Run();
         }
 
+        // 手填地址（host:port）解析 —— 与 Android 的 HostPortTest 用同一批用例
+        if (args.Length > 0 && args[0] == "hostport")
+        {
+            return HostPortProbe.Run();
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

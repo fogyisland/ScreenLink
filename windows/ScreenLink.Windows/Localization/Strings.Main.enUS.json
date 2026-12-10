@@ -70,7 +70,7 @@
 
   "Main_Link_Title": "Connection",
   "Main_Link_WifiHost": "Tablet address",
-  "Main_Link_WifiHostTip": "Leave empty = auto-discover (the tablet and this PC must be on the same WiFi)",
+  "Main_Link_WifiHostTip": "Leave empty = auto-discover (the tablet and this PC must be on the same WiFi). Across subnets / port forwarding, write IP:port, e.g. 192.168.1.5:6000",
   "Main_Btn_AutoDiscover": "Auto-discover",
   "Main_Btn_Searching": "Searching…",
   "Main_Link_Auto": "Auto (USB when plugged in, otherwise WiFi)",
@@ -96,7 +96,7 @@
   "Main_Wifi_NotFound": "No tablet found. Make sure the screen is on and the tablet is on the same WiFi as this PC, or type the tablet's IP into the address box.",
   "Main_Wifi_Found": "Found {0} ({1}) — address filled in.",
   "Main_Wifi_DiscoverFailed": "Discovery failed: {0}",
-  "Main_Wifi_EmptyHint": "Leave empty = auto-discover (the tablet and this PC must be on the same WiFi).",
+  "Main_Wifi_EmptyHint": "Leave empty = auto-discover (the tablet and this PC must be on the same WiFi). Across subnets you can write IP:port (e.g. 192.168.1.5:6000); the default port is 5000.",
   "Main_Wifi_Testing": "Testing {0}:{1} …",
   "Main_Wifi_Reachable": "{0}:{1} is reachable ✓",
   "Main_Wifi_Unreachable": "{0}:{1} is unreachable. Make sure ScreenLink is running on the tablet (port {2}) and that this PC and the tablet are on the same subnet.",

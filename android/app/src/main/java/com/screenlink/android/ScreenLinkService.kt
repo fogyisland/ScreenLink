@@ -951,25 +951,32 @@ class ScreenLinkService : Service() {
         val h = host.trim()
         if (h.isEmpty()) return false
 
+        // 地址允许写成 `host:port` —— 跨网段做端口转发时目标端口不是 5000。
+        // 规则和 Windows 端 HostPort.cs 一致。
+        val parsed = com.screenlink.android.net.HostPort.parse(h, port)
+            ?: return false
+        val hostOnly = parsed.first
+        val portOnly = parsed.second
+
         synchronized(sessionLock) {
             if (session != null) return false
         }
 
-        Log.i(TAG, "手动连接 Windows: $h:$port")
-        publishState(phase = LinkState.Phase.CONNECTING, message = str(R.string.svc_connecting, h, port))
+        Log.i(TAG, "手动连接 Windows: $hostOnly:$portOnly")
+        publishState(phase = LinkState.Phase.CONNECTING, message = str(R.string.svc_connecting, hostOnly, portOnly))
 
         Thread({
             var socket: Socket? = null
             try {
                 socket = Socket()
                 socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(h, port), CONNECT_TIMEOUT_MS)
+                socket.connect(InetSocketAddress(hostOnly, portOnly), CONNECT_TIMEOUT_MS)
                 handleSession(socket)
             } catch (e: Exception) {
                 Log.e(TAG, "手动连接失败: ${e.message}")
                 publishState(
                     phase = LinkState.Phase.ERROR,
-                    message = str(R.string.svc_connect_failed, h, port)
+                    message = str(R.string.svc_connect_failed, hostOnly, portOnly)
                 )
                 try { socket?.close() } catch (ignored: Exception) {}
             }
