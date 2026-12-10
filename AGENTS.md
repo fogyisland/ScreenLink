@@ -616,8 +616,23 @@ python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept �
   - 列表**必须来自代理会话**（`agent-health.txt` 的 `Displays`），不能由界面自己枚举
   - ⚠️ FlatList/RadioGroup 重建时先 `clearCheck()`：`removeAllViews()` 不清
     `mCheckedId`，`check(sameId)` 会直接 return → 列表刷新后选择凭空消失
+- `StreamConfig` **末尾**追加了 `displayIndex:i32`（老平板读完 title 就结束 → 兼容）。
+    Windows 用它如实上报"现在投的是哪块屏"，平板据此纠正自己的勾选。
+    ⚠️ 序号随 `CaptureTarget.DisplayIndex` 走，`Target` setter 会同步
+    `SelectedDisplayIndex` —— 别在别处单独设那个字段，
+    代理走 `CaptureTargetFactory` 建目标时**不会**经过任何额外赋值点。
 - 跨语言字节一致性测试：`android/app/src/test/.../DisplayListCrossLangTest.kt`
   （用 `MfTest.exe displayhex` 导出的真实字节做断言）
+- **手填地址支持 `host:port`（2026-12-10）**：跨网段常做端口转发，目标端口不是 5000。
+  两端各有一份**规则必须一致**的解析器：`windows/.../Transport/HostPort.cs`
+  和 `android/.../net/HostPort.kt`。
+  - 端口非法（0 / >65535 / 非数字）→ **整条按主机处理**、用默认端口，不静默截断
+  - 裸 IPv6（多个冒号）没有端口，带端口必须写 `[fe80::1]:6000`
+  - 自测：`MfTest.exe hostport`（19 用例）+ `HostPortTest.kt`（11 用例，同一批输入）
+  - 「测试连通性」必须探**真正要连的那个**端口，否则用户看到"能连通"却连不上
+  - `tools/port-forward-test.py <平板IP> [中继端口]` 可造一个非 5000 的中继做端到端验证
+    （已实测：`WifiHost=127.0.0.1:7000` + `adb forward tcp:7000 tcp:5000`
+    → Agent 日志「开始推流（WiFi 127.0.0.1:7000）」）
 - **文件传输（2026-12-09 上线）**：`FileBegin(0x1F)` / `FileChunk(0x20)` / `FileEnd(0x21)` / `FileAck(0x22)`，
   payload 布局：`FileBegin = nameLen:u16 + name:utf8 + totalSize:u32`（无填充）；
   `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。
