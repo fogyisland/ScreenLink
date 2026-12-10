@@ -346,6 +346,9 @@ fun parseSessionList(payload: ByteArray): Pair<Int, List<SessionEntry>> {
     val r = PayloadReader(payload)
     val current = r.u32().toInt()
     val count = r.u32().toInt()
+    // ⚠️ count 来自对端，必须限幅 —— 见 MAX_LIST_ENTRIES 的注释。
+    //    超了直接按空列表处理（截断的畸形数据没有恢复价值）。
+    if (count < 0 || count > MAX_LIST_ENTRIES) return current to emptyList()
     val result = ArrayList<SessionEntry>(count)
     repeat(count) {
         if (r.remaining < 7) return current to result
@@ -394,7 +397,9 @@ fun parseDisplayList(payload: ByteArray): List<DisplayEntry> {
     if (payload.size < 4) return emptyList()
     val r = PayloadReader(payload)
     val count = r.u32().toInt()
-    val result = ArrayList<DisplayEntry>(count.coerceAtLeast(0))
+    // ⚠️ count 来自对端，必须限幅 —— 见 MAX_LIST_ENTRIES 的注释。
+    if (count < 0 || count > MAX_LIST_ENTRIES) return emptyList()
+    val result = ArrayList<DisplayEntry>(count)
     repeat(count) {
         if (r.remaining < 21) return result
         val index = r.u32().toInt()
@@ -657,8 +662,12 @@ fun parseFileListResp(payload: ByteArray): BrowseListResp? {
         ((payload[p + 3].toLong() and 0xFF) shl 24)).toInt()
     p += 4
     if (entryCount < 0) return null
+    // ⚠️ entryCount 来自对端，必须限幅（见 MAX_LIST_ENTRIES 的注释）。
+    //    目录里几万个文件是可能的，所以这里给个比 MAX_LIST_ENTRIES 宽松的上限；
+    //    但**绝不能**让对端用一个 u32 撑爆内存或让循环跑几十亿次。
+    if (entryCount > MAX_BROWSE_ENTRIES) return null
 
-    val entries = ArrayList<BrowseEntry>(minOf(entryCount, 4096))
+    val entries = ArrayList<BrowseEntry>(minOf(entryCount, MAX_LIST_ENTRIES))
     repeat(entryCount) {
         val name = readStr() ?: return null
         if (payload.size < p + 4) return null
@@ -703,6 +712,32 @@ const val PROTOCOL_VERSION = 1
 
 /** 协议帧最大长度，防止异常长度导致 OOM（32MB 足够容纳 4K 关键帧） */
 private const val MAX_PAYLOAD = 32 * 1024 * 1024
+
+/**
+ * 列表类消息（会话列表 / 显示器列表）的**条目数上限**。
+ *
+ * ⚠️ 为什么必须限幅：count 是**对端直给的 u32**。
+ *    `ArrayList<SessionEntry>(count)` 会**预分配** count 个槽位 ——
+ *    count = 0x7FFFFFFF 时直接 OutOfMemoryError。
+ *
+ *    而且 OOM 是 `Error` 不是 `Exception`：
+ *    `catch (e: Exception)` **抓不到** → 异常穿透 accept 线程，
+ *    接收循环永久终止；`serverRunning` 标志还是 true，
+ *    所以 `startServer()` 和 `resumeListening()` 都认为"一切正常"而不重启
+ *    —— 一条畸形帧就能让投屏功能永久失效，只能杀进程。
+ *
+ * 上限取 4096：会话数和显示器数实际都是个位数，留足余量。
+ */
+private const val MAX_LIST_ENTRIES = 4096
+
+/**
+ * 目录列表（FILE_LIST_RESP）的条目数上限。
+ *
+ * 比 [MAX_LIST_ENTRIES] 宽松：一个大目录里几万个文件是正常的
+ * （Windows 端自己的 `FileListResp` 解析用的是 100000）。
+ * 但仍然必须限幅 —— 否则对端一个 u32 就能让平板跑几十亿次循环。
+ */
+private const val MAX_BROWSE_ENTRIES = 100_000
 
 /** 一条协议消息 */
 class Frame(val type: Int, val payload: ByteArray) {

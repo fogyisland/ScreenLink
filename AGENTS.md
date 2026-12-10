@@ -469,6 +469,145 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
 
 ## 六、协议与关键实现备忘
 
+### ⚠️ 安全基线（2026-12-10 全面审计后）
+
+一次完整的安全/可靠性/性能扫描（两端各 3.6 万行）发现并修掉了这些问题。
+**新写代码时下面每一条都要照着做** —— 复发一次的代价很高。
+
+#### 1. 协议层没有任何身份认证（**未解决，设计问题**）
+
+`Hello` 只有 version + flags，没有 token / 密钥。
+配合 `TcpListener(IPAddress.Any, 5000)` + 防火墙 `profile=any`，
+**局域网里任意主机**都能连上，然后：
+注入键盘鼠标 → 锁屏 → 发 `RemoteLogon` 拿凭据 → 浏览共享目录 → 往磁盘写文件。
+
+Android 端同理：网络模式下 `bind("0.0.0.0", 5000)`，同样无认证。
+
+> ⚠️ 这条**没有修** —— 要修得设计配对码 / 预共享密钥 / TLS，
+> 是跨端协议改动，不能顺手做（两端版本会不兼容）。
+> 在那之前，**网络模式应当视为"信任整个局域网"**，
+> 界面上要明确提示风险。
+
+#### 2. 列表类消息的 count 必须限幅（已修）
+
+`count` 是对端直给的 u32。`ArrayList<SessionEntry>(count)` 会**预分配** count 个槽位
+→ count = 0x7FFFFFFF 直接 **OutOfMemoryError**。
+
+⚠️ **OOM 是 `Error` 不是 `Exception`** —— `catch (e: Exception)` **抓不到** →
+异常穿透 accept 线程 → 接收循环永久终止；而 `serverRunning` 标志还是 true，
+所以 `startServer()` / `resumeListening()` 都认为"一切正常"而不重启
+→ **一条畸形帧就能让投屏永久失效，只能杀进程**。
+
+两处都要改：
+- 协议层限幅（Android `MAX_LIST_ENTRIES=4096` / `MAX_BROWSE_ENTRIES=100000`）
+- **`catch (e: Throwable)`**（Android `acceptLoop`）—— 光限幅不够，
+  别的 Error 也得有兜底
+
+自测：`android/.../MalformedFrameTest.kt` + `tools/malformed-frame-test.py`
+（真机发畸形帧 → 验证 accept 线程还活着 → 再连一次）。
+
+#### 3. 对端给的文件名必须净化（已修）
+
+`Path.GetFileName()` **挡不住**这些（实测）：
+
+| 名字 | 后果 |
+|---|---|
+| `..` | `Path.GetFileName("..")` 原样返回 → 写进**接收目录的上一层** |
+| `NUL` | 写进**空设备**：Move 成功、磁盘上**没有文件**，还照样回 Ack 说成功 → 静默丢文件 |
+| `CON` / `COM1` | 同上（Windows 保留设备名） |
+| `NUL.txt` | 设备名部分是 "NUL"（Windows 去掉**所有**扩展名后比对）→ 一样中招 |
+| 含 `\n` | **日志伪造** + UI 文本伪造 |
+| `:` `*` `?` `<` `>` `\|` | NTFS 非法字符 → 落盘抛异常 → 文件永远停在 `.part` |
+| 超长名 | 同上 |
+
+→ 两端各有一份**规则必须一致**的实现：
+`windows/.../Transport/SafeFileName.cs` 和 `android/.../SafeFileName.kt`。
+自测：`MfTest.exe fnamefix`（Windows）+ `SafeFileNameTest.kt`（Android）。
+
+#### 4. 配置目录的 ACL 是安全边界（已修）
+
+`%ProgramData%\ScreenLink` 原本继承 `%ProgramData%` 的
+`BUILTIN\Users:(I)(CI)(WD,AD,WEA,WA)` —— **普通本地用户可写 + 可建子目录**。
+而这个目录就是**界面 ↔ 代理的 IPC 通道**，代理是 **SYSTEM 身份**。
+
+→ 任何本地用户能让 SYSTEM 身份的代理去读**任意本地文件**并发到网络上。
+
+修法（`ConfigDirectoryAcl`）：
+- **断开继承**，写权限只给「当前登录的用户」（+ SYSTEM / Administrators）
+- ⚠️ **必须跟着登录状态动态重算**（服务每 5 秒看一次，用户集合变了才改）
+  —— 服务启动时可能还没人登录，那时按空列表收紧会让界面写不进去，
+  整个应用看起来像坏了
+- 改 ACL 失败**必须保持原状**（ACL 改坏比留个提权原语更糟）
+
+另一半也修了：`FileTransferChannel` 把请求 JSON 里的 `Id` 直接拼进文件路径
+→ `id = "..\..\..\..\Windows\Temp\pwned"` 能让**回执写到配置目录之外**
+（`MfTest.exe ipc` 实测 4/4 种写法都能逃逸）→ 现在 `SafeId()` 只放行 32 位十六进制。
+
+#### 5. 凭据处理
+
+- **登录密码逐字符进日志**（已修）：`BufferCredentialKey` 记的是用户在
+  Windows 登录框里敲的密码 → 现在只记 vk 和"已缓冲几个字符"。
+  普通按键路径的前 8 个字符同理（用户在密码框里刚开始输入就中招）。
+- **明文进注册表且失败路径永不清理**（已修）：
+  `WriteAutoLogon` 把密码写进 `HKLM\...\Winlogon\DefaultPassword`（明文！）。
+  以前服务里 `ClearAutoLogonCleanup()` 是**无条件**先执行的
+  → 「密码输错」这条路上标记被消费掉，密码**永远留在注册表**。
+  现在：登录成功才清；失败保留标记但 10 分钟后无条件清（`AutoLogonCleanupAge()`）。
+- 密码走 **stdin** 不进命令行（`CredentialTyper`）—— 这条原来就是对的，别改坏。
+- 远程登录对话框现在加 `FLAG_SECURE`（否则截屏 / 最近任务缩略图会拍到明文密码）。
+
+#### 6. 调试后门不能留在生产构建（已修）
+
+`MainActivity` 是 `exported=true`（LAUNCHER 必须），而它会处理 intent 里的
+`--ez cad true`（发 Ctrl+Alt+Del）和 `--es text "..."`（注入文本到 Windows），
+**不校验调用方** → 平板上**任意 App** 都能往 Windows 注入输入。
+
+→ 现在用 `BuildConfig.ALLOW_DEBUG_TRIGGERS` 门控，release 构建为 `false`
+（`build.gradle.kts` 里要开 `buildFeatures { buildConfig = true }`）。
+
+#### 7. 其它已修的可靠性问题
+
+- **接收无大小上限** → 对端可写满磁盘。两端都加了上限（4GB）+ 剩余空间预检。
+- **`.part` 文件永不删除**（Android）：新的 `FileBegin` 只 close 旧流、没删文件，
+  路径又被覆盖 → 旧 `.part` **永远不会被删**（连断线时的 finally 都救不回）。
+  而这些文件被列表逻辑**主动隐藏** → 用户看不到也删不掉 → 无感占满存储。
+- **发送端取流在锁外**（Windows `SendMessageAsync`）→ 等待期间连接被处置
+  → 往已释放的流上写。→ 取流移到锁内。
+- **接收循环读字段 `_stream` 而非快照** → 新旧连接抢字节。
+  → 循环内用本地快照。
+- **监听器不释放**（Windows `StopAsync`/`DisposeAsync`）→ 端口不释放 +
+  被 accept 的 TcpClient 泄漏。→ 加 `StopListener()`。
+- **`adb` 网络设备序列号带冒号**（`192.168.1.5:5555`）→
+  `Split(':')` 切分错误 → **adb 转发永远不清理**（僵尸转发）。
+  → 用 `LastIndexOf(':')`。
+- **>4GB 文件大小被 `(uint)` 静默截断**（5GB → 1852400174）→ 对端以为自己收到 1.7GB。
+  → 发送前明确拒绝（协议字段是 u32，改宽度要两端同时改）。
+- **`SharedFolderBrowser.Resolve` 被 junction/symlink 绕过**：
+  `Path.GetFullPath` 只做**词法**规范化，**不解析 reparse point** ——
+  共享目录里放一个指向 System32 的 junction 就能列出并下载它。
+  → 补了 `HasReparsePoint()`（逐段查 `FileAttributes.ReparsePoint`）。
+  ⚠️ 那个文件原来的注释写着"canonical 比前缀能挡符号链接"，是**错的**，已改。
+- Android `BootReceiver`：以前 `exported=true` 且带 `QUICKBOOT_POWERON` /
+  `com.htc.*` —— 这两个**不是系统保护广播**，任意 App 都能显式发 →
+  在用户不知情时把服务拉起来（= 打开 0.0.0.0:5000）。
+  → `exported=false` + 只留 `BOOT_COMPLETED`（系统保护广播照样送）。
+- Android `WAKE_LOCK`：声明了但全项目一处没用 → 删掉。
+- Android `allowBackup`：`true` → `false`（备份会带走 SAF 目录 URI、
+  Windows 主机 IP、接收目录里的文件）。
+
+### 自测命令
+
+```powershell
+MfTest.exe fname      # 文件名注入的边界值（哪些能逃出去）
+MfTest.exe fname4     # NUL 的真实后果（Move 成功但磁盘没文件 + 回 Ack）
+MfTest.exe fnamefix   # 净化后的效果（22 个用例全过）
+MfTest.exe ipc        # IPC 目录的 id 拼接能否越界
+MfTest.exe shloop     # 反向浏览回环
+python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept 线程
+```
+
+## 六、协议与关键实现备忘
+
 - 协议：`docs/PROTOCOL.md`（消息类型、Status 位、RemoteLogon/DisplayList 布局）
 - `RemoteLogon(0x1C)`：**u16 长度 + 紧跟数据、无填充**（C# 与 Kotlin 两端必须一致）
 - `DisplayList(0x1D)` / `SelectDisplay(0x1E)`：副屏选择

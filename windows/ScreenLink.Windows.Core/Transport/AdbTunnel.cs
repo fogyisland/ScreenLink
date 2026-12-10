@@ -31,7 +31,17 @@ public sealed class AdbTunnel : IDisposable
 
     /// <summary>在 ADB 上建立的转发（本地端口 → 设备端口）。</summary>
     public IReadOnlyList<TunnelInfo> ActiveTunnels => _forwardedPorts
-        .Select(p => new TunnelInfo("", int.Parse(p.Split(':')[1])))
+        // ⚠️ 同 Dispose()：serial 可能带冒号（"192.168.1.5:5555"），
+        //    必须用 LastIndexOf 切分，否则取到的是 serial 里的那一段。
+        //    而且 int.Parse 遇到脏数据会抛 —— 用 TryParse 静默跳过。
+        .Select(p =>
+        {
+            int sep = p.LastIndexOf(':');
+            string serial = sep > 0 ? p[..sep] : "";
+            int port = 0;
+            if (sep <= 0 || !int.TryParse(p.AsSpan(sep + 1), out port)) port = 0;
+            return new TunnelInfo(serial, port);
+        })
         .ToList();
 
     public AdbTunnel(string? adbPath = null)
@@ -496,8 +506,15 @@ public sealed class AdbTunnel : IDisposable
         _disposed = true;
         foreach (string p in _forwardedPorts.ToList())
         {
-            string[] parts = p.Split(':');
-            if (parts.Length == 2 && int.TryParse(parts[1], out int port))
+            // ⚠️ 必须用 **LastIndexOf(':')** 切，不能用 Split(':')。
+            //
+            // 存的是 $"{serial}:{localPort}"，而 serial **可能自己带冒号** ——
+            // `adb connect` 的网络设备序列号就是 "192.168.1.5:5555" 这种形式。
+            // Split(':') 会得到 3 段 → parts.Length == 2 不成立 →
+            // **转发永远不会被清理**（僵尸转发，正是 RemoveStaleForwardsAsync
+            // 想避免的那种：端口越堆越多，最终 adb 分配不到端口）。
+            int sep = p.LastIndexOf(':');
+            if (sep > 0 && int.TryParse(p.AsSpan(sep + 1), out int port))
             {
                 try { RemoveForwardAsync(port).Wait(5000); } catch { /* 忽略 */ }
             }

@@ -86,7 +86,7 @@
     <string name="net_mode_title">Network mode (WiFi)</string>
     <string name="net_mode_desc_on">On: Windows may connect directly over the same WiFi, no cable needed</string>
     <string name="net_mode_desc_off">Off: USB cable connections only (default, safer)</string>
-    <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.</string>
+    <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.\n\n⚠️ Security note: in WiFi mode the port is open to the whole local network, so in principle other devices on the same network could connect too (this version has no pairing code). Only use it on networks you trust (home / office).</string>
 
     <string name="manual_title">Connect to Windows manually</string>
     <string name="manual_desc">If the router blocks broadcasts or Windows cannot find this tablet: enter the Windows IP here and the tablet dials out to it (port 5000).</string>

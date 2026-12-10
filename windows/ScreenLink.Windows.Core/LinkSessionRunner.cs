@@ -1204,6 +1204,25 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _cts = null;
         _peersCts?.Dispose();
         _peersCts = null;
+
+        // ⚠️ **必须关掉监听器**。
+        //
+        // 以前 StopAsync / DisposeAsync 都不关它 → 停掉自动连接后，
+        // 监听 socket 仍然占着 0.0.0.0:5000：
+        //   * 端口不释放 → 别的实例起不来；
+        //   * 进来的连接会被 AcceptAsync 接走，但**没人消费也不释放**
+        //     → socket 句柄泄漏。
+        StopListener();
+    }
+
+    /// <summary>
+    /// 关掉"等平板主动连入"的监听器（并作废正在等的 accept）。
+    /// </summary>
+    private void StopListener()
+    {
+        try { _listener?.Stop(); } catch { }
+        _listener = null;
+        _pendingAccept = null;
     }
 
     /// <summary>
@@ -2885,10 +2904,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         }
 
         // 诊断：记一笔，确认按键确实到了 Windows 端（尤其是退格）
+        //
+        // ⚠️ **不要记录字符内容** —— 用户在任何一个密码框里刚开始输入时，
+        // 前 8 个字符会落到明文日志里。只记 vk 和按下/抬起就够了。
         _keyEventCount++;
         if (_keyEventCount <= 8 || _keyEventCount % 50 == 1)
         {
-            Log?.Invoke($"键盘事件: vk=0x{vkCode:X2} 字符={(unicodeChar > 0 ? ((char)unicodeChar).ToString() : "-")} " +
+            Log?.Invoke($"键盘事件: vk=0x{vkCode:X2} " +
                        $"{(down ? "按下" : "抬起")} 修饰={mods}");
         }
 
@@ -2952,7 +2974,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     {
         if (!down) return;
 
-        Log?.Invoke($"登录界面：缓冲按键 vk=0x{vkCode:X2} 字符={(unicodeChar > 0 ? ((char)unicodeChar).ToString() : "-")} " +
+        // ⚠️ **绝不记录字符内容** —— 这里缓冲的正是用户在 Windows 登录框里
+        // 敲的密码。写进日志就等于把登录密码明文留在磁盘上
+        // （%ProgramData%\ScreenLink\logs\agent-*.log，按天累积、不自动清理）。
+        // 只记 vk 和"已缓冲几个字符"。
+        Log?.Invoke($"登录界面：缓冲按键 vk=0x{vkCode:X2} " +
                    $"(已缓冲 {_credBuffer.Length} 字符)");
 
         // 30 秒没动静就丢弃（别把上一次的残留密码带进去）

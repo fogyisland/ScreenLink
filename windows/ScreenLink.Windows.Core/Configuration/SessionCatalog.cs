@@ -374,6 +374,23 @@ public static class SessionCatalog
         catch { return false; }
     }
 
+    /// <summary>
+    /// 这个清理请求有多久了（用来做超时兜底）。
+    ///
+    /// 用途：远程登录**失败**时不能一直留着明文密码 ——
+    /// 但也不能因为失败就马上删标记（登录可能只是慢）。
+    /// 超时（默认 10 分钟）后无条件清掉注册表里的密码。
+    /// </summary>
+    public static TimeSpan AutoLogonCleanupAge()
+    {
+        try
+        {
+            if (!File.Exists(AutoLogonCleanupPath)) return TimeSpan.Zero;
+            return DateTime.UtcNow - File.GetLastWriteTimeUtc(AutoLogonCleanupPath);
+        }
+        catch { return TimeSpan.Zero; }
+    }
+
     /// <summary>清掉清理请求标记。</summary>
     public static void ClearAutoLogonCleanup()
     {

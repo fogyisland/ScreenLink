@@ -219,6 +219,10 @@
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Conn_Wifi_Body2}"/>
 
+                        <TextBlock Text="{loc:Loc Key=Help_Conn_Wifi_Security_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Wifi_Security_Body}"/>
+
                         <Border Style="{StaticResource Note}">
                             <TextBlock Style="{StaticResource NoteText}"
                                        Text="{loc:Loc Key=Help_Conn_Note}"/>

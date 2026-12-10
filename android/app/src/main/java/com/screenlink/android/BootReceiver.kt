@@ -21,10 +21,13 @@ import android.util.Log
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != "android.intent.action.QUICKBOOT_POWERON" &&
-            intent.action != "com.htc.intent.action.QUICKBOOT_POWERON"
-        ) {
+        // ⚠️ 只认 BOOT_COMPLETED。
+        //
+        // 以前还认 QUICKBOOT_POWERON / com.htc.intent.action.QUICKBOOT_POWERON，
+        // 但那两个**不是系统保护广播** —— 任意 App 都能显式发给本 Receiver，
+        // 于是能在用户不知情时把服务拉起来（网络模式下 = 把 0.0.0.0:5000 打开）。
+        // 它们已经从 manifest 里删掉了，这里也一并去掉（小米平板本来就不发）。
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) {
             return
         }
 

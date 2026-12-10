@@ -196,6 +196,42 @@ internal static class Program
             return await SharedFolderLoopbackTest.RunAsync();
         }
 
+        // 文件名注入 / 路径逃逸的边界值实测
+        if (args.Length > 0 && args[0] == "fname")
+        {
+            return FileNameProbe.Run();
+        }
+
+        // 同上，但在真实文件系统上验证后果
+        if (args.Length > 0 && args[0] == "fname2")
+        {
+            return FileNameProbe2.Run();
+        }
+
+        // 专查 Windows 保留设备名（NUL/CON/COM1）导致的静默丢文件
+        if (args.Length > 0 && args[0] == "fname3")
+        {
+            return FileNameProbe3.Run();
+        }
+
+        // 复现「名为 NUL 的文件」在 Agent 完整落盘流程里的后果
+        if (args.Length > 0 && args[0] == "fname4")
+        {
+            return FileNameProbe4.Run();
+        }
+
+        // 验证 IPC 文件通道的 id 拼接能否越出配置目录
+        if (args.Length > 0 && args[0] == "ipc")
+        {
+            return IpcPathProbe.Run();
+        }
+
+        // 验证文件名净化确实挡住了危险名字
+        if (args.Length > 0 && args[0] == "fnamefix")
+        {
+            return FileNameFixProbe.Run();
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

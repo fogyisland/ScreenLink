@@ -55,17 +55,27 @@ android {
             if (keystoreProps.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("screenlink")
             }
+            // ⚠️ 开启 buildConfig 才能用 BuildConfig.DEBUG 判断构建类型 ——
+            //    MainActivity 靠它把「adb 调试后门」限制在 debug 构建里
+            //    （导出的 Activity 不校验调用方 = 任意 App 都能注入按键/CAD）。
+            buildConfigField("boolean", "ALLOW_DEBUG_TRIGGERS", "true")
         }
         release {
             isMinifyEnabled = false
             if (keystoreProps.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("screenlink")
             }
+            // 生产构建**禁止**调试触发（adb 注入按键 / CAD）。
+            buildConfigField("boolean", "ALLOW_DEBUG_TRIGGERS", "false")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

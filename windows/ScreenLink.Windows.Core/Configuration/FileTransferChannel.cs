@@ -47,11 +47,11 @@ public static class FileTransferChannel
 
     /// <summary>某个浏览请求对应的文件（每个请求一个文件，见类的注释）。</summary>
     public static string BrowseRequestPath(string id) =>
-        Path.Combine(OptionsStore.ConfigDirectory, BrowseRequestPrefix + id + ".json");
+        Path.Combine(OptionsStore.ConfigDirectory, BrowseRequestPrefix + SafeId(id) + ".json");
 
     /// <summary>某个浏览请求对应的结果文件。</summary>
     public static string BrowseResultPath(string id) =>
-        Path.Combine(OptionsStore.ConfigDirectory, BrowseResultPrefix + id + ".json");
+        Path.Combine(OptionsStore.ConfigDirectory, BrowseResultPrefix + SafeId(id) + ".json");
 
     /// <summary>平板发过来的文件落在哪（界面上的「打开接收目录」用它）。</summary>
     public static string ReceiveDirectory =>
@@ -76,6 +76,45 @@ public static class FileTransferChannel
     /// 通过 `--receive-dir` 传给代理，这里就是那个值的落点。
     /// </summary>
     public static string? ReceiveDirectoryOverride { get; set; }
+
+    /// <summary>
+    /// 把 id 净化成**只能落在配置目录里**的形式。
+    ///
+    /// ⚠️ 为什么必须净化（这是个真的提权原语，不是理论风险）：
+    ///
+    ///   1. C:\ProgramData\ScreenLink 的 ACL 里有
+    ///      BUILTIN\Users:(I)(CI)(WD,AD,WEA,WA)
+    ///      —— **普通本地用户有写权限 + 建子目录权限**（实测 icacls 确认）。
+    ///   2. 代理（Agent）是用 **winlogon 的 SYSTEM 令牌**启动的。
+    ///   3. 这个目录正是 Agent 读指令、写回执的地方，而
+    ///      BrowseRequest.Id / BrowseResult.Id 来自**请求 JSON 的内容**
+    ///      （不是文件名），也就是说完全由写请求文件的人控制。
+    ///
+    ///   于是 id = "..\..\..\..\Windows\Temp\pwned" 会让
+    ///   Path.Combine(ConfigDirectory, prefix + id + ".json")
+    ///   拼出 C:\Windows\Temp\pwned.json —— **以 SYSTEM 身份写到配置目录之外**。
+    ///   实测（MfTest.exe ipc）确认 4/4 种写法都能逃逸。
+    ///
+    /// 修法：id 只允许 32 位十六进制（我们生成的就是 Guid.NewGuid():N），
+    /// 其它一律退化成固定的非法标记 —— 路径就永远落在配置目录内。
+    /// </summary>
+    private static string SafeId(string id)
+    {
+        if (!string.IsNullOrEmpty(id) && id.Length == 32)
+        {
+            bool allHex = true;
+            for (int i = 0; i < id.Length; i++)
+            {
+                char c = id[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) { allHex = false; break; }
+            }
+            if (allHex) return id;
+        }
+        // 非法 id → 落到一个**固定的、不会与真实请求撞名**的文件名。
+        // 不抛异常：界面那边可能正在等这个结果，抛了反而让流程卡住。
+        return "invalid";
+    }
 
     // ---------------- 界面侧：发请求 ----------------
 

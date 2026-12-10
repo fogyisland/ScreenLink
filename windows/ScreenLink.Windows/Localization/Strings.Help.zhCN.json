@@ -37,6 +37,8 @@
   "Help_Conn_Wifi_Title": "只用 WiFi / 局域网",
   "Help_Conn_Wifi_Body": "平板不用插线，但要求电脑和平板在同一个局域网（同一个路由器）。",
   "Help_Conn_Wifi_Body2": "第一次要手动填 Windows 的 IP —— 界面「连接方式」页里会显示本机 IP。平板端在设置里填上就能连。",
+  "Help_Conn_Wifi_Security_Title": "WiFi 模式的安全边界",
+  "Help_Conn_Wifi_Security_Body": "WiFi 模式下 5000 端口对整个局域网开放，而**当前版本没有配对码**——同一网络里的其他设备理论上也能连上。所以：只在可信的网络（家里 / 办公室）里用；不用的时候把平板端的「网络模式」关掉（平板设置面板里）。USB 线连接没有这个问题（端口只对本机回环开放）。",
   "Help_Conn_Note": "WiFi 的延迟比 USB 高，画面也会有轻微压缩感。对延迟敏感（比如玩游戏、拖窗口）建议用 USB。",
   "Help_Conn_Tablet_Title": "平板端也能改",
   "Help_Conn_Tablet_Body": "平板上的设置面板里也有「连接方式」开关，默认关着（只用 USB）。要在平板上切 WiFi，得先在 Windows 端把模式改成「自动」或「只用 WiFi」，否则那一项是灰的。",

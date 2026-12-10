@@ -146,6 +146,17 @@ public sealed class ScreenLinkWorker : BackgroundService
             ? "已开启 SoftwareSASGeneration=3（允许软件生成 SAS）"
             : "开启 SoftwareSASGeneration 失败（SendSAS 可能不生效）");
 
+        // 收紧配置目录的 ACL ——
+        //
+        // ⚠️ 这个目录就是**界面 ↔ 代理的 IPC 通道**，而代理是 SYSTEM 身份。
+        //    %ProgramData% 默认给 BUILTIN\Users 写权限（继承来的），
+        //    任何本地用户都能往里丢请求，让 SYSTEM 身份的代理去读任意本地文件。
+        //    收紧成"写权限只给当前登录的用户"之后，这条路就断了。
+        //
+        // 放在这里（服务 = SYSTEM）是因为改 ACL 需要权限。
+        // 失败也不影响功能 —— 那时保持原样并记日志。
+        RefreshConfigDirectoryAcl();
+
         // 清理上一次残留的代理进程。
         // 服务被强杀（Stop-Service -Force）时它来不及回收子进程，
         // 残留的代理会和新拉起的抢平板连接，导致画面异常。
@@ -206,16 +217,40 @@ public sealed class ScreenLinkWorker : BackgroundService
                 WriteLog($"Ctrl+Alt+Del（控制台会话）: {detail}");
             }
 
+            // 配置目录的 ACL 要**跟着登录状态走**：
+            // 有人登录 → 给那个人写权限（界面进程要用）；
+            // 人走了 → 收回来。
+            // 每 5 秒看一眼就够（ACL 改动有开销，不能每秒做）。
+            if (++tick % 5 == 0) RefreshConfigDirectoryAcl();
+
             // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
+            //
+            // ⚠️ 顺序很重要：**必须登录成功才清标记**。
+            //   以前是无条件先 ClearAutoLogonCleanup() 再判断成功与否 ——
+            //   于是「密码输错」这条路径上标记被消费掉了，
+            //   明文密码就**永远留在 HKLM\...\Winlogon\DefaultPassword** 里
+            //   （任何能读注册表的本地进程都拿得到）。
+            //
+            // 现在：成功 → 清配置 + 清标记；
+            //       失败 → 保留标记继续等，但超过 10 分钟就无条件清掉
+            //               （不能让明文密码无限期留着）。
             if (SessionCatalog.HasAutoLogonCleanupRequest())
             {
-                SessionCatalog.ClearAutoLogonCleanup();
                 int console = (int)Win32.WTSGetActiveConsoleSessionId();
                 string consoleUser = Win32.GetSessionUserName(console);
                 if (!string.IsNullOrEmpty(consoleUser))
                 {
                     Win32.ClearAutoLogon();
+                    SessionCatalog.ClearAutoLogonCleanup();
                     WriteLog($"远程登录成功（控制台会话已有用户 {consoleUser}），已清除自动登录配置里的密码");
+                }
+                else if (SessionCatalog.AutoLogonCleanupAge() > TimeSpan.FromMinutes(10))
+                {
+                    // 超时兜底：登录没成功（密码错 / 用户取消了），
+                    // 但明文密码不能一直留在注册表里。
+                    Win32.ClearAutoLogon();
+                    SessionCatalog.ClearAutoLogonCleanup();
+                    WriteLog("远程登录超时（10 分钟未登录成功），已清除自动登录配置里的密码");
                 }
             }
 
@@ -261,6 +296,45 @@ public sealed class ScreenLinkWorker : BackgroundService
     }
 
     // ---------- 文件日志 ----------
+
+    /// <summary>
+    /// 收紧配置目录的 ACL（写权限只给当前登录的用户）。
+    ///
+    /// ⚠️ **必须跟着登录状态动态重算**：
+    ///   * 服务启动时可能**还没人登录** → 那时按空列表收紧，
+    ///     界面进程（跑在登录用户下）就写不进去了 → 整个应用像坏了；
+    ///   * 人换了 / 走了 → 权限也要跟着换。
+    ///
+    /// 所以这里每次都重新枚举会话里的用户，集合没变就不动 ACL
+    /// （改 ACL 有文件系统的开销，不能每秒做）。
+    /// </summary>
+    private void RefreshConfigDirectoryAcl()
+    {
+        try
+        {
+            var users = new List<string>();
+            foreach (var s in SessionAgentManager.EnumerateSessions())
+            {
+                if (!string.IsNullOrWhiteSpace(s.UserName) &&
+                    !s.UserName.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                    users.Add(s.UserName);
+            }
+            users.Sort(StringComparer.OrdinalIgnoreCase);
+
+            string key = string.Join("|", users);
+            if (key == _lastAclUsers) return;      // 没变化 → 不动
+            _lastAclUsers = key;
+
+            ConfigDirectoryAcl.RestrictToUsers(users, WriteLog);
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"更新配置目录权限失败（不影响功能）：{ex.Message}");
+        }
+    }
+
+    /// <summary>上一次应用 ACL 时的登录用户集合（用来判断要不要重算）。</summary>
+    private string _lastAclUsers = "";
 
     /// <summary>
     /// session0 模式：服务自己采集 Session 0 的桌面并推流。

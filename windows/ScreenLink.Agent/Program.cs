@@ -358,7 +358,11 @@ internal static class Program
                 {
                     string recvDir = FileTransferChannel.ReceiveDirectory;
                     Directory.CreateDirectory(recvDir);
-                    finalPath = UniquePath(Path.Combine(recvDir, Path.GetFileName(name)));
+                    // ⚠️ 必须净化：对端给的名字可能是 ".."（Path.GetFileName 挡不住，
+                    //    会落到接收目录的上一层）、"NUL"（写进空设备 → 磁盘上没文件
+                    //    但照样回 Ack）、含控制字符（伪造日志/UI）等。
+                    //    实测见 MfTest.exe fname / fname4。
+                    finalPath = UniquePath(Path.Combine(recvDir, SafeFileName.Sanitize(name)));
 
                     try
                     {
@@ -1409,7 +1413,11 @@ internal static class Program
                 {
                     string recvDir = FileTransferChannel.ReceiveDirectory;
                     Directory.CreateDirectory(recvDir);
-                    finalPath = UniquePath(Path.Combine(recvDir, Path.GetFileName(name)));
+                    // ⚠️ 必须净化：对端给的名字可能是 ".."（Path.GetFileName 挡不住，
+                    //    会落到接收目录的上一层）、"NUL"（写进空设备 → 磁盘上没文件
+                    //    但照样回 Ack）、含控制字符（伪造日志/UI）等。
+                    //    实测见 MfTest.exe fname / fname4。
+                    finalPath = UniquePath(Path.Combine(recvDir, SafeFileName.Sanitize(name)));
                     try
                     {
                         File.Move(tempPath, finalPath, overwrite: false);

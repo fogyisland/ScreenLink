@@ -1054,12 +1054,30 @@ class ScreenLinkService : Service() {
 
                 val socket = server.accept()
                 handleSession(socket)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // ⚠️ 必须是 **Throwable** 而不是 Exception！
+                //
+                // OutOfMemoryError（畸形帧声明了超大 count 时）**不是 Exception**，
+                // `catch (e: Exception)` 抓不到 → 异常穿透 acceptLoop，
+                // 线程直接终止。而 serverRunning 标志还是 true，
+                // 于是 startServer() / resumeListening() 都认为"一切正常"而不重启
+                // —— 一条畸形帧就能让投屏功能永久失效，只能杀进程。
+                //
+                // 抓 Throwable 保证循环能继续（下一轮重新 bind）。
+                if (e is OutOfMemoryError) {
+                    // OOM 时 JVM 状态可能已经不可靠，尽量少干活：
+                    // 不发状态、不打堆栈（打堆栈也要分配内存），只记一行。
+                    Log.e(TAG, "accept 循环内存不足，已重启监听")
+                    try { System.gc() } catch (ignored: Throwable) { }
+                    sleepQuietly(1000)
+                    continue
+                }
+                val ex = e as? Exception
                 if (serverRunning && !rebindRequested) {
-                    Log.e(TAG, "accept 循环异常: ${e.message}")
+                    Log.e(TAG, "accept 循环异常: ${ex?.message ?: e.javaClass.simpleName}")
                     publishState(
                         phase = LinkState.Phase.ERROR,
-                        message = str(R.string.svc_error, e.message ?: "")
+                        message = str(R.string.svc_error, ex?.message ?: "")
                     )
                 }
                 sleepQuietly(if (rebindRequested) 150 else 1000)
@@ -1282,6 +1300,19 @@ class ScreenLinkService : Service() {
                         synchronized(fileTransferLock) {
                             // 上一条没收完的（异常断开）先关掉
                             try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+                            // ⚠️ **还要把上一轮的 .part 删掉**。
+                            //
+                            // 以前只 close 了流、没删文件，`receivingFilePath` 随后
+                            // 被新路径覆盖 → 旧 .part **永远不会被删**（连断线时的
+                            // finally 清理都救不回来，它只删"当前"那个路径）。
+                            //
+                            // 后果：
+                            //  · 丢数据：对端发 100MB 再发第二个 FileBegin（不发 End），
+                            //    第一份数据彻底消失，而对端可能还以为在正常传输；
+                            //  · 磁盘垃圾：这些 .recv-*.part 被列表逻辑**主动隐藏**
+                            //    （FileBrowser / MainActivity 都过滤了它们），
+                            //    用户在 App 里看不到也删不掉 → 反复触发即可无感占满存储。
+                            receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
 
                             receivingFileName = fileName
                             receivingFileSize = totalSize
@@ -1305,19 +1336,52 @@ class ScreenLinkService : Service() {
 
                     MsgType.FILE_CHUNK -> {
                         // 接收方：追加写入
+                        //
+                        // ⚠️ 必须有**大小上限**：
+                        //   以前 receivingFileSize（对端声明的总大小）只存不用，
+                        //   落盘时既不校验累计字节、也不看剩余空间 ——
+                        //   对端声明 1 字节然后发 100GB，就能把平板存储写满
+                        //   （此时平板正在投屏，属于不可用状态）。
                         val out = synchronized(fileTransferLock) { receivingFileOutput }
                         if (out != null) {
-                            try {
-                                out.write(frame.payload)
-                                synchronized(fileTransferLock) { receivingFileBytes += frame.payload.size }
-                            } catch (e: Exception) {
-                                // 磁盘满等 —— 别让后面拿残文件回 Ack
-                                Log.w(TAG, "写接收文件失败: ${e.message}")
+                            val declared = synchronized(fileTransferLock) { receivingFileSize }
+                            val received = synchronized(fileTransferLock) { receivingFileBytes }
+
+                            val overDeclared = declared > 0 && received + frame.payload.size > declared
+                            val overLimit = received + frame.payload.size > MAX_RECEIVE_BYTES
+                            val noSpace = try {
+                                val dir = getExternalFilesDir(null)
+                                dir != null && dir.usableSpace < frame.payload.size + 16L * 1024 * 1024
+                            } catch (ignored: Exception) { false }
+
+                            if (overDeclared || overLimit || noSpace) {
+                                val why = when {
+                                    overDeclared -> "超出对端声明的大小（$declared 字节）"
+                                    overLimit -> "超出单次传输上限（$MAX_RECEIVE_BYTES 字节）"
+                                    else -> "接收目录剩余空间不足"
+                                }
+                                Log.w(TAG, "中止接收：$why")
                                 synchronized(fileTransferLock) {
                                     try { receivingFileOutput?.close() } catch (ignored: Exception) { }
                                     receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
                                     receivingFileOutput = null
                                     receivingFilePath = null
+                                    receivingFileBytes = 0
+                                }
+                                fileTransferActive = false
+                            } else {
+                                try {
+                                    out.write(frame.payload)
+                                    synchronized(fileTransferLock) { receivingFileBytes += frame.payload.size }
+                                } catch (e: Exception) {
+                                    // 磁盘满等 —— 别让后面拿残文件回 Ack
+                                    Log.w(TAG, "写接收文件失败: ${e.message}")
+                                    synchronized(fileTransferLock) {
+                                        try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+                                        receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
+                                        receivingFileOutput = null
+                                        receivingFilePath = null
+                                    }
                                 }
                             }
                         }
@@ -1480,7 +1544,12 @@ class ScreenLinkService : Service() {
      */
     private fun uniqueReceiveTarget(dir: File?, name: String): File? {
         if (dir == null) return null
-        val safe = File(name).name
+        // ⚠️ 必须净化（对端给的名字不可信）：
+        //   ".."  → File(name).name 挡不住 → 写进接收目录的**上一层**
+        //   含换行 → **日志伪造** + UI 文本伪造
+        //   超长名 → 落盘抛异常 → 文件永远停在 .part
+        // 两端规则必须一致（Windows 端是 SafeFileName.cs）。
+        val safe = SafeFileName.sanitize(name)
         val picked = com.screenlink.android.ui.UniqueName.pick(safe) { n ->
             File(dir, n).exists()
         }
@@ -1993,6 +2062,15 @@ class ScreenLinkService : Service() {
          * 永远停在 true —— 那样文件面板会一直提示「传输中」，再也发不出东西。
          */
         private const val FILE_ACK_TIMEOUT_MS = 120_000L
+
+        /**
+         * 单次接收的大小上限（字节）。
+         *
+         * ⚠️ 以前接收端**完全不限制**大小：对端声明 1 字节然后一直发，
+         * 平板的存储会被写满（此时正在投屏，系统开始杀进程 → 不可用状态）。
+         * 4GB 足够传任何视频/文档了。
+         */
+        private const val MAX_RECEIVE_BYTES = 4L * 1024 * 1024 * 1024
 
         private const val CHANNEL_ID = "screenlink_service"
 

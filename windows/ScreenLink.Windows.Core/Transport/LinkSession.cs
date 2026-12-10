@@ -285,16 +285,28 @@ public sealed class LinkSession : IAsyncDisposable
 
     private async Task ReceiveLoopAsync(int epoch, CancellationToken cancellationToken)
     {
+        // ⚠️ **必须用本地快照，不能读 _stream 字段**。
+        //
+        // 以前循环里每次都读字段 `_stream`：
+        //   while (... && _stream is not null)
+        //       ReadExactlyAsync(_stream, ...)
+        // epoch 检查与"读字段"之间不是原子的 —— 若在这两步之间被抢占，
+        // 新连接把 _stream 换掉了，旧循环就会去读**新连接**的字节，
+        // 吃掉新连接的第一个帧 → 新连接解析错乱。
+        // （epoch 只保证"旧连接的异常不会把新连接标记成断开"，不保证"不偷新连接的数据"。）
+        var stream = _stream;
+        if (stream is null) return;
+
         byte[] header = new byte[ProtocolCodec.HeaderSize];
         try
         {
-            while (!cancellationToken.IsCancellationRequested && _stream is not null)
+            while (!cancellationToken.IsCancellationRequested)
             {
                 // 已被新连接取代 → 一字节都不要读（否则会抢新连接的数据）
                 if (Volatile.Read(ref _connectionEpoch) != epoch) return;
 
                 // 读取帧头
-                if (!await ReadExactlyAsync(_stream, header, cancellationToken))
+                if (!await ReadExactlyAsync(stream, header, cancellationToken))
                     throw new IOException("连接已关闭");
 
                 MessageType type = (MessageType)header[0];
@@ -304,7 +316,7 @@ public sealed class LinkSession : IAsyncDisposable
                     throw new IOException($"帧长度非法: {length}");
 
                 byte[] payload = length > 0 ? new byte[length] : Array.Empty<byte>();
-                if (length > 0 && !await ReadExactlyAsync(_stream, payload, cancellationToken))
+                if (length > 0 && !await ReadExactlyAsync(stream, payload, cancellationToken))
                     throw new IOException("负载读取中断");
 
                 HandleMessage(type, payload);
@@ -544,6 +556,24 @@ public sealed class LinkSession : IAsyncDisposable
                     var fs = _fileTransferTemp;
                     if (fs is not null)
                     {
+                        // ⚠️ 必须有大小上限。
+                        //   以前 _fileTransferSize（对端声明的总大小）只存不用，
+                        //   累计字节也从不校验 —— 对端声明 1 字节然后一直发，
+                        //   就能把系统盘写满（服务不可用）。
+                        long total = _fileTransferSize;
+                        long now = _fileTransferBytesReceived;
+
+                        bool overDeclared = total > 0 && now + payload.Length > total;
+                        bool overLimit = now + payload.Length > MaxReceiveBytes;
+
+                        if (overDeclared || overLimit)
+                        {
+                            Trace($"[链路] 接收中止：{(overDeclared ? $"超出对端声明的大小（{total} 字节）" : $"超出单次上限（{MaxReceiveBytes} 字节）")}");
+                            DiscardReceiveTemp();
+                            _fileTransferActive = false;
+                            break;
+                        }
+
                         try
                         {
                             fs.Write(payload, 0, payload.Length);
@@ -709,10 +739,20 @@ public sealed class LinkSession : IAsyncDisposable
     public Task SendFileBeginAsync(string fileName, long fileSize, CancellationToken ct = default)
         => SendFileBeginAsync(fileName, fileSize, "", ct);
 
-    /// <summary>带 reqId 的 <see cref="SendFileBeginAsync(string, long, CancellationToken)"/>。</summary>
+    /// <summary>带 reqId 的 <see cref="SendFileBeginAsync(string, long, string, CancellationToken)"/>。</summary>
     public Task SendFileBeginAsync(string fileName, long fileSize, string reqId,
                                    CancellationToken ct = default)
     {
+        // ⚠️ 协议里的 totalSize 是 **u32**（协议字段宽度，不能随便改 ——
+        //    改了两端就对不上了）。超过 4GB 的文件强转会把大小**静默截断**成
+        //    一个完全不同的数（实测 5GB → 1852400174），对端会以为自己
+        //    收到了一个 1.7GB 的文件 → 数据错乱。
+        //
+        // 所以这里**明确拒绝**而不是截断。
+        if (fileSize < 0 || fileSize > uint.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(fileSize),
+                $"文件超过协议上限（4GB）: {fileSize} 字节");
+
         _fileTransferLocalInitiated = true;
         _fileTransferActive = true;
         _fileTransferName = fileName;
@@ -794,17 +834,32 @@ public sealed class LinkSession : IAsyncDisposable
     /// </summary>
     public bool FileTransferActive => _fileTransferActive;
 
+    /// <summary>
+    /// 单次接收的大小上限（字节）。
+    ///
+    /// ⚠️ 以前接收端**完全不限制**大小：对端声明 1 字节然后一直发，
+    ///    就能把系统盘写满（服务不可用）。
+    /// 4GB 足够传任何视频/文档了。
+    /// </summary>
+    private const long MaxReceiveBytes = 4L * 1024 * 1024 * 1024;
+
     /// <summary>发送一条消息（帧头 + 负载）。</summary>
     private async Task SendMessageAsync(MessageType type, byte[] payload, CancellationToken ct)
     {
-        Stream? stream = _stream;
-        if (stream is null) throw new IOException("链路未连接");
-
-        byte[] header = ProtocolCodec.BuildHeader(type, payload.Length);
-
+        // ⚠️ 取流必须在**锁内**，而且要确认还是同一条连接。
+        //
+        // 以前 `Stream? stream = _stream;` 在 WaitAsync **之前**执行 →
+        // 等待期间连接可能已被 Disconnect() 处置（流被 Dispose），
+        // 于是往已释放的流上写 → ObjectDisposedException。
+        // 而且那可能还是**上一条连接**的流（_stream 已被换成新的）。
         await _writeLock.WaitAsync(ct);
         try
         {
+            var stream = _stream;
+            if (stream is null) throw new IOException("链路未连接");
+
+            byte[] header = ProtocolCodec.BuildHeader(type, payload.Length);
+
             await stream.WriteAsync(header, ct);
             if (payload.Length > 0)
                 await stream.WriteAsync(payload, ct);

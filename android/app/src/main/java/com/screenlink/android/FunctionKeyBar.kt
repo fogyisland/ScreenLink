@@ -44,6 +44,13 @@ class FunctionKeyBar(context: Context) : LinearLayout(context) {
     var pendingModifiers: Int = 0
         private set
 
+    /**
+     * 连发用的 Handler（**整个栏共用一个**）。
+     *
+     * 栏被隐藏/移除时用它 `removeCallbacksAndMessages(null)` 一次性停掉所有连发。
+     */
+    private var repeatHandler: Handler? = null
+
     private val modifierButtons = HashMap<Int, Button>()
 
     init {
@@ -130,7 +137,7 @@ class FunctionKeyBar(context: Context) : LinearLayout(context) {
      *    所以这里要自己补上触觉反馈。
      */
     private fun enableRepeat(button: Button, action: () -> Unit) {
-        val handler = Handler(Looper.getMainLooper())
+        val handler = repeatHandler ?: Handler(Looper.getMainLooper()).also { repeatHandler = it }
         var last = 0L
         var downAt = 0L
         var repeat: Runnable? = null
@@ -144,6 +151,17 @@ class FunctionKeyBar(context: Context) : LinearLayout(context) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     val r = object : Runnable {
                         override fun run() {
+                            // ⚠️ 视图已经不可见（被设成 GONE）就**必须停** ——
+                            //    GONE 的 View 不再接收触摸事件 → 收不到 ACTION_UP →
+                            //    连发就永远停不下来（Windows 上会一直重复按同一个键，
+                            //    而用户已经看不到功能键行了，完全无法察觉或停止）。
+                            //
+                            //    触发路径：按住功能键 + 另一根手指点顶栏「全屏」→
+                            //    applyChrome() 把功能键行设成 GONE。
+                            if (!v.isShown || !v.isEnabled) {
+                                repeat = null
+                                return
+                            }
                             val now = System.currentTimeMillis()
                             // 到了连发时机才发；没到就继续等（**一定要继续 post**，
                             // 否则第一次判断差几毫秒，连发就永远启动不了）
@@ -166,6 +184,29 @@ class FunctionKeyBar(context: Context) : LinearLayout(context) {
             }
             false
         }
+    }
+
+    /**
+     * 视图被隐藏时**停掉所有连发**。
+     *
+     * 覆写 setVisibility 是必须的：GONE 的 View 收不到 ACTION_UP，
+     * 连发的 Runnable 就永远留在 Handler 队列里 —— 既会持续往 Windows 注入按键，
+     * 又会持有 Activity 的引用导致它无法回收。
+     */
+    override fun setVisibility(visibility: Int) {
+        super.setVisibility(visibility)
+        if (visibility != VISIBLE) stopRepeats()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopRepeats()
+        super.onDetachedFromWindow()
+    }
+
+    /** 停掉所有正在进行的连发。 */
+    private fun stopRepeats() {
+        repeatHandler?.removeCallbacksAndMessages(null)
+        repeatHandler = null
     }
 
     private fun dp(v: Float): Int =

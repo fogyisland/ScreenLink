@@ -14,9 +14,12 @@ namespace ScreenLink.Windows.Core.Transport;
 /// 相对路径的第一段是「共享目录的 id」，由 PC 端按配置顺序生成：
 ///   `share0` / `share1` / ...  →  <see cref="ServiceOptions.SharedFolders"/> 里对应的那条。
 ///
-/// ⚠️ 所有路径最后都要过 <see cref="Resolve"/> 的**规范化前缀比对**：
-///    光靠协议层拒 `..` 是不够的（符号链接、`C:\a\..\..\b`、大小写差异都能绕过），
-///    必须拿 canonical 路径跟共享目录的 canonical 路径比前缀。
+/// ⚠️ 所有路径最后都要过 <see cref="Resolve"/> 的两道检查：
+///    ① **规范化前缀比对**（挡 `C:\a\..\..\b` 这类写法）；
+///    ② **每一段都不能是 reparse point**（挡 junction / 符号链接）。
+///    ⚠️ 只做 ① 是不够的 —— `Path.GetFullPath` 只做**词法**规范化，
+///    **不解析 reparse point**，实测共享目录里放一个指向 System32 的
+///    junction 就能绕过（见 <see cref="Resolve"/> 的注释）。
 /// </summary>
 public sealed class SharedFolderBrowser
 {
@@ -115,11 +118,76 @@ public sealed class SharedFolderBrowser
                 ? canonRoot
                 : canonRoot + Path.DirectorySeparatorChar;
 
-            return canonFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? canonFile : null;
+            if (!canonFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+
+            // ⚠️⚠️ 光靠 GetFullPath **挡不住 junction / symlink**。
+            //
+            // GetFullPath 只做**词法**规范化（消 ..、消重复分隔符），
+            // **不解析 reparse point**（junction / 符号链接 / 挂载点）。
+            // 实测（MfTest.exe sharedir）：共享目录里放一个指向
+            // C:\Windows\System32 的 junction，前缀比对**照样通过**，
+            // 于是能列出 System32 的 4755 项并下载里面的 hosts 文件。
+            //
+            // 所以这里补一道：路径的**每一段**都不能是 reparse point。
+            // 保守但有效 —— 共享目录里出现 junction 本来就不常见。
+            if (HasReparsePoint(share.FullPath, canonFile)) return null;
+
+            return canonFile;
         }
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 路径上有没有 reparse point（junction / 符号链接 / 挂载点）。
+    ///
+    /// 从共享目录根开始，逐段检查每一级目录的属性。
+    /// 找到目标文件本身是 reparse point 也要挡（文件级符号链接）。
+    /// </summary>
+    private static bool HasReparsePoint(string root, string fullPath)
+    {
+        try
+        {
+            string rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+
+            // 目标本身
+            try
+            {
+                var attr = File.GetAttributes(fullPath);
+                if ((attr & FileAttributes.ReparsePoint) != 0) return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch { /* 拿不到属性就当没有 */ }
+
+            // 逐级目录
+            string cur = rootFull;
+            string rel = fullPath.Length > rootFull.Length
+                ? fullPath[(rootFull.Length + 1)..]
+                : "";
+
+            foreach (string seg in rel.Split(
+                         new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                cur = Path.Combine(cur, seg);
+                try
+                {
+                    var attr = File.GetAttributes(cur);
+                    if ((attr & FileAttributes.ReparsePoint) != 0) return true;
+                }
+                catch (FileNotFoundException) { return false; }
+                catch (DirectoryNotFoundException) { return false; }
+                catch { /* 拿不到属性就当没有 */ }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;   // 判不出来一律当成有 reparse point（保守）
         }
     }
 

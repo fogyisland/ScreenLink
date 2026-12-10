@@ -55,6 +55,22 @@ import com.screenlink.android.ui.VideoGeometry
 class MainActivity : Activity(), ScreenLinkService.Listener {
 
     /**
+     * 这个构建**允不允许**调试触发（adb 注入文本 / Ctrl+Alt+Del）。
+     *
+     * ⚠️ 为什么要在构建层面区分：
+     *    MainActivity 是 exported=true（LAUNCHER 必需），而调试触发器
+     *    **不校验调用方** —— 平板上任意 App 都能
+     *    `am start -n com.screenlink.android/.MainActivity --es text "..."`
+     *    把文本注入到 Windows 会话，或 `--ez cad true` 触发安全注意序列。
+     *    生产构建里这等于一条从平板侧跨到 PC 侧的输入注入通道。
+     *
+     *    自动化脚本确实需要它，但那只在开发机上有意义 → 由 buildType 决定。
+     */
+    private val isDebugBuild: Boolean =
+        try { com.screenlink.android.BuildConfig.ALLOW_DEBUG_TRIGGERS }
+        catch (e: Throwable) { false }
+
+    /**
      * 按保存的语言偏好覆盖 Configuration（中文 / English / 跟随系统）。
      *
      * MainActivity 是 `android.app.Activity`、项目**没有 androidx**，所以用不了
@@ -316,8 +332,22 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         handleTextIntent(intent)
     }
 
-    /** 处理 "--ez cad true" 的 adb 触发。 */
+    /**
+     * 处理 "--ez cad true" 的 adb 触发。
+     *
+     * ⚠️ **只在 debug 构建里生效**。
+     *
+     * MainActivity 是 exported=true（LAUNCHER 必须），而这里**不校验调用方** ——
+     * 平板上任意 App 都能：
+     *   am start -n com.screenlink.android/.MainActivity --ez cad true
+     * 把 Ctrl+Alt+Del 注入到 Windows 会话；--es text 更是能注入任意文本。
+     * 这是**调试后门被留在了生产构建里**（Windows 那边本来已登录且是高权限，
+     * 所以这是一条从平板侧跨到 PC 侧的输入注入通道）。
+     *
+     * 自动化/远程脚本确实需要这个能力，但那只在开发机上有意义。
+     */
     private fun handleCadIntent(intent: Intent?) {
+        if (!isDebugBuild) return
         if (intent?.getBooleanExtra("cad", false) != true) return
         // 延迟一点：等 service 连上 Windows 端
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
@@ -1499,8 +1529,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     /** 退出小窗的重试次数。 */
     private var smallWindowRetries = 0
 
-    /** 处理 "--es text ..." 的 adb 触发（模拟输入法提交一段文本）。 */
+    /**
+     * 处理 "--es text ..." 的 adb 触发（模拟输入法提交一段文本）。
+     *
+     * ⚠️ **只在 debug 构建里生效** —— 理由同 [handleCadIntent]：
+     * 导出的 Activity 不校验调用方 = 平板上任意 App 都能往 Windows 注入文本。
+     */
     private fun handleTextIntent(intent: Intent?) {
+        if (!isDebugBuild) return
         val text = intent?.getStringExtra("text") ?: return
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             service?.sendText(text)
@@ -2169,7 +2205,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         layout.addView(userBox)
         layout.addView(pwdBox)
 
-        android.app.AlertDialog.Builder(this)
+        val dialog = android.app.AlertDialog.Builder(this)
             .setTitle(getString(R.string.logon_title))
             .setMessage(getString(R.string.logon_message))
             .setView(layout)
@@ -2183,6 +2219,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             }
             .setNegativeButton(getString(R.string.action_cancel), null)
             .show()
+
+        // ⚠️ 必须加 FLAG_SECURE —— 不加的话：
+        //   ① 系统截屏/录屏（以及 adb shell screencap）会把**明文密码**拍进去；
+        //   ② 最近任务的缩略图会把密码框内容固化下来。
+        // 投屏产品本来就不该被截屏外传，所以这里对整个窗口都设。
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     /** 当前是不是小窗/分屏运行（提示用）。 */
