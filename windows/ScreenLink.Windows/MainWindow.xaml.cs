@@ -846,6 +846,18 @@ public partial class MainWindow : Window
     /// 代理每 10 秒把统计写进 health 文件（SessionCatalog.WriteHealth），
     /// 这里每 2 秒读一次（比代理的写入频率高，读到旧值也无所谓）。
     /// </summary>
+    /// <summary>上次从健康文件看到的显示器列表（用来判断要不要刷新下拉）。</summary>
+    private string _lastHealthDisplaysKey = "";
+
+    /// <summary>
+    /// 代理会话的显示器几何信息（`agent-health.txt` 的 `Displays`）。
+    ///
+    /// ⚠️ `BuildTarget()` 建采集目标时**必须用这份**，不能用
+    ///    `ScreenCapture.ListDisplays()` —— 后者列的是**界面进程所在会话**
+    ///    的显示器，而采集发生在代理会话（常常不是同一个会话）。
+    /// </summary>
+    private List<ScreenLink.Windows.Core.Configuration.SessionCatalog.HealthDisplay> _healthDisplays = new();
+
     private void StartStatusPolling()
     {
         var timer = new System.Windows.Threading.DispatcherTimer
@@ -917,6 +929,22 @@ public partial class MainWindow : Window
             healthStale = false;
 
             RefreshDisplayModeUi(health);
+
+            // ⚠️ 显示器列表变化时**刷新下拉框** ——
+            //    代理会话里插拔了显示器 / 用户点了「扫描」之后，
+            //    新的列表会写进健康文件；这里检测到就重建下拉，
+            //    否则用户看到的还是旧列表（P1 的另一半）。
+            string displaysKey = string.Join("|", health.Displays.Select(d =>
+                $"{d.Index}:{d.Width}x{d.Height}:{d.IsPrimary}:{d.DeviceString}"));
+            if (displaysKey != _lastHealthDisplaysKey)
+            {
+                _lastHealthDisplaysKey = displaysKey;
+                if (health.Displays.Count > 0 && DisplayCombo is not null)
+                {
+                    int? preserve = (DisplayCombo.SelectedItem as DisplayChoice)?.Index;
+                    InitDisplayCombo(preserve);
+                }
+            }
 
             // ─────────────────────────────────────────────────────────────
             // 「停在登录界面，点不动」警告
@@ -1608,6 +1636,14 @@ public partial class MainWindow : Window
     /// <summary>
     /// 填显示器的下拉框。
     ///
+    /// ⚠️ **优先用代理会话的列表**（agent-health.txt 里的 Displays）——
+    ///    采集发生在代理进程里，而它通常跑在与界面不同的会话
+    ///    （服务用 SYSTEM 令牌拉进控制台会话，界面可能在 RDP 会话）。
+    ///    界面自己 ScreenCapture.ListDisplays() 列出来的是**本会话**的屏，
+    ///    选了以后代理找不到那块屏 → 不生效（P1）。
+    ///
+    ///    只有当健康文件还没数据（服务没跑 / 本窗口自己在推流）时才退回本地枚举。
+    ///
     /// 只有**真的连着**的显示器才算数 —— 没插显示器的输出口
     /// 分辨率是 0×0，选了也是黑屏。
     ///
@@ -1623,11 +1659,22 @@ public partial class MainWindow : Window
             new() { Index = -1, Display = Loc.Get("Main_Display_All"), Detail = "" },
         };
 
+        // ① 首选：代理写进健康文件的列表（= 真正能采集的屏）
+        var healthDisplays = new List<ScreenLink.Windows.Core.Configuration.SessionCatalog.HealthDisplay>();
         try
         {
-            foreach (var d in ScreenCapture.ListDisplays()
-                         .Where(d => d.IsAttached && d.Width > 0 && d.Height > 0)
-                         .OrderByDescending(d => d.IsPrimary))
+            var health = ScreenLink.Windows.Core.Configuration.SessionCatalog.ReadHealth(15_000);
+            if (health is not null) healthDisplays.AddRange(health.Displays);
+        }
+        catch { /* 健康文件读不到就退回本地 */ }
+
+        // 记下来：BuildTarget() 里要用它的 Left/Top/Width/Height 建采集目标
+        _healthDisplays = healthDisplays;
+
+        if (healthDisplays.Count > 0)
+        {
+            foreach (var d in healthDisplays.Where(d => d.Width > 0 && d.Height > 0)
+                                            .OrderByDescending(d => d.IsPrimary))
             {
                 string kind = d.IsPrimary ? Loc.Get("Main_Display_Primary") : Loc.Get("Main_Display_Secondary");
                 items.Add(new DisplayChoice
@@ -1639,9 +1686,29 @@ public partial class MainWindow : Window
                 });
             }
         }
-        catch (Exception ex)
+        else
         {
-            AppendLog(Loc.Get("Main_Log_EnumDisplaysFailed", ex.Message));
+            // ② 退回：本地枚举（服务没跑 / 本窗口自己推流时）
+            try
+            {
+                foreach (var d in ScreenCapture.ListDisplays()
+                             .Where(d => d.IsAttached && d.Width > 0 && d.Height > 0)
+                             .OrderByDescending(d => d.IsPrimary))
+                {
+                    string kind = d.IsPrimary ? Loc.Get("Main_Display_Primary") : Loc.Get("Main_Display_Secondary");
+                    items.Add(new DisplayChoice
+                    {
+                        Index = d.Index,
+                        DeviceName = d.DeviceName,
+                        Display = $"{kind} · {d.DeviceString}",
+                        Detail = $"{d.Width}×{d.Height}",
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog(Loc.Get("Main_Log_EnumDisplaysFailed", ex.Message));
+            }
         }
 
         _displayItems.Clear();
@@ -1687,6 +1754,28 @@ public partial class MainWindow : Window
         UpdateDisplayHint();
         ApplyTargetToRunner();
         SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
+    }
+
+    /// <summary>
+    /// 用户点「扫描」：界面自己枚举不到代理会话的屏，
+    /// 写一个 flag 请 Agent 重新枚举并把结果写回健康文件。
+    /// Agent 下一轮（10 秒内）就会处理，之后这里轮询到新列表会自动刷新下拉。
+    /// </summary>
+    private void OnScanDisplays(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string flag = Path.Combine(
+                ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigDirectory,
+                "rescan-displays.flag");
+            Directory.CreateDirectory(Path.GetDirectoryName(flag)!);
+            File.WriteAllText(flag, "1");
+            AppendLog(Loc.Get("Main_Log_DisplayScanRequested"));
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_DisplayScanFailed", ex.Message));
+        }
     }
 
 // ---------- 画质预设 ----------
@@ -2605,6 +2694,40 @@ public partial class MainWindow : Window
                 Y = info.Top,
                 Width = info.Width,
                 Height = info.Height,
+            };
+        }
+
+        // 某块显示器（主屏 / 副屏）
+        //
+        // ⚠️ 这个分支以前**漏了** —— RbDisplay 选中时会掉到下面的"自定义区域"，
+        //    去解析 RegionX/Y/W/H（那时用户没填过区域）→ 报"区域参数不对"，
+        //    选显示器根本不生效。
+        if (RbDisplay.IsChecked == true)
+        {
+            if (DisplayCombo.SelectedItem is not DisplayChoice choice)
+            {
+                AppendLog(Loc.Get("Main_Log_PickDisplay"));
+                return null;
+            }
+            if (choice.Index < 0) return CaptureTarget.VirtualScreen();
+
+            // 按**代理会话**的显示器列表拿几何信息（健康文件里的那份），
+            // 不能用 ScreenCapture.ListDisplays()（那是本会话的屏）。
+            var hd = _healthDisplays.FirstOrDefault(d => d.Index == choice.Index);
+            if (hd is null)
+            {
+                AppendLog(Loc.Get("Main_Log_DisplayGone", choice.Index));
+                return null;
+            }
+            return new CaptureTarget
+            {
+                Kind = SourceKind.Monitor,
+                X = hd.Left,
+                Y = hd.Top,
+                Width = hd.Width,
+                Height = hd.Height,
+                Title = choice.Display + (choice.Detail.Length > 0 ? $"（{choice.Detail}）" : ""),
+                DisplayIndex = choice.Index,
             };
         }
 

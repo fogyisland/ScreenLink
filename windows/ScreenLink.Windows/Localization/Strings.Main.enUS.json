@@ -115,6 +115,9 @@
   "Main_DisplayHint_All": "All screens are stitched into one big image and sent over.",
   "Main_DisplayHint_Secondary": "{0} · Picking a secondary screen casts your laptop's second display to the tablet.",
   "Main_DisplayHint_Single": "{0} · Windows only has one screen attached right now; connect a second monitor and the secondary options will show up here.",
+  "Main_Display_Scan": "Scan",
+  "Main_Log_DisplayScanRequested": "Asked the agent to rescan displays (updates within ~10s)",
+  "Main_Log_DisplayScanFailed": "Failed to request display rescan: {0}",
 
   "Main_Quality_Title": "Quality",
   "Main_Quality_Preset": "Preset",
@@ -250,6 +253,8 @@
   "Main_Log_TouchOff": "The tablet turned touch return off",
   "Main_Log_NoAdbTunnel": "Error: adb.exe not found, can't set up the USB tunnel.",
   "Main_Log_PickWindow": "Pick a window first.",
+  "Main_Log_PickDisplay": "Pick a display first.",
+  "Main_Log_DisplayGone": "Display {0} is gone (maybe unplugged). Tap Scan to refresh the list.",
   "Main_Log_BadRegion": "The custom region values are invalid.",
   "Main_Log_Copied": "Log copied to the clipboard",
   "Main_Log_CopyFailed": "Failed to copy the log: {0}",

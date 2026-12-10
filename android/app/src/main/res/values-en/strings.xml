@@ -110,6 +110,9 @@
 
     <string name="display_source_title">Cast source</string>
     <string name="display_source_loading">Fetching the Windows displays…</string>
+    <string name="display_scan">Scan</string>
+    <string name="display_scan_hint">After plugging in a monitor or changing display settings, tap Scan to refresh the list</string>
+    <string name="display_not_connected">Not connected to the PC, cannot scan displays</string>
     <string name="display_source_current">Pick which Windows screen to cast (current: %1$s)</string>
     <string name="display_whole_desktop">Whole desktop</string>
     <string name="display_primary">Primary</string>

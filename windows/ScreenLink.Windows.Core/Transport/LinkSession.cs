@@ -70,6 +70,13 @@ public sealed class LinkSession : IAsyncDisposable
     /// </summary>
     public event Action<int>? SelectDisplayReceived;
 
+    /// <summary>
+    /// 平板端要求**重新扫描**显示器（插拔了显示器 / 改了扩展屏设置）。
+    ///
+    /// 收到后要重新枚举一遍并把新的列表推回去（<c>DisplayList</c>）。
+    /// </summary>
+    public event Action? DisplayListRefreshRequested;
+
     /// <summary>平板端发来的键盘事件（vk, 字符码点, 按下/抬起, 修饰键）。</summary>
     public event Action<int, int, bool, Protocol.KeyModifiers>? KeyEventReceived;
 
@@ -464,6 +471,12 @@ public sealed class LinkSession : IAsyncDisposable
                 }
                 break;
 
+            case MessageType.RequestDisplayList:
+                // 平板端点了「扫描」→ 重新枚举显示器再推一份列表给它
+                Trace("[链路] 平板端请求重新扫描显示器");
+                DisplayListRefreshRequested?.Invoke();
+                break;
+
             case MessageType.KeyEvent:
                 try
                 {
@@ -706,7 +719,7 @@ public sealed class LinkSession : IAsyncDisposable
     {
         byte[] payload = ProtocolCodec.BuildStreamConfig(
             p.Width, p.Height, p.Fps, p.SourceKind,
-            p.OriginX, p.OriginY, p.RegionWidth, p.RegionHeight, p.Title);
+            p.OriginX, p.OriginY, p.RegionWidth, p.RegionHeight, p.Title, p.DisplayIndex);
         return SendMessageAsync(MessageType.StreamConfig, payload, ct);
     }
 

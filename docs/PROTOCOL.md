@@ -81,6 +81,22 @@ Windows 端把**可投屏的显示器列表**（主屏 / 副屏）告诉平板�
 Windows 端收到后会**换采集目标**并重发 `StreamConfig`（`sourceKind` 变成
 `1 = Monitor`），平板端据此重建解码器。
 
+### RequestDisplayList(0x26)
+
+平板 -> Windows，**无 payload**。请求重新枚举显示器（用户插拔了显示器 /
+改了 Windows 的扩展屏设置）。Windows 重新枚举后再回一个 `DisplayList`。
+
+| 项目 | 说明 |
+|---|---|
+| 触发时机 | 用户点平板端的「扫描」按钮（设置面板「投屏源」卡片）；Windows 界面点「扫描」则走 `rescan-displays.flag` 文件 |
+| Windows 侧处理 | `LinkSessionRunner.RefreshDisplaysAsync(targetId)` —— 重新枚举后 `DisplaysChanged` 事件更新 Agent 的缓存，作为健康文件里的 `Displays`；同时把新的 `DisplayList` 回给发起方 |
+| 兼容性 | 老版本 Windows 收到会走 `default` 分支忽略 —— 不破坏兼容 |
+
+⚠️ **显示器列表必须来自代理会话**（`agent-health.txt` 的 `Displays`），
+不能在界面进程里自己枚举 —— 采集发生在代理进程，它通常跑在与界面不同的会话
+（服务用 SYSTEM 令牌拉进控制台会话，界面可能在 RDP 会话）。界面自己列出来的是
+**本会话**的屏，选了以后代理找不到那块屏 → 不生效（这条 P1 缺陷已修）。
+
 ⚠️ 两端的编解码必须逐字节对齐 —— 这条链路跨进程跨语言，
 两端分开开发、编译时互相看不见。Android 端有
 `DisplayListCrossLangTest`，用 **C# 端真实输出的字节**做断言
@@ -191,11 +207,21 @@ Windows 端可能同时存在多个交互式会话（物理控制台 + RDP）。
 
 ## 副屏选择（投 Windows 的哪块屏幕）
 
-Windows 端可能有多块显示器。代理连上平板后通过 `DisplayList`(0x1D)
-把「已连接的显示器」列表转给平板端，平板端在**顶栏的「副屏」按钮**
-或设置面板的「投屏源」下拉框里点选 → 发送 `SelectDisplay`(0x1E)。
+Windows 端可能有多块显示器。**连接建立后**，代理通过 `DisplayList`(0x1D)
+把「可投的显示器」列表转给平板端，平板端在设置面板的「投屏源」卡片里
+**勾选**（整个桌面 / 主屏 / 副屏 ...）→ 发送 `SelectDisplay`(0x1E)。
 
-Windows 端收到后：
+⚠️ **列表来自代理会话**（采集发生地），不是界面进程自己枚举的 —— 详见
+上面 `RequestDisplayList`(0x26) 那节。
+
+**插拔显示器后**列表会过期，两种方式刷新：
+
+| 在哪点「扫描」 | 走的路径 |
+|---|---|
+| 平板设置面板 | 发 `RequestDisplayList`(0x26) → Windows 重新枚举 → 回 `DisplayList` |
+| Windows 界面 | 写 `%ProgramData%\ScreenLink\rescan-displays.flag` → Agent 下一轮（≤10s）取走即删 → 重新枚举 → 更新 `agent-health.txt` 的 `Displays` + 推 `DisplayList` 给已连的平板 |
+
+Windows 端收到 `SelectDisplay` 后：
 
 1. 采集目标换成该显示器（`sourceKind` 变成 `1 = Monitor`，
    采集区域是它在虚拟桌面上的 `left/top/width/height`）；

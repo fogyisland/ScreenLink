@@ -115,6 +115,9 @@
   "Main_DisplayHint_All": "所有屏幕拼成一张大图投过去。",
   "Main_DisplayHint_Secondary": "{0} · 选「副屏」就是把笔记本的第二块屏投到平板上。",
   "Main_DisplayHint_Single": "{0} · Windows 目前只接了一块屏，接上副显示器后这里会出现「副屏」选项。",
+  "Main_Display_Scan": "扫描",
+  "Main_Log_DisplayScanRequested": "已请求代理重新扫描显示器（约 10 秒后更新）",
+  "Main_Log_DisplayScanFailed": "请求扫描显示器失败: {0}",
 
   "Main_Quality_Title": "画质",
   "Main_Quality_Preset": "预设",
@@ -250,6 +253,8 @@
   "Main_Log_TouchOff": "平板端已关闭触摸回传",
   "Main_Log_NoAdbTunnel": "错误: 未找到 adb.exe，无法建立 USB 隧道。",
   "Main_Log_PickWindow": "请先选择一个窗口。",
+  "Main_Log_PickDisplay": "请先选择一块显示器。",
+  "Main_Log_DisplayGone": "显示器 {0} 已经不在了（可能被拔掉），请点「扫描」刷新列表。",
   "Main_Log_BadRegion": "自定义区域参数无效。",
   "Main_Log_Copied": "日志已复制到剪贴板",
   "Main_Log_CopyFailed": "复制日志失败: {0}",

@@ -22,6 +22,12 @@ internal static class Program
     private static readonly object _logLock = new();
     private static StreamWriter? _logWriter;
 
+    /// <summary>
+    /// 代理会话里枚举到的显示器（由 runner.DisplaysChanged 更新）。
+    /// 健康上报时写进 agent-health.txt，Windows 界面靠它列出"真正可用"的屏。
+    /// </summary>
+    private static List<SessionCatalog.HealthDisplay> _agentDisplays = new();
+
     private static async Task<int> Main(string[] args)
     {
         // 最早期就把日志建起来：Agent 可能在初始化阶段就退出，
@@ -209,6 +215,26 @@ internal static class Program
         };
 
         runner.Log += Log;
+
+        // ⚠️ 显示器列表必须由**代理自己**枚举 —— 采集就发生在代理的会话里。
+        //    Windows 设置窗口在别的会话（常见是 RDP），它自己枚举到的是
+        //    RDP 的远程显示适配器，选了不生效（P1）。
+        //    这里把列表缓存下来，健康上报时写进 agent-health.txt 给界面用。
+        runner.DisplaysChanged += list => _agentDisplays = list.Select(d => new SessionCatalog.HealthDisplay
+        {
+            Index = d.Index,
+            DeviceName = d.DeviceName,
+            DeviceString = d.DeviceString,
+            Left = d.Left,
+            Top = d.Top,
+            Width = d.Width,
+            Height = d.Height,
+            IsPrimary = d.IsPrimary,
+        }).ToList();
+
+        // 启动时先扫一遍 —— 否则健康文件里的 Displays 一直是空的，
+        // 界面刚打开时下拉框会是空的，要等 10 秒才有数据。
+        _ = runner.RefreshDisplaysAsync();
 
         // ------------------------------------------------------------------
         // 平板浏览电脑文件（PC → 平板方向）
@@ -520,6 +546,11 @@ internal static class Program
                 //    所以改成 **per-step try/catch，每一步失败都记一条日志**，
                 //    互不拖累；正常路径的行为完全不变。
 
+                // ⓪ Windows 界面点「扫描」后会写这个 flag —— 先处理它，
+                //    这样同一轮健康上报就能把新列表带出去（不用再等 10 秒）。
+                try { TryRescanDisplays(runner); }
+                catch (Exception ex) { Log($"扫描显示器失败: {ex.Message}"); }
+
                 // ① 性能统计：纯读 + 打日志，失败不影响任何东西。
                 try
                 {
@@ -586,7 +617,8 @@ internal static class Program
                         linkConnected: runner.IsLinkConnected,
                         peers: runner.BroadcastPeers,
                         broadcastMode: runner.BroadcastMode,
-                        receiveDirectory: FileTransferChannel.ReceiveDirectory);
+                        receiveDirectory: FileTransferChannel.ReceiveDirectory,
+                        displays: _agentDisplays);
                 }
                 catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
 
@@ -1153,6 +1185,29 @@ internal static class Program
         {
             runner.SimulateNonSecureDesktop = nonSecure;
             Log($"调试: 「假装不在安全桌面上」已{(nonSecure ? "开启" : "关闭")}");
+        }
+    }
+
+    /// <summary>
+    /// 处理 Windows 界面写下来的「重新扫描显示器」请求。
+    ///
+    /// 界面自己枚举不到代理会话的屏（P1），所以它只能写个 flag 请代理来做。
+    /// 代理做完会：①把新列表推给平板（协议 DisplayList）；
+    /// ②通过 DisplaysChanged 事件更新缓存，下一轮健康上报就把新列表带给界面。
+    /// </summary>
+    private static void TryRescanDisplays(LinkSessionRunner runner)
+    {
+        string flag = Path.Combine(OptionsStore.ConfigDirectory, "rescan-displays.flag");
+        try
+        {
+            if (!File.Exists(flag)) return;
+            File.Delete(flag);        // 一次性请求，先删再干（干失败了也不重复触发）
+            Log("收到界面请求：重新扫描显示器");
+            _ = runner.RefreshDisplaysAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"处理扫描显示器请求失败: {ex.Message}");
         }
     }
 

@@ -29,6 +29,18 @@ public sealed class CaptureTarget
     /// <summary>显示名称。</summary>
     public string Title { get; init; } = "";
 
+    /// <summary>
+    /// 这是哪一块显示器（`ScreenCapture.ListDisplays()` 里的 `Index`）。
+    ///
+    /// -1 = 整个虚拟桌面 / 窗口 / 自定义区域（都不是"按显示器采集"）。
+    ///
+    /// ⚠️ 必须跟着 <see cref="CaptureTarget"/> 走，而不是单独一个字段 ——
+    ///    代理启动时用 `CaptureTargetFactory.Create()` 从配置建目标，
+    ///    那条路径**不会**去设 runner 上的显示器序号。序号随目标带过来的话，
+    ///    StreamConfig 才能如实告诉平板"现在投的是哪块屏"。
+    /// </summary>
+    public int DisplayIndex { get; init; } = -1;
+
     /// <summary>整个虚拟桌面。</summary>
     public static CaptureTarget VirtualScreen()
     {
@@ -41,6 +53,7 @@ public sealed class CaptureTarget
             Width = w,
             Height = h,
             Title = "整个桌面",
+            DisplayIndex = -1,
         };
     }
 }
@@ -538,6 +551,14 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             _target = value;
             _targetChanged = true;
+
+            // 采集目标变了 → 当前投的显示器序号跟着变。
+            //
+            // ⚠️ 这个序号要**如实上报给平板**（StreamConfig.displayIndex），
+            //    否则平板刚连上时不知道 Windows 实际投的是哪块屏，
+            //    勾选列表只能默认停在「整个桌面」—— 显示的和实际投的对不上，
+            //    用户点「整个桌面」还会被幂等判断吃掉（点了没反应）。
+            SelectedDisplayIndex = value.DisplayIndex;
 
             // 外部（配置 / 平板端切会话）重新指定了采集目标 →
             // 之前的"坏窗口"记录不再作废。
@@ -1090,6 +1111,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _link.InputReceived += OnInput;
         _link.SelectSessionReceived += id => SelectSessionRequested?.Invoke(id);
         _link.SelectDisplayReceived += OnSelectDisplay;
+        _link.DisplayListRefreshRequested += () => _ = RefreshDisplaysAsync();
         _link.KeyEventReceived += (vk, ch, down, mods) => OnKeyEvent(vk, ch, down, mods);
         _link.CtrlAltDelReceived += OnCtrlAltDel;
         _link.RemoteLogonReceived += OnRemoteLogon;
@@ -2570,6 +2592,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             SelectSessionRequested?.Invoke(id);
         };
         link.SelectDisplayReceived += OnSelectDisplay;
+        link.DisplayListRefreshRequested += () => _ = RefreshDisplaysAsync(peer.Id);
         link.KeyEventReceived += (vk, ch, down, mods) => OnKeyEvent(vk, ch, down, mods);
         link.CtrlAltDelReceived += OnCtrlAltDel;
         link.RemoteLogonReceived += OnRemoteLogon;
@@ -2738,6 +2761,71 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         //    推流循环看到后会重建编码器并重发（分辨率可能完全不同）。
     }
 
+    /// <summary>
+    /// **重新扫描**显示器：重新枚举一遍，把新列表推回平板，并让界面也能拿到。
+    ///
+    /// 触发来源：
+    ///   * 平板点了「扫描」（协议消息 RequestDisplayList）→ <paramref name="targetId"/> 指定回给谁；
+    ///   * Windows 界面点了「扫描」（写 rescan-displays.flag）→ 由 Agent 的轮询调用。
+    ///
+    /// ⚠️ 这里枚举的是**代理自己会话**的显示器 —— 采集就发生在这一会话里，
+    ///    所以这份列表才是"真正可用"的（界面进程自己枚举的那个是错的，见 P1）。
+    /// </summary>
+    public async Task RefreshDisplaysAsync(string targetId = "")
+    {
+        List<Protocol.DisplayEntry> displays;
+        try
+        {
+            displays = ScreenCapture.ListDisplays()
+                .Where(d => d.IsAttached)
+                .Select(d => new Protocol.DisplayEntry
+                {
+                    Index = d.Index,
+                    DeviceName = d.DeviceName,
+                    DeviceString = d.DeviceString,
+                    Left = d.Left,
+                    Top = d.Top,
+                    Width = d.Width,
+                    Height = d.Height,
+                    IsPrimary = d.IsPrimary,
+                })
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"重新扫描显示器失败: {ex.Message}");
+            return;
+        }
+
+        Log?.Invoke($"重新扫描显示器完成: {displays.Count} 块（{string.Join(", ", displays.Select(d => $"{d.Width}×{d.Height}{(d.IsPrimary ? " 主屏" : "")}"))}）");
+
+        // 把结果广播给所有已连接的屏幕（主 + 副），并交给健康文件那一路
+        DisplaysChanged?.Invoke(displays);
+
+        try
+        {
+            if (string.IsNullOrEmpty(targetId))
+            {
+                await _link.SendDisplayListAsync(displays);
+                await SyncToPeersAsync(l => l.SendDisplayListAsync(displays), CancellationToken.None);
+            }
+            else
+            {
+                // 只回给发起扫描的那台副屏
+                var peerLink = FindLink(targetId);
+                if (peerLink is not null)
+                    await peerLink.SendDisplayListAsync(displays);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"推送新显示器列表失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>枚举到的显示器列表变化时触发（给健康文件 / Windows 界面用）。</summary>
+    public event Action<IReadOnlyList<Protocol.DisplayEntry>>? DisplaysChanged;
+
     /// <summary>按显示器序号建采集目标（-1 = 整个虚拟桌面）。</summary>
     private CaptureTarget? BuildDisplayTarget(int index)
     {
@@ -2755,6 +2843,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             Width = d.Width,
             Height = d.Height,
             Title = $"{d.DeviceString}（{d.DeviceName}{(d.IsPrimary ? " · 主屏" : "")}）",
+            DisplayIndex = d.Index,
         };
     }
 
@@ -2864,6 +2953,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             RegionWidth = regionW,
             RegionHeight = regionH,
             Title = Target.Title,
+            DisplayIndex = SelectedDisplayIndex,
         };
     }
 

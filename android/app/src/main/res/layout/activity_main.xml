@@ -657,13 +657,35 @@
                             </LinearLayout>
 
                             <!--
-                                下拉框固定 180dp，左边的说明文字用 0dp+weight=1 吃掉剩余宽度。
+                                显示器列表：用 RadioGroup 做**勾选式**选择，
+                                每项是一块屏（或"整个桌面"），来自 Windows 的 DisplayList。
+                                点「扫描」让 Windows 重新枚举（插拔显示器后需要）。
                             -->
-                            <Spinner
-                                android:id="@+id/spDisplay"
-                                android:layout_width="180dp"
+                            <LinearLayout
+                                android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:enabled="false" />
+                                android:orientation="vertical"
+                                android:layout_marginLeft="6dp">
+
+                                <RadioGroup
+                                    android:id="@+id/rgDisplay"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content" />
+
+                                <Button
+                                    android:id="@+id/btnDisplayScan"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="@string/display_scan"
+                                    android:textSize="12sp"
+                                    android:minHeight="0dp"
+                                    android:minWidth="0dp"
+                                    android:paddingLeft="12dp"
+                                    android:paddingRight="12dp"
+                                    android:paddingTop="4dp"
+                                    android:paddingBottom="4dp" />
+                            </LinearLayout>
                         </LinearLayout>
                     </LinearLayout>
 

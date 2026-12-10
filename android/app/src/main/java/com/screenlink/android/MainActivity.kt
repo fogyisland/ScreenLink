@@ -29,6 +29,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.Switch
@@ -549,28 +551,32 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             service?.setTouchReturn(checked)
         }
 
-        // 投屏源下拉框（主屏 / 副屏）。
+        // 投屏源**勾选列表**（整个桌面 / 主屏 / 副屏）。
         //
-        // 监听器**只在这里装一次** —— 每次收到显示器列表都重新装的话，
-        // Android 会在装监听器的那一刻立刻回调一次 onItemSelected，
-        // 于是"刚连上就无谓地切一次显示器"（解码器重建、画面闪一下）。
-        findViewById<Spinner>(R.id.spDisplay)?.onItemSelectedListener =
-            object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    // 这是我们自己设的选中项（刷新列表时），不是用户点的 —— 忽略
-                    if (expectedDisplayPosition == position) {
-                        expectedDisplayPosition = null
-                        return
-                    }
-                    val choice = displayChoices.getOrNull(position) ?: return
-                    findViewById<TextView>(R.id.tvDisplayDesc)?.text =
-                        getString(R.string.display_source_current, choice.label)
-                    service?.requestDisplay(choice.index)
-                    Log.i(TAG, "切换投屏源: ${choice.label}")
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
+        // ⚠️ 用 RadioGroup 而不是 Spinner：连接后列出的屏就是"可以选的"，
+        //    直接勾选即可投送，不用再点开下拉框。
+        // 监听器只装一次；程序自己设选中项时用 expectedDisplayChoice 忽略回调，
+        // 免得"刚连上就无谓地切一次显示器"（解码器重建、画面闪一下）。
+        findViewById<RadioGroup>(R.id.rgDisplay)?.setOnCheckedChangeListener { group, checkedId ->
+            val choice = displayChoices.firstOrNull { it.viewId == checkedId } ?: return@setOnCheckedChangeListener
+            if (expectedDisplayChoice == checkedId) {
+                expectedDisplayChoice = null
+                return@setOnCheckedChangeListener
             }
+            findViewById<TextView>(R.id.tvDisplayDesc)?.text =
+                getString(R.string.display_source_current, choice.label)
+            service?.requestDisplay(choice.index)
+            Log.i(TAG, "切换投屏源: ${choice.label}")
+            // RadioButton 的 id 必须稳定（用带索引的 Constants），见 renderDisplayList
+            @Suppress("UNUSED_VARIABLE") val unused = group
+        }
+        findViewById<Button>(R.id.btnDisplayScan)?.setOnClickListener {
+            if (service?.requestDisplayScan() != true) {
+                Toast.makeText(this, getString(R.string.display_not_connected), Toast.LENGTH_SHORT).show()
+            } else {
+                findViewById<TextView>(R.id.tvDisplayDesc)?.text = getString(R.string.display_scan_hint)
+            }
+        }
 
         // 界面语言下拉（跟随系统 / 中文 / English）。
         // 必须在 prefs 就绪之后（onCreate 开头已经 getSharedPreferences）。
@@ -2739,6 +2745,24 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         runOnUiThread { renderDisplayList(displays) }
     }
 
+    /**
+     * Windows 报来"当前投的是哪块屏" —— 把勾选挪过去。
+     *
+     * 只在**真的不同**时才动：renderDisplayList 里也会主动勾，重复勾会互相打架。
+     */
+    override fun onDisplaySelectionChanged(index: Int) {
+        runOnUiThread {
+            val target = displayChoices.firstOrNull { it.index == index } ?: return@runOnUiThread
+            val group = findViewById<RadioGroup>(R.id.rgDisplay) ?: return@runOnUiThread
+            if (group.checkedRadioButtonId == target.viewId) return@runOnUiThread
+            expectedDisplayChoice = target.viewId
+            group.check(target.viewId)
+            if (expectedDisplayChoice == target.viewId) expectedDisplayChoice = null
+            findViewById<TextView>(R.id.tvDisplayDesc)?.text =
+                getString(R.string.display_source_current, target.label)
+        }
+    }
+
     override fun onFileReceived(fileName: String, fileSize: Long, savedPath: String) {
         runOnUiThread {
             Toast.makeText(this@MainActivity, getString(R.string.toast_file_received, fileName), Toast.LENGTH_LONG).show()
@@ -2765,59 +2789,77 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         renderPcList(reqId, relPath, roots, entries)
     }
 
-    /** 下拉框里的每一项：整个桌面 / 各个显示器。 */
+    /** 勾选列表里的每一项：整个桌面 / 各个显示器。 */
     private data class DisplayChoice(
         val index: Int,          // -1 = 整个虚拟桌面
-        val label: String
+        val label: String,
+        /** 给 RadioButton 用的稳定 id（见 renderDisplayList） */
+        val viewId: Int = View.NO_ID,
     )
 
     private var displayChoices: List<DisplayChoice> = emptyList()
 
     /**
-     * 程序化设置选中项时记下"期望的下标"。
+     * 程序化设置选中项时记下"期望的 viewId"。
      *
-     * ⚠️ 不能用"标志位"来抑制回调 —— Android 的 `onItemSelected` 是
-     *    **异步投递**的，标志位在回调真正执行时早就复位了，
-     *    于是"刚连上"就会无谓地切一次显示器（解码器重建、画面闪一下）。
-     *    改成比对下标：这次回调是我们自己设的就忽略。
+     * ⚠️ 不能用"标志位"来抑制回调 —— RadioGroup 的 onCheckedChanged 是
+     *    同步的，但列表重建时也会触发；标志位在回调真正执行时可能已经复位。
+     *    改成比对 id：这次回调是我们自己设的就忽略。
      */
-    private var expectedDisplayPosition: Int? = null
+    private var expectedDisplayChoice: Int? = null
 
     /** Windows 端上报的显示器（主屏 / 副屏）。 */
     private var windowsDisplays: List<DisplayEntry> = emptyList()
 
     private fun renderDisplayList(displays: List<DisplayEntry>) {
         windowsDisplays = displays
-        val spinner = findViewById<Spinner>(R.id.spDisplay) ?: return
+        val group = findViewById<RadioGroup>(R.id.rgDisplay) ?: return
         val desc = findViewById<TextView>(R.id.tvDisplayDesc)
 
         // 第一项永远是「整个桌面」
         val choices = mutableListOf(DisplayChoice(-1, getString(R.string.display_whole_desktop)))
         choices += displays.map { DisplayChoice(it.index, displayLabel(it)) }
-        displayChoices = choices
 
-        val adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_item,
-            choices.map { it.label }
-        )
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        spinner.adapter = adapter
+        // ⚠️ RadioButton 的 id 必须**稳定且唯一**：
+        //    不能用 View.generateViewId()（每次列表刷新都变 → onCheckedChanged 会被
+        //    误判成用户点的）。用 1000+序号（序号 = 列表位置，稳定）。
+        group.removeAllViews()
 
-        // 选中当前正在投的那个 —— 并记住下标，好把随之而来的回调忽略掉
+        // ⚠️ removeAllViews() **不会**清 RadioGroup 内部的 mCheckedId。
+        //    它仍然等于刷新前那一项（如 1001），于是下面的 check(1001) 会命中
+        //    `if (id == mCheckedId) return;` 直接返回 —— 新的 RadioButton 一个都没选中。
+        //    症状：点「扫描」后列表刷新，选择凭空消失（两个圈都是空的）。
+        //    先 clearCheck() 把 mCheckedId 归零。
+        //    （它会触发一次 onCheckedChanged(id = -1)，listener 里查不到对应项会忽略。）
+        group.clearCheck()
+
+        displayChoices = choices.mapIndexed { pos, c ->
+            val rb = RadioButton(this).apply {
+                id = 1000 + pos
+                text = c.label
+                textSize = 13f
+                setTextColor(0xFFE4E6EB.toInt())
+                buttonTintList = android.content.res.ColorStateList.valueOf(0xFF6AA8E8.toInt())
+                setPadding(4, 2, 4, 2)
+                isEnabled = displays.isNotEmpty() || pos == 0
+            }
+            group.addView(rb)
+            c.copy(viewId = rb.id)
+        }
+
+        // 选中当前正在投的那个 —— 记下 id，好把随之而来的回调忽略掉
         val current = service?.selectedDisplayIndex ?: -1
-        val pos = choices.indexOfFirst { it.index == current }.let { if (it < 0) 0 else it }
-        expectedDisplayPosition = pos
-        spinner.setSelection(pos, false)
+        val chosen = displayChoices.firstOrNull { it.index == current } ?: displayChoices.first()
+        expectedDisplayChoice = chosen.viewId
+        group.check(chosen.viewId)
+        if (expectedDisplayChoice == chosen.viewId) expectedDisplayChoice = null   // 同步回调已消费
 
-        spinner.isEnabled = displays.isNotEmpty()
         desc.text = if (displays.isEmpty()) {
             getString(R.string.display_none_reported)
         } else if (displays.none { !it.isPrimary }) {
-            // Windows 只接了一块屏 —— 说清楚"为什么没有副屏"，别让人以为功能坏了
             getString(R.string.display_only_one, displays[0].width, displays[0].height)
         } else {
-            getString(R.string.display_source_current, choices[pos].label)
+            getString(R.string.display_source_current, chosen.label)
         }
 
         updateSecondaryButton()

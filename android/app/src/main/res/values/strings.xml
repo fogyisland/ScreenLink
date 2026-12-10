@@ -125,6 +125,9 @@
 
     <string name="display_source_title">投屏源</string>
     <string name="display_source_loading">正在获取 Windows 的显示器…</string>
+    <string name="display_scan">扫描</string>
+    <string name="display_scan_hint">插拔显示器或改了扩展屏设置后，点「扫描」重新获取列表</string>
+    <string name="display_not_connected">没有连上电脑，无法扫描显示器</string>
     <string name="display_source_current">选 Windows 的哪块屏幕投过来（当前：%1$s）</string>
     <string name="display_whole_desktop">整个桌面</string>
     <string name="display_primary">主屏</string>

@@ -91,6 +91,7 @@ public static class CaptureTargetFactory
             Width = picked.Width,
             Height = picked.Height,
             Title = picked.DeviceString,
+            DisplayIndex = picked.Index,
         };
     }
 

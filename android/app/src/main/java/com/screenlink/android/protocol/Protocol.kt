@@ -141,6 +141,19 @@ object MsgType {
      */
     const val FILE_GET_REQ = 0x25
 
+    /**
+     * Android -> Windows：请求**重新扫描**显示器。
+     *
+     * payload: 无
+     *
+     * 用户插拔了显示器 / 改了 Windows 的扩展屏设置后，平板上这份列表就旧了
+     * （Windows 只在连接时主动推一次 DisplayList）。点「扫描」发这条，
+     * Windows 重新枚举一遍再回一个 DisplayList。
+     *
+     * ⚠️ 老版本 Windows 收到会走 default 分支忽略 —— 不破坏兼容。
+     */
+    const val REQUEST_DISPLAY_LIST = 0x26
+
     /** SelectDisplay 里表示"整个虚拟桌面"的值 */
     const val DISPLAY_INDEX_ALL = 0xFFFFFFFFL
 
@@ -201,6 +214,7 @@ object MsgType {
         FILE_LIST_REQ -> "FileListReq"
         FILE_LIST_RESP -> "FileListResp"
         FILE_GET_REQ -> "FileGetReq"
+        REQUEST_DISPLAY_LIST -> "RequestDisplayList"
         else -> "Unknown(0x" + Integer.toHexString(type) + ")"
     }
 }

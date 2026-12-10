@@ -691,11 +691,19 @@
                                             <!-- 某块显示器（主屏 / 副屏） -->
                                             <RadioButton x:Name="RbDisplay" GroupName="Source" Content="{loc:Loc Key=Main_Source_Display}"
                                                          Checked="OnSourceChanged"/>
-
-                                            <ComboBox x:Name="DisplayCombo" Height="32" Margin="26,6,0,8"
-                                                      SelectionChanged="OnDisplaySelected" DisplayMemberPath="Display"/>
-
-                                            <TextBlock x:Name="DisplayHint" Style="{StaticResource CardHint}" Margin="26,0,0,0"
+                                            <!--
+                                                列表来自**代理会话**（agent-health.txt 里的 Displays），
+                                                不是界面自己枚举的 —— 界面可能在 RDP 会话里，
+                                                枚举到的是远程显示适配器，选了不生效（P1）。
+                                                点「扫描」让代理重新枚举一遍。
+                                            -->
+                                            <StackPanel x:Name="DisplayPickRow" Orientation="Horizontal" Margin="26,6,0,0">
+                                                <ComboBox x:Name="DisplayCombo" Width="300" Height="32"
+                                                          SelectionChanged="OnDisplaySelected" DisplayMemberPath="Display"/>
+                                                <Button x:Name="DisplayScanButton" Content="{loc:Loc Key=Main_Display_Scan}"
+                                                        Padding="10,4" Margin="8,0,0,0" Click="OnScanDisplays"/>
+                                            </StackPanel>
+                                            <TextBlock x:Name="DisplayHint" Style="{StaticResource CardHint}" Margin="26,6,0,0"
                                                        TextWrapping="Wrap"/>
 
                                             <Grid x:Name="RegionBox" Margin="26,8,0,0">

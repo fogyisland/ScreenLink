@@ -125,6 +125,19 @@ public static class SessionCatalog
 
     // ---------- 代理健康状态 ----------
 
+    /// <summary>健康文件里的一块显示器（代理会话里实际枚举到的）。</summary>
+    public sealed class HealthDisplay
+    {
+        public int Index { get; set; }
+        public string DeviceName { get; set; } = "";
+        public string DeviceString { get; set; } = "";
+        public int Left { get; set; }
+        public int Top { get; set; }
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public bool IsPrimary { get; set; }
+    }
+
     /// <summary>代理健康状态。</summary>
     public sealed class Health
     {
@@ -213,6 +226,21 @@ public static class SessionCatalog
         public List<string> DisplayModes { get; set; } = new();
 
         /// <summary>
+        /// **代理所在会话**里当前实际接着的显示器列表。
+        ///
+        /// ⚠️ 为什么必须有这个字段（P1）：
+        ///    采集发生在代理进程里，而代理是被服务用 SYSTEM 令牌拉进
+        ///    **控制台会话**的。Windows 设置窗口通常跑在另一个会话
+        ///    （比如 RDP 会话）—— 它自己 `ScreenCapture.ListDisplays()`
+        ///    列出来的是 RDP 的远程显示适配器，**不是**采集端真正能用的屏。
+        ///    用户选了之后采集端根本找不到那块屏 → 选了不生效。
+        ///
+        ///    所以显示器列表必须由代理枚举、经这个文件交给界面。
+        ///    平板端那条路是对的（协议 DisplayList 本来就来自代理）。
+        /// </summary>
+        public List<HealthDisplay> Displays { get; set; } = new();
+
+        /// <summary>
         /// 当前实际用的编码器**是不是硬件编码**。
         ///
         /// ⚠️ 为什么需要这个字段：配置里写着 <c>Encoder: hardware</c> 时，
@@ -267,7 +295,8 @@ public static class SessionCatalog
                                     bool linkConnected = false,
                                     List<Transport.PeerInfo>? peers = null,
                                     bool broadcastMode = false,
-                                    string receiveDirectory = "")
+                                    string receiveDirectory = "",
+                                     IReadOnlyList<HealthDisplay>? displays = null)
     {
         try
         {
@@ -296,6 +325,17 @@ public static class SessionCatalog
                 Peers = peers ?? new List<Transport.PeerInfo>(),
                 BroadcastMode = broadcastMode,
                 ReceiveDirectory = receiveDirectory ?? "",
+                Displays = displays?.Select(d => new HealthDisplay
+                {
+                    Index = d.Index,
+                    DeviceName = d.DeviceName ?? "",
+                    DeviceString = d.DeviceString ?? "",
+                    Left = d.Left,
+                    Top = d.Top,
+                    Width = d.Width,
+                    Height = d.Height,
+                    IsPrimary = d.IsPrimary,
+                }).ToList() ?? new List<HealthDisplay>(),
             };
             File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
         }

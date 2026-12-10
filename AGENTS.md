@@ -394,7 +394,7 @@ $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(
   RDP 会话另开（`Microsoft Remote Display Adapter`）
 - 我这个 shell 在 RDP 会话里 → 截图用 `PrintWindow(hwnd, dc, 2)`（`CopyFromScreen` 会失败），
   记得 `SetProcessDPIAware()`，否则窗口尺寸会差一个缩放倍数
-- 平板上的"副屏"下拉只列**代理会话**的显示器（正确）；Windows 端列的是**本会话**的（错，P1 待改）
+- 平板上的"副屏"列表只列**代理会话**的显示器（正确）；Windows 端也已改成读健康文件的 `Displays`（2026-12-10 修，之前列的是**本会话**的，选了不生效）
 
 ## 五、虚拟 HID 驱动：血泪史 + 现状
 
@@ -611,6 +611,11 @@ python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept �
 - 协议：`docs/PROTOCOL.md`（消息类型、Status 位、RemoteLogon/DisplayList 布局）
 - `RemoteLogon(0x1C)`：**u16 长度 + 紧跟数据、无填充**（C# 与 Kotlin 两端必须一致）
 - `DisplayList(0x1D)` / `SelectDisplay(0x1E)`：副屏选择
+- `RequestDisplayList(0x26)`：平板请求 Windows **重新枚举**显示器（点「扫描」时发）
+  - Windows 界面点「扫描」= 写 `rescan-displays.flag`，Agent 轮询取走即删
+  - 列表**必须来自代理会话**（`agent-health.txt` 的 `Displays`），不能由界面自己枚举
+  - ⚠️ FlatList/RadioGroup 重建时先 `clearCheck()`：`removeAllViews()` 不清
+    `mCheckedId`，`check(sameId)` 会直接 return → 列表刷新后选择凭空消失
 - 跨语言字节一致性测试：`android/app/src/test/.../DisplayListCrossLangTest.kt`
   （用 `MfTest.exe displayhex` 导出的真实字节做断言）
 - **文件传输（2026-12-09 上线）**：`FileBegin(0x1F)` / `FileChunk(0x20)` / `FileEnd(0x21)` / `FileAck(0x22)`，
@@ -816,7 +821,10 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
 - 分层：核心功能（无驱动、任何机器可用） + 可选增强（虚拟 HID）
 - P0：`android/local.properties` 去机器依赖、RID 参数化（x64+arm64）、
   真正的安装器（MSI/EXE）、驱动 attestation 签名
-- P1：Windows 端「某块显示器」下拉要列**代理会话**的显示器（现在列错了，选了不生效）
+- ~~P1：Windows 端「某块显示器」下拉要列**代理会话**的显示器（现在列错了，选了不生效）~~
+  ✅ 2026-12-10 已修：Windows 界面改为读 `agent-health.txt` 的 `Displays`
+  （由代理枚举），并新增「扫描」按钮 + `RequestDisplayList`(0x26) 协议，
+  平板端同样是「扫描 + 勾选列表」。
 
 ## 八、多语言（中英双语）
 

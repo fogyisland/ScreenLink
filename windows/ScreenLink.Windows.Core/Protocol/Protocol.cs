@@ -72,6 +72,20 @@ public enum MessageType : byte
     /// </summary>
     SelectDisplay = 0x1E,
 
+    /// <summary>
+    /// Android → Windows：平板端要求**重新扫描**一遍显示器。
+    ///
+    /// payload: 无
+    ///
+    /// 什么时候用：用户插拔了显示器 / 改了扩展屏设置之后，
+    /// 平板上那份列表是旧的（Windows 不会主动推新的 DisplayList）。
+    /// 平板点「扫描」就发这条，Windows 重新枚举一遍再回 DisplayList。
+    ///
+    /// ⚠️ 老版本 Windows 收到这个类型会走 default 分支忽略掉 ——
+    ///    所以加这个类型**不会**破坏与老版本的兼容。
+    /// </summary>
+    RequestDisplayList = 0x26,
+
     // ------------------------------------------------------------------
     // 文件传输（FileTransfer）
     //
@@ -286,14 +300,17 @@ public static class ProtocolCodec
     }
 
     /// <summary>构造 StreamConfig 的 payload。</summary>
+    ///
+    /// ⚠️ `displayIndex` 追加在**末尾**（title 之后）—— 老版本的平板端解析完
+    ///    title 就结束，多出来的 4 字节它直接忽略，所以是兼容的。
     public static byte[] BuildStreamConfig(
         int width, int height, int fps,
         SourceKind sourceKind,
         int originX, int originY, int regionWidth, int regionHeight,
-        string title)
+        string title, int displayIndex = -1)
     {
         byte[] titleBytes = Encoding.UTF8.GetBytes(title ?? "");
-        var payload = new byte[4 * 6 + 1 + 4 + 2 + titleBytes.Length];
+        var payload = new byte[4 * 6 + 1 + 4 + 2 + titleBytes.Length + 4];
         int p = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)width); p += 4;
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)height); p += 4;
@@ -304,7 +321,8 @@ public static class ProtocolCodec
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)regionWidth); p += 4;
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)regionHeight); p += 4;
         BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(p), (ushort)titleBytes.Length); p += 2;
-        titleBytes.CopyTo(payload.AsSpan(p));
+        titleBytes.CopyTo(payload.AsSpan(p)); p += titleBytes.Length;
+        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(p), displayIndex);
         return payload;
     }
 
@@ -992,6 +1010,15 @@ public sealed record StreamParams
 
     /// <summary>源窗口标题（仅用于显示）。</summary>
     public string Title { get; init; } = "";
+
+    /// <summary>
+    /// 当前投的显示器序号（-1 = 整个虚拟桌面 / 不是按显示器采集）。
+    ///
+    /// 平板端拿它**纠正自己的选中状态**：Windows 可能保存着"投某块屏"的配置，
+    /// 而平板刚连上时只知道"还没选过"。不纠偏的话，平板上勾选列表会默认停在
+    /// 「整个桌面」，用户点「整个桌面」时被幂等判断吃掉 → 点了没反应。
+    /// </summary>
+    public int DisplayIndex { get; init; } = -1;
 }
 
 /// <summary>编码参数。</summary>

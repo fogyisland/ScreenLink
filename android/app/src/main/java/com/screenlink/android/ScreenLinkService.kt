@@ -84,6 +84,16 @@ class ScreenLinkService : Service() {
         fun onDisplaysChanged(displays: List<DisplayEntry>) {}
 
         /**
+         * Windows 报来的"当前投的是哪块屏"变了（主线程回调）。
+         *
+         * Windows 可能保存着"投某块屏"的配置，或者界面那边换了采集目标 ——
+         * 界面据此把勾选挪到对应的那一项，否则显示的和实际投的对不上。
+         *
+         * @param index 显示器序号，-1 = 整个虚拟桌面
+         */
+        fun onDisplaySelectionChanged(index: Int) {}
+
+        /**
          * 收到一个文件传输（Windows -> 平板，我们是接收方，已落盘到 [savedPath]）。
          *
          * 注意：只有接收方会触发；发起方（平板 -> PC）会走 [onFileSent]。
@@ -313,17 +323,43 @@ class ScreenLinkService : Service() {
      *
      * Windows 端会换采集目标并重发流参数（分辨率可能变），
      * 平板端据此重建解码器。
+     *
+     * ⚠️ **幂等**：目标就是当前这块屏时直接返回。
+     *    否则每次刷新列表（收到 DisplayList → renderDisplayList →
+     *    group.check() 触发 onCheckedChanged）都会重发一条 SelectDisplay，
+     *    Windows 那边就要白切一次采集目标 + 重发流参数，
+     *    平板重建解码器、画面黑一下（点「扫描」能稳定复现）。
      */
     fun requestDisplay(index: Int): Boolean {
         val s = session ?: run {
             Log.w(TAG, "尚未连接，无法切换显示器")
             return false
         }
+        if (index == selectedDisplayIndex) {
+            Log.i(TAG, "已经在显示器 $index 上，无需切换")
+            return true
+        }
         selectedDisplayIndex = index
         Log.i(TAG, "请求切换到显示器 $index")
         s.sendFrame(MsgType.SELECT_DISPLAY, buildSelectDisplay(index))
         return true
     }
+
+    /**
+     * 请求 Windows **重新扫描**显示器（用户插拔了显示器 / 改了扩展屏设置）。
+     *
+     * Windows 重新枚举后会回一个 DISPLAY_LIST，界面据此刷新列表。
+     */
+    fun requestDisplayScan(): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法扫描显示器")
+            return false
+        }
+        Log.i(TAG, "请求 Windows 重新扫描显示器")
+        s.sendFrame(MsgType.REQUEST_DISPLAY_LIST, ByteArray(0))
+        return true
+    }
+
     override fun onCreate() {
         super.onCreate()
         deviceName = buildDeviceName()
@@ -1136,6 +1172,18 @@ class ScreenLinkService : Service() {
         }
         remoteAddress = remote
         Log.i(TAG, "Windows 端已连接: $remote")
+
+        // ⚠️ 新连接一律把"当前投的屏"归零。
+        //    selectedDisplayIndex 是**进程级**字段（服务不随连接重建），
+        //    上一条链路里选的 "主屏" 对这台新连进来的 Windows 未必存在 ——
+        //    残留值会让 requestDisplay(0) 被幂等判断吃掉，
+        //    用户勾了「主屏」却没反应（要再点一次别的屏才生效）。
+        //
+        //    之后由 Windows 端的 StreamConfig 纠偏（见 handleStreamConfig 的
+        //    displayIndex），因为 Windows 可能保存着"投某块屏"的配置。
+        selectedDisplayIndex = -1
+        availableDisplays = emptyList()
+
         publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_connected_wait_hello))
 
         // 服务端连接建立后主动发送 Ready
@@ -1579,6 +1627,19 @@ class ScreenLinkService : Service() {
             streamWidth = width
             streamHeight = height
             sourceTitle = title
+
+            // displayIndex 在 payload **末尾**（title 之后）。
+            // 老版本 Windows 没这段 → remaining 不足，保持原值即可。
+            if (r.remaining >= 4) {
+                val reported = r.i32()
+                if (reported != selectedDisplayIndex) {
+                    Log.i(TAG, "StreamConfig 纠正当前显示器: $selectedDisplayIndex -> $reported")
+                    selectedDisplayIndex = reported
+                    // 界面上的勾选也要跟着变（不然显示的和实际投的对不上）
+                    mainHandler.post { listener?.onDisplaySelectionChanged(reported) }
+                }
+            }
+
             // 通知解码器：分辨率变化时重建 MediaCodec
             decoder.updateConfig(width, height, if (fps > 0) fps else 30)
             publishState(phase = currentPhase())
