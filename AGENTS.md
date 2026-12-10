@@ -2,7 +2,8 @@
 
 > 这是给"以后接手这个仓库的 AI/人"看的速查表。**每次开工前先读这个**。
 > 详细设计见 `docs/`：协议 `PROTOCOL.md`、服务架构 `SERVICE-ARCHITECTURE.md`、
-> 编码器 `MF-ENCODER-NOTES.md`、通用化 `GENERALIZATION-PLAN.md`。
+> 编码器 `MF-ENCODER-NOTES.md`、通用化 `GENERALIZATION-PLAN.md`、
+> 平板多实例 `MULTI-INSTANCE-PLAN.md`。
 
 ## 一、项目是什么
 
@@ -840,6 +841,23 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
   ✅ 2026-12-10 已修：Windows 界面改为读 `agent-health.txt` 的 `Displays`
   （由代理枚举），并新增「扫描」按钮 + `RequestDisplayList`(0x26) 协议，
   平板端同样是「扫描 + 勾选列表」。
+
+### 7.1 平板多实例（一台平板同时投 4 台 Windows）
+
+方案见 `docs/MULTI-INSTANCE-PLAN.md`（**未开工**）。两条最容易搞错的结论：
+
+- **Windows 端一行都不用改**。`AcceptIncoming` 默认 `true`，`EnsureListener()` 在
+  `IPAddress.Any` 上监听，WiFi 模式下每轮都会先挂监听 —— 平板主动拨号连进来这条路
+  本来就是常态。所以"多台 Windows 各自独立"这件事，Windows 侧没有工作量。
+- **不要搞端口池**（5000/5010/5020/5030）。平板是**拨号方**，端口由被连的 Windows 决定；
+  平板自己监听哪个端口在"平板连别人"的场景里根本用不上。真正的改动只有一件事：
+  把 `ScreenLinkService` 里那些**服务级状态字段**搬进一个 `TabletSession` 对象，
+  让 `sessions` 能装多个。
+- 现有「广播」是 **1 台 Windows → N 台平板**（同一画面）；本需求是
+  **1 台平板 → N 台 Windows**（不同画面）—— 拓扑相反，别混。
+- 实测底数（平板 30481af8）：`c2.qti.avc.decoder.low_latency` 并发上限 **16**、
+  内存 7.6 GB、8 核 → 4 路硬解没问题；瓶颈是 **WiFi 带宽**（4×6 Mbps = 24 Mbps），
+  所以推荐「四宫格缩略 5fps + 点开放大全速」。
 
 ## 八、多语言（中英双语）
 
