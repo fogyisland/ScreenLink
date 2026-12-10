@@ -17,10 +17,18 @@ import java.io.InputStream
  *   2. Windows 端不该知道、也不该依赖平板的存储布局（换台机器路径就变了）。
  *
  * 相对路径的第一段是「根」的 id：
+ *   * `sdcard` —— **整个内置存储**（`/storage/emulated/0`）。需要「所有文件访问」
+ *     权限（MANAGE_EXTERNAL_STORAGE）。没授权时这个根不会出现。
  *   * `recv` —— App 自己的接收目录（`getExternalFilesDir(null)`），
  *     也就是「电脑发来的」文件所在的目录，普通 `File` 就能读，不需要任何权限；
  *   * `saf`  —— 用户在「手机上的」页签里选的文件夹（SAF 树），
  *     只能通过 `DocumentsContract` 逐级查，但能覆盖相册 / 下载 / U 盘等任意位置。
+ *
+ * ⚠️ 只有 `recv` 和 `saf` 是不够的（2026-12-10 改）：
+ *    `recv` 里**只有电脑自己发过去的文件**，`saf` 要用户先在平板上手动选一个文件夹。
+ *    绝大多数用户从没选过 → PC 端"平板上的文件"里只有 recv，
+ *    看起来就是「读不到东西」（平板上明明有 159 个条目）。
+ *    所以现在优先给 `sdcard` 根，把整块存储都摊给 PC 看。
  *
  * 相对路径为空 = 只列根，不列目录内容。
  */
@@ -38,6 +46,9 @@ class FileBrowser(private val context: Context) {
     private companion object {
         const val TAG = "FileBrowser"
 
+        /** 整个内置存储的根 id（需要「所有文件访问」）。 */
+        const val ROOT_SDCARD = "sdcard"
+
         /** App 接收目录的根 id。 */
         const val ROOT_RECV = "recv"
 
@@ -46,27 +57,38 @@ class FileBrowser(private val context: Context) {
 
         const val PREFS = "screenlink"
         const val KEY_SAF_TREE = "safTree"
-
-        /**
-         * 相对路径里不允许出现的字符。
-         *
-         * `..` 直接拒掉 —— 否则 PC 端传 `recv/../../../data/data/...`
-         * 就能顺着 App 目录爬到别的地方去。这是**跨端输入**，必须当不可信处理。
-         */
-        fun isSafeSegment(seg: String): Boolean =
-            seg.isNotEmpty() && seg != "." && seg != ".." &&
-                !seg.contains('/') && !seg.contains('\\') && !seg.contains('\u0000')
     }
 
-    /** 平板上有哪些根可以浏览（SAF 没授权就只返回接收目录）。 */
+    /**
+     * 平板上有哪些根可以浏览。
+     *
+     * 顺序有意为之：整个存储 → 接收目录 → 用户选的文件夹。
+     * 「整个存储」排第一，因为那才是用户想找东西的地方。
+     */
     fun roots(): List<Root> {
-        val out = ArrayList<Root>(2)
+        val out = ArrayList<Root>(3)
+        if (hasAllFilesAccess()) {
+            out.add(Root(ROOT_SDCARD, context.getString(R.string.files_root_sdcard)))
+        }
         out.add(Root(ROOT_RECV, context.getString(R.string.files_root_recv)))
         if (safTreeUri() != null) {
             out.add(Root(ROOT_SAF, context.getString(R.string.files_root_saf)))
         }
         return out
     }
+
+    /**
+     * 有没有「所有文件访问」（MANAGE_EXTERNAL_STORAGE）。
+     *
+     * Android 11+ 上这是读整个 /sdcard 的唯一办法 —— READ_EXTERNAL_STORAGE
+     * 在这种场景下只给媒体类文件，PDF/zip/apk 之类的读不到。
+     */
+    fun hasAllFilesAccess(): Boolean =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
+            android.os.Environment.isExternalStorageManager()
+        else
+            context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
 
     /** 用户选的 SAF 树（没选过 / 授权失效就是 null）。 */
     fun safTreeUri(): Uri? {
@@ -85,6 +107,7 @@ class FileBrowser(private val context: Context) {
         if (segs.isEmpty()) return emptyList()
 
         return when (segs[0]) {
+            ROOT_SDCARD -> listExternal(segs.drop(1))
             ROOT_RECV -> listLocal(segs.drop(1))
             ROOT_SAF -> listSaf(segs.drop(1))
             else -> null
@@ -101,9 +124,75 @@ class FileBrowser(private val context: Context) {
         if (segs.size < 2) return null
 
         return when (segs[0]) {
+            ROOT_SDCARD -> openExternal(segs.drop(1))
             ROOT_RECV -> openLocal(segs.drop(1))
             ROOT_SAF -> openSaf(segs.drop(1))
             else -> null
+        }
+    }
+
+    // ---------------- 整个内置存储（普通 File + 所有文件访问） ----------------
+
+    /** `/storage/emulated/0`。取不到就退回 `getExternalFilesDir` 的父级之外 —— 直接 null。 */
+    private fun externalRoot(): File? =
+        android.os.Environment.getExternalStorageDirectory()
+
+    /**
+     * 把相对路径拼到外部存储根上，并确认**没跑出根外面**。
+     *
+     * `splitPath` 已经拒掉了 `..`，这里再规范化一次并比对前缀 ——
+     * 双保险（符号链接 / 拼接边界都能挡住）。
+     */
+    private fun resolveExternal(tail: List<String>): File? {
+        val root = externalRoot() ?: return null
+        var f = root
+        for (seg in tail) f = File(f, seg)
+
+        return try {
+            val rootCanon = root.canonicalFile
+            val fileCanon = f.canonicalFile
+            val rootPath = rootCanon.path
+            val filePath = fileCanon.path
+            if (filePath == rootPath || filePath.startsWith(rootPath + File.separator)) fileCanon
+            else null
+        } catch (e: Exception) {
+            Log.w(TAG, "规范化外部路径失败: ${e.message}")
+            null
+        }
+    }
+
+    private fun listExternal(tail: List<String>): List<Entry>? {
+        if (!hasAllFilesAccess()) return null
+        val dir = resolveExternal(tail) ?: return null
+        if (!dir.isDirectory) return null
+
+        val files = dir.listFiles() ?: return emptyList()
+        return files
+            .filter {
+                // 隐藏目录不列（.thumbnails 之类），但用户自己的点文件也别藏 ——
+                // 这里只挡 Android 目录里那些纯内部的东西
+                it.name != "quit.flag" && !it.name.startsWith(".recv-") && !it.name.endsWith(".part")
+            }
+            .map {
+                Entry(
+                    name = it.name,
+                    size = if (it.isDirectory) 0 else it.length(),
+                    isDir = it.isDirectory,
+                    mtime = it.lastModified()
+                )
+            }
+            .sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() }))
+    }
+
+    private fun openExternal(tail: List<String>): Opened? {
+        if (!hasAllFilesAccess()) return null
+        val file = resolveExternal(tail) ?: return null
+        if (!file.isFile) return null
+        return try {
+            Opened(file.name, file.length(), file.inputStream())
+        } catch (e: Exception) {
+            Log.w(TAG, "打开外部文件失败: ${e.message}")
+            null
         }
     }
 
@@ -246,7 +335,27 @@ class FileBrowser(private val context: Context) {
      *
      * 任何一段非法（`..` / 含斜杠 / 空段）就整条路径拒掉。
      */
-    fun splitPath(relPath: String): List<String>? {
+    fun splitPath(relPath: String): List<String>? = BrowsePath.split(relPath)
+}
+
+/**
+ * 相对路径的安全解析（**纯函数**，不碰 Context / 磁盘，可以直接单测）。
+ *
+ * 协议里传的是跨端输入，必须当不可信处理：`..`、斜杠、空段一律拒掉，
+ * 否则对端传 `recv/../../../data/data/...` 就能顺着 App 目录爬出去。
+ *
+ * 单独抽出来还有一个原因：`FileBrowser` 要 Context，
+ * 在 JVM 单测里构造不出来（没有 Robolectric），安全规则就测不到了。
+ */
+object BrowsePath {
+
+    /** 一段路径是否合法（不含 `.` / `..` / 斜杠 / NUL）。 */
+    fun isSafeSegment(seg: String): Boolean =
+        seg.isNotEmpty() && seg != "." && seg != ".." &&
+            !seg.contains('/') && !seg.contains('\\') && !seg.contains('\u0000')
+
+    /** 相对路径 → 段列表；非法返回 null，空串返回空列表。 */
+    fun split(relPath: String): List<String>? {
         val trimmed = relPath.trim().trim('/')
         if (trimmed.isEmpty()) return emptyList()
         val segs = trimmed.split('/')

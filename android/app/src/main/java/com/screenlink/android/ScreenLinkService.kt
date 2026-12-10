@@ -94,6 +94,18 @@ class ScreenLinkService : Service() {
          * 我们向 Windows 发出的文件传输已确认（平板 -> PC，Windows 落盘了）。
          */
         fun onFileSent(fileName: String, savedPath: String) {}
+
+        /**
+         * 电脑回了目录列表（平板浏览电脑文件，回复 [ScreenLinkService.requestPcList]）。
+         *
+         * 参数：reqId、列的是哪个相对路径（空 = 根）、可浏览的根（只有列根时非空）、条目。
+         */
+        fun onPcList(
+            reqId: String,
+            relPath: String,
+            roots: List<com.screenlink.android.protocol.BrowseRoot>,
+            entries: List<com.screenlink.android.protocol.BrowseEntry>
+        ) {}
     }
 
     inner class LocalBinder : Binder() {
@@ -643,6 +655,63 @@ class ScreenLinkService : Service() {
             return false
         }
         return streamToWindows(s, file.name, input, file.length())
+    }
+
+    /**
+     * 请电脑列一个目录（**平板浏览电脑文件**，PC → 平板方向的浏览）。
+     *
+     * @param relPath 相对路径：空串 = 列根（电脑返回它的共享目录列表）；
+     *                `share0/电影` 这种 = 进到某个共享目录里。
+     * @return 请求 id（要非空，用来配对回包）；null = 没有连接（发不出去）。
+     *
+     * 结果通过 [Listener.onPcList] 回来。
+     */
+    fun requestPcList(relPath: String): String? {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法浏览电脑文件")
+            return null
+        }
+        if (!s.helloAckSent) {
+            Log.w(TAG, "握手未完成，无法浏览电脑文件")
+            return null
+        }
+        val reqId = "pc" + System.nanoTime()
+        return try {
+            if (s.sendFrameBlocking(
+                    MsgType.FILE_LIST_REQ,
+                    buildBrowseRequest(reqId, relPath)
+                )
+            ) reqId else null
+        } catch (e: Exception) {
+            Log.w(TAG, "发送浏览请求失败: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 请电脑把某个文件发过来（平板浏览电脑文件的下载）。
+     *
+     * 电脑会用 FileBegin/Chunk/End 回传，带同一个 reqId —— 落盘走
+     * [MsgType.FILE_BEGIN] 那条既有链路（落进接收目录，然后 onFileReceived）。
+     *
+     * @return 是否已发出请求。
+     */
+    fun requestPcFile(relPath: String): Boolean {
+        val s = session ?: run {
+            Log.w(TAG, "尚未连接，无法下载电脑文件")
+            return false
+        }
+        if (!s.helloAckSent) {
+            Log.w(TAG, "握手未完成，无法下载电脑文件")
+            return false
+        }
+        val reqId = "pcf" + System.nanoTime()
+        return try {
+            s.sendFrameBlocking(MsgType.FILE_GET_REQ, buildBrowseRequest(reqId, relPath))
+        } catch (e: Exception) {
+            Log.w(TAG, "发送下载请求失败: ${e.message}")
+            false
+        }
     }
 
     /**
@@ -1348,6 +1417,22 @@ class ScreenLinkService : Service() {
                                                     opened.size, req.reqId)
                                 }
                             }.apply { isDaemon = true }.start()
+                        }
+                    }
+
+                    MsgType.FILE_LIST_RESP -> {
+                        // **电脑回给我们的目录列表**（平板浏览电脑文件）。
+                        //
+                        // 以前只发不收：这条消息以前只有平板 → 电脑的方向有意义
+                        //（电脑问平板要列表）。现在平板也能看电脑的文件，所以要读回包。
+                        val resp = com.screenlink.android.protocol.parseFileListResp(frame.payload)
+                        if (resp == null) {
+                            Log.w(TAG, "电脑回的目录列表解析失败（格式不对）")
+                        } else {
+                            Log.i(TAG, "电脑目录 ${resp.relPath}: ${resp.entries.size} 项")
+                            mainHandler.post {
+                                listener?.onPcList(resp.reqId, resp.relPath, resp.roots, resp.entries)
+                            }
                         }
                     }
 

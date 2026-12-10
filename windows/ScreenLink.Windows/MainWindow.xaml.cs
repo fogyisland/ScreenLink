@@ -497,6 +497,8 @@ public partial class MainWindow : Window
             ApplyDeviceTexts();
             ApplyDisplayModeHint();
             ApplyWifiHint();
+            // 共享目录的行是代码建出来的（每行一个「移除」按钮），不是绑定 → 要重画
+            RefreshShareListUi();
             ApplyLogCollapsed();
             UpdateLogLastLine();
             UpdateBookTabHighlight();
@@ -1310,6 +1312,12 @@ public partial class MainWindow : Window
             // 广播（WiFi 模式下才有意义）
             if (BroadcastCheck is not null) BroadcastCheck.IsChecked = o.BroadcastMode;
 
+            // 共享目录（平板浏览电脑文件）
+            _shareFolders.Clear();
+            foreach (string f in o.SharedFolders ?? new List<string>())
+                if (!string.IsNullOrWhiteSpace(f)) _shareFolders.Add(f);
+            RefreshShareListUi();
+
             UpdateLinkModeUi();
         }
         finally
@@ -1349,6 +1357,9 @@ public partial class MainWindow : Window
 
             // 广播（只对 WiFi 有意义 —— USB 模式下界面已经把开关藏了）
             o.BroadcastMode = BroadcastCheck?.IsChecked == true;
+
+            // 共享目录（平板浏览电脑文件）
+            o.SharedFolders = _shareFolders.ToList();
 
             if (RbWindow.IsChecked == true) o.Source = "window";
             else if (RbRegion.IsChecked == true)
@@ -2188,6 +2199,109 @@ public partial class MainWindow : Window
         UpdateBroadcastHint();
         if (!_uiReady) return;
         ScheduleSave(Loc.Get("Main_Broadcast_Check"));
+    }
+
+    // ------------------------------------------------------------------
+    // 共享目录（平板浏览电脑文件）
+    // ------------------------------------------------------------------
+
+    /// <summary>界面上当前这组共享目录（按添加顺序，写回时就是这个顺序）。</summary>
+    private readonly List<string> _shareFolders = new();
+
+    /// <summary>
+    /// 重画共享目录列表。
+    ///
+    /// 每行 = 一个路径 + 「移除」按钮。**行用 Button 不行**（这里不是可点行，
+    /// 是要选目录），所以就用普通面板 + 按钮。
+    /// </summary>
+    private void RefreshShareListUi()
+    {
+        if (ShareListPanel is null) return;
+        ShareListPanel.Children.Clear();
+
+        foreach (string folder in _shareFolders.ToList())
+        {
+            var row = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var tb = new TextBlock
+            {
+                Text = folder,
+                Foreground = new SolidColorBrush(global::System.Windows.Media.Color.FromRgb(0xDC, 0xE0, 0xE8)),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                ToolTip = folder,
+                Margin = new Thickness(0, 0, 8, 0),
+            };
+            Grid.SetColumn(tb, 0);
+            row.Children.Add(tb);
+
+            string captured = folder;
+            var del = new global::System.Windows.Controls.Button
+            {
+                Content = Loc.Get("Main_Share_Remove"),
+                Height = 26,
+                Padding = new Thickness(10, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            del.Click += (_, _) =>
+            {
+                _shareFolders.Remove(captured);
+                RefreshShareListUi();
+                if (_uiReady) ScheduleSave(Loc.Get("Main_Share_Title"));
+            };
+            Grid.SetColumn(del, 1);
+            row.Children.Add(del);
+
+            ShareListPanel.Children.Add(row);
+        }
+
+        if (ShareEmptyHint is not null)
+        {
+            ShareEmptyHint.Text = Loc.Get("Main_Share_Empty");
+            ShareEmptyHint.Visibility = _shareFolders.Count == 0
+                ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    /// <summary>点「添加文件夹…」：选一个目录，加进共享列表。</summary>
+    private void OnAddShareFolder(object sender, RoutedEventArgs e)
+    {
+        // ⚠️ UseWindowsForms=true → 这里有两个 OpenFileDialog（WinForms 和 WPF）。
+        //    用 WPF 的 OpenFolderDialog 需要 .NET 8 + Windows SDK 版本号（本工程故意没有）。
+        //    所以走 WinForms 的 FolderBrowserDialog，必须写全名。
+        using var dlg = new global::System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = Loc.Get("Main_Share_Pick"),
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = false,
+        };
+        if (dlg.ShowDialog() != global::System.Windows.Forms.DialogResult.OK) return;
+
+        string picked = (dlg.SelectedPath ?? "").Trim();
+        if (picked.Length == 0) return;
+
+        // 去重（大小写不敏感，Windows 路径就是这样）
+        if (_shareFolders.Any(p => string.Equals(p, picked, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        // 别共享"整盘"和"整盘根"：那不是共享一个文件夹，是把整块盘摊开
+        // （用户真想要这个效果，就多选几个子目录，语义还更明确）。
+        string? root = Path.GetPathRoot(picked);
+        if (root is not null &&
+            string.Equals(picked.TrimEnd(Path.DirectorySeparatorChar),
+                          root.TrimEnd(Path.DirectorySeparatorChar),
+                          StringComparison.OrdinalIgnoreCase))
+        {
+            System.Windows.MessageBox.Show(this, Loc.Get("Main_Share_RootWarn"), Loc.Get("Main_Share_Title"),
+                            System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            return;
+        }
+
+        _shareFolders.Add(picked);
+        RefreshShareListUi();
+        if (_uiReady) ScheduleSave(Loc.Get("Main_Share_Title"));
     }
 
     /// <summary>

@@ -367,6 +367,23 @@ $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(
 > 用户还得自己判断装哪个；协议/UI/逻辑维护两份。
 > **两套设备共用 760dp 一套布局，连限定符都不用。**
 
+### 平板侧读整个存储：`MANAGE_EXTERNAL_STORAGE` 只能用户手动开
+
+「手机上的」页签和 PC 端「平板上的文件」里那个 `sdcard` 根，都要「所有文件访问」。
+**`requestPermissions` 对它无效**（它不是普通运行时权限）——必须引导用户去
+`Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` 手动开。
+
+* 平板 UI 顶部有提示条 + 「去授权」按钮（`openAllFilesSettings()`），
+  回到界面时 `onResume` 若面板开着会刷新列表（授权后不刷新等于还是空的）；
+  Android 10- 退回 `READ_EXTERNAL_STORAGE` 走 `onRequestPermissionsResult`。
+* 没授权时 `FileBrowser.roots()` **不列 `sdcard`**（优雅退化，不是报错）。
+* 测试想跳过手点：`adb shell appops set com.screenlink.android MANAGE_EXTERNAL_STORAGE allow`
+  + 重启 App（实测生效：`浏览平板目录 sdcard: 161 项`）。
+
+⚠️ 协议层的相对路径安全规则抽到了 `BrowsePath`（纯函数）——
+`FileBrowser` 需要 `Context`，JVM 单测里造不出来，
+以前那段安全逻辑**一直没能被试到**。改协议路径规则时先跑 `BrowsePathTest`。
+
 ## 四、这台机器的环境事实（省得重新查）
 
 - 物理小主机 `Win Element M10`，**Intel N150** + 真核显（`Intel(R) Graphics`，驱动 32.0.101.7088）
@@ -467,21 +484,54 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   PC 请求下载 = 带上 id，平板原样带回。
   ⚠️ **必须放尾部**：老版本平板按 `savedPathLen + savedPath` 解析，
   放前面它会把 reqId 长度当成路径长度 → 乱码路径。
-- **浏览平板文件（2026-12-09 加）**：`FileListReq(0x23)` / `FileListResp(0x24)` / `FileGetReq(0x25)`。
-  PC → 平板问"你有哪些文件"，平板 → PC 回列表；下载复用 `FileBegin/Chunk/End`（带 reqId）。
-  - 路径一律**相对路径**（`recv/...` = App 接收目录，`saf/...` = 用户授权的 SAF 文件夹），
-    空 = 根。**不要传绝对路径**（Android 11+ 读不到，PC 也不该依赖平板的存储布局）。
+- **浏览文件是双向的（2026-12-10 改）**：`FileListReq(0x23)` / `FileListResp(0x24)` / `FileGetReq(0x25)`
+  现在是**双向**协议 —— 早先只有「PC 浏览平板」（PC 发请求、平板回包），
+  平板收到 `FileListResp` 直接丢弃。现在平板也会发请求去看电脑的共享目录，
+  所以**两端都必须既会发也会收**（C# 加了 `RemoteBrowseRequested` 事件、
+  Kotlin 加了 `parseFileListResp` / `Listener.onPcList`）。
+  下载 / 上传复用 `FileBegin/Chunk/End`（带 reqId）。
+  - 路径一律**相对路径**，空 = 根。**不要传绝对路径**
+    （Android 11+ 读不到，PC 也不该依赖平板的存储布局）。
   - 任何一段是 `..` / 含斜杠 / 空段 → 整条拒掉（跨端输入不可信，否则能爬出 App 目录）。
-  - Android 侧实现见 `FileBrowser.kt`。
+  - 平板端根：`sdcard`（整个存储，需 `MANAGE_EXTERNAL_STORAGE`）/ `recv` / `saf`；
+    Android 侧实现见 `FileBrowser.kt` + `BrowsePath`（纯函数，可单测）。
+  - PC 端根：`share0` / `share1`…，来自设置里配的共享目录，
+    **平板看不到盘符**（`SharedFolderBrowser.Roots()` 只暴露 id + 显示名）。
+- **平板浏览电脑文件（2026-12-10 新增，反向浏览）**：
+  - **共享目录由用户在 Windows 设置页手动指定**（「共享目录」卡片：`FolderBrowserDialog`
+    选文件夹，拒绝整盘根 —— 免得一条配置把 C:\ 全摊出去），存 `screenlink.json` 的
+    `SharedFolders: string[]`。默认空 = 平板看不到任何东西（界面上会提示「电脑还没配共享目录」）。
+  - `SharedFolderBrowser`（`windows/.../Transport/SharedFolderBrowser.cs`）是**安全边界**：
+    `Roots()` / `List()` / `Open()` / `Resolve()`。`Resolve()` 做 canonical 路径
+    **前缀比对**，不能只靠协议层拒 `..`（符号链接 / 大小写 / `C:\a\..\..\b` 都能绕过）；
+    **越界和「不存在」返回同一个结果**（不区分，避免探测路径存在性）。
+  - 收包：`LinkSession` 的接收循环里 `FileListReq` / `FileGetReq` → `RemoteBrowseRequested`；
+    `LinkSessionRunner` 转发时带上 `PrimaryId` / `peer.Id`（广播下副屏也能浏览），
+    回包必须回**发起的那条链路**。
+  - 发包：`SendFileListRespAsync(reqId, relPath, roots, entries, targetId)`、
+    `SendFileFromStreamAsync(name, size, stream, reqId, targetId)`（流式）。
+  - Agent 侧：`runner.SharedFolders` 初始化 + `RemoteBrowseRequested` 处理器
+    **在线程池里跑**（`Task.Run`），否则列几千个文件的目录会卡住整个接收线程。
+  - **共享目录配置变更实时生效**：`ApplyConfigChanges` 里 `SequenceEqual` 比内容 →
+    重建 `SharedFolderBrowser` + 打日志「配置变化：共享目录 → …」，不用重启 Agent/平板。
+    ⚠️ `last.SharedFolders` 必须**深拷贝**（`.ToList()`）：`last` 是同一份加载出来的对象，
+    直接赋引用的话每轮比较永远「相等」，配置改了发现不了。
+  - 平板 UI：文件面板**第三个页签**「电脑上的」（`btnTabPc`，`filesTab = 2`）。
+    根层把 `Roots` 当可点的目录行渲染（`RelPath = root.Id`）；
+    点文件 = `requestPcFile(相对路径)` → 落到平板接收目录 → 「电脑发来的」页签能看到。
+    按钮文案是「下载到平板」（不是「发送到电脑」，那是反的）。
+    连点「上一级」会并发多个请求 → 用 `filesPcReqId` 丢弃过期回包。
 - PC → 平板触发（2026-12-10 改版）：Windows 托盘右键 →「文件传递…」独立窗口
   （`FileTransferWindow`）选文件/拖拽 → 写 `%ProgramData%\ScreenLink\file-send-request.json`；
   Agent 每 1s 轮询、取走即删，逐个发并用 `FileTransferReporter` 把进度写进
   `file-transfer.json`（界面每 500ms 读，进度 200ms 节流，先 `.tmp` 再改名）。
   旧的 `send-file.flag`（一行路径）仍兼容。
-- 平板 → PC 触发：顶栏「文件」按钮 → 文件传递面板（`filesPanel`，760dp 浮层，两个页签：
+- 平板 → PC 触发：顶栏「文件」按钮 → 文件传递面板（`filesPanel`，760dp 浮层，**三个页签**：
   「电脑发来的」= `getExternalFilesDir(null)`；「手机上的」= SAF `ACTION_OPEN_DOCUMENT_TREE`
-  + `takePersistableUriPermission`）→ 点一条走 `sendLocalFileToWindows` / `sendFileToWindows`
+  + `takePersistableUriPermission`，有「所有文件访问」时还能看整个存储；
+  「电脑上的」= 反向浏览，见上）→ 点一条走 `sendLocalFileToWindows` / `sendFileToWindows`
   → 等 Windows `FileAck` → `Listener.onFileSent`。
+  ⚠️ 「选其他文件…」按钮在「电脑上的」页签里要**隐藏**（那个按钮是给本地文件用的）。
 - **PC 浏览平板文件**：同一个「文件传递」窗口里的「平板上的文件」区域。
   界面写 `file-browse-request-<id>.json`，Agent 取走后发协议消息，
   结果写回 `file-browse-result-<id>.json`（**每个请求一个文件**，共用一个会互相覆盖）。
@@ -514,6 +564,14 @@ UMDF2 的坑（都以 `Include\wdf\umdf\<ver>` 的头文件为准）：
   - `MfTest.exe ftbrowse` —— 浏览协议自测。模拟端用**裸 TcpClient**（不是 LinkSession），
     故意独立解析一遍字节布局 —— 两端都用 LinkSession 的话，
     写错了也会"自己对自己通过"，测不出问题。
+  - `MfTest.exe shloop` —— **反向浏览**（平板读电脑）自测。流程：模拟平板连上 →
+    先读掉 PC 的 `Hello` 并回 `HelloAck`（⚠️ 不握手的话 `LinkSession` 的 `_stream`
+    还没挂上，发请求会「链路未连接」，而且读到的第一帧是 `Hello` 不是 `FileListResp`）→
+    列表根 / 进子目录 / 下载逐字节比对 / 越界路径被拒 / 绝对路径被拒。
+    模拟端同样是**裸 socket 独立解析**。
+  - `MfTest.exe browsehex` —— 导出 `BuildFileListResp` 的**真实字节**，
+    喂给 Android 的 `FileListRespCrossLangTest`（和 `displayhex` 一个路子）。
+    改了 `FileListResp` 布局必须重跑这个、把测试里的十六进制换掉。
 - ⚠️ **收到 `FileBegin` 一定意味着「对端是发起方」**。
   早先 C# 端用「我是不是发起方」的标志判断方向，而那个标志**从不复位** ——
   于是「电脑发过一次文件之后，平板再发过来的文件会被静默丢弃**

@@ -637,6 +637,30 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- 共享目录：平板可以浏览电脑上的哪些文件夹 -->
+                                    <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="{loc:Loc Key=Main_Share_Title}"
+                                                       Style="{StaticResource CardTitle}"/>
+                                            <TextBlock Text="{loc:Loc Key=Main_Share_Hint}"
+                                                       Style="{StaticResource CardHint}"
+                                                       Margin="0,6,0,10" TextWrapping="Wrap"/>
+
+                                            <!-- 行由代码生成（每行一个路径 + 「移除」按钮） -->
+                                            <StackPanel x:Name="ShareListPanel"/>
+
+                                            <TextBlock x:Name="ShareEmptyHint"
+                                                       Style="{StaticResource CardHint}"
+                                                       Margin="0,0,0,8" TextWrapping="Wrap"/>
+
+                                            <Button x:Name="ShareAddButton"
+                                                    Content="{loc:Loc Key=Main_Share_Add}"
+                                                    Height="30" Padding="12,0"
+                                                    HorizontalAlignment="Left"
+                                                    Click="OnAddShareFolder"/>
+                                        </StackPanel>
+                                    </Border>
+
                                 </StackPanel>
                             </ScrollViewer>
                         </Grid>

@@ -977,6 +977,24 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     public event Action<string, string, List<Protocol.FileRoot>, List<Protocol.FileEntry>, string>? RemoteListReceived;
 
+    /// <summary>
+    /// **平板请求浏览电脑的文件**（它发来 FileListReq / FileGetReq）。
+    ///
+    /// 参数：reqId、相对路径、是不是下载请求、来源平板 id。
+    /// 代理（<c>ScreenLink.Agent</c>）订阅它，用 <see cref="SharedFolders"/> 回应。
+    ///
+    /// ⚠️ 这条和 <see cref="RemoteListReceived"/> 是**相反方向**的：
+    ///    那个是"平板给我列表"（PC 浏览平板），这个是"平板要我给它列表"。
+    /// </summary>
+    public event Action<string, string, bool, string>? RemoteBrowseRequested;
+
+    /// <summary>
+    /// 电脑上允许平板浏览的共享目录（PC → 平板方向）。
+    ///
+    /// 由代理在启动 / 配置变化时设置；空 = 这个功能关闭。
+    /// </summary>
+    public SharedFolderBrowser? SharedFolders { get; set; }
+
     /// <summary>最近一次测到的链路往返延迟（毫秒，Ping/Pong）。</summary>
     public double LinkRttMs => _link.RttMs;
 
@@ -1081,6 +1099,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         _link.FileTransferAcked += (savedPath, reqId) => FileTransferAcked?.Invoke(savedPath, reqId, PrimaryId);
         _link.RemoteListReceived += (reqId, relPath, roots, entries) =>
             RemoteListReceived?.Invoke(reqId, relPath, roots, entries, PrimaryId);
+        // 平板要浏览电脑：转发给代理（它用 SharedFolders 回应）
+        _link.RemoteBrowseRequested += (reqId, relPath, isDownload) =>
+            RemoteBrowseRequested?.Invoke(reqId, relPath, isDownload, PrimaryId);
 
         // 桌面 attach 的结果变化时记一笔 ——
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
@@ -2160,6 +2181,29 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         await link.SendFileEndAsync(ct);
     }
 
+    /// <summary>
+    /// 从**一个已打开的流**发送（平板请求下载电脑文件时用）。
+    ///
+    /// 和 <see cref="SendFileAsync"/> 的区别：
+    ///   * 带 <paramref name="reqId"/>（平板靠它配对"这个文件是我请求的"）；
+    ///   * 数据源是流，不是磁盘路径（共享目录那条路已经 <c>Resolve</c> 过了）。
+    /// </summary>
+    public async Task SendFileFromStreamAsync(string name, long size, Stream stream, string reqId,
+                                              string targetId, CancellationToken ct = default)
+    {
+        var link = FindLink(targetId);
+        if (link is null) return;
+
+        await link.SendFileBeginAsync(name, size, reqId, ct);
+
+        var buffer = new byte[ProtocolCodec.FileChunkSize];
+        int n;
+        while ((n = await stream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
+            await link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
+
+        await link.SendFileEndAsync(ct);
+    }
+
     /// <summary>对端确认收到文件已保存（回复 FileEnd 的回执）。</summary>
     public Task SendFileAckAsync(string savedPath, CancellationToken ct = default)
         => _link.SendFileAckAsync(savedPath, ct);
@@ -2211,6 +2255,25 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         var link = FindLink(targetId);
         if (link is null) throw new IOException("目标平板未连接");
         return link.RequestRemoteFileAsync(reqId, relPath, ct);
+    }
+
+    // ------------------------------------------------------------------
+    // 平板浏览电脑（PC → 平板方向）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 回复平板的 FileListReq（把电脑上那个目录的内容发过去）。
+    ///
+    /// <paramref name="targetId"/> 空 = 主平板；非空 = 某台副屏 —— 必须回给发起方自己那条链路。
+    /// </summary>
+    public Task SendFileListRespAsync(string reqId, string relPath,
+                                      IReadOnlyList<Protocol.FileRoot>? roots,
+                                      IReadOnlyList<Protocol.FileEntry> entries,
+                                      string targetId, CancellationToken ct = default)
+    {
+        var link = FindLink(targetId);
+        if (link is null) return Task.CompletedTask;   // 那台平板已经走了
+        return link.SendFileListRespAsync(reqId, relPath, roots, entries, ct);
     }
 
     // ------------------------------------------------------------------
@@ -2502,6 +2565,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             FileTransferAcked?.Invoke(savedPath, reqId, peer.Id);
         link.RemoteListReceived += (reqId, relPath, roots, entries) =>
             RemoteListReceived?.Invoke(reqId, relPath, roots, entries, peer.Id);
+        link.RemoteBrowseRequested += (reqId, relPath, isDownload) =>
+            RemoteBrowseRequested?.Invoke(reqId, relPath, isDownload, peer.Id);
 
         link.DeviceInfoReceived += (name, w, h) =>
         {

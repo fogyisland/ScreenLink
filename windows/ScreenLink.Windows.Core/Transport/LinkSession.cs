@@ -119,6 +119,19 @@ public sealed class LinkSession : IAsyncDisposable
     /// </summary>
     public event Action<string, string, List<FileRoot>, List<FileEntry>>? RemoteListReceived;
 
+    /// <summary>
+    /// **平板要浏览我们（电脑）的文件**：它发来 FileListReq / FileGetReq。
+    ///
+    /// 参数：reqId、相对路径、是不是下载请求（true = FileGetReq）。
+    /// 处理完必须调 <see cref="SendFileListRespAsync"/>（列目录）或
+    /// <see cref="SendFileBeginAsync"/> + Chunk + End（下载）回应。
+    ///
+    /// ⚠️ 这两条消息是**双向**的：以前只有 PC → 平板的用法（PC 浏览平板），
+    ///    所以收到它们时 PC 端什么都没做。现在平板也会发过来，
+    ///    于是要在这里把它分发给共享目录的实现（见 <c>SharedFolderBrowser</c>）。
+    /// </summary>
+    public event Action<string, string, bool>? RemoteBrowseRequested;
+
     /// <summary>最近一次测到的链路往返延迟（毫秒）。-1 = 还没测过。</summary>
     public double RttMs { get; private set; } = -1;
 
@@ -609,6 +622,20 @@ public sealed class LinkSession : IAsyncDisposable
                     RemoteListReceived?.Invoke(listReqId, listPath, listRoots, listEntries);
                 }
                 break;
+
+            // ⚠️ 这两条以前没人处理 —— 因为只有「PC 浏览平板」这个方向，
+            //    平板永远不会发 FileListReq 过来。现在平板也能浏览电脑了，
+            //    收到就是平板在问「给我看看你那儿有什么」。
+            case MessageType.FileListReq:
+            case MessageType.FileGetReq:
+                if (ProtocolCodec.TryParseFileBrowseRequest(payload, out string browseReqId,
+                                                            out string browsePath))
+                {
+                    bool isDownload = type == MessageType.FileGetReq;
+                    Trace($"[链路] 平板请求浏览: {browsePath}（{(isDownload ? "下载" : "列目录")}）");
+                    RemoteBrowseRequested?.Invoke(browseReqId, browsePath, isDownload);
+                }
+                break;
         }
     }
 
@@ -748,6 +775,19 @@ public sealed class LinkSession : IAsyncDisposable
     public Task RequestRemoteFileAsync(string reqId, string relPath, CancellationToken ct = default)
         => SendMessageAsync(MessageType.FileGetReq,
                             ProtocolCodec.BuildFileBrowseRequest(reqId, relPath), ct);
+
+    /// <summary>
+    /// 回复平板的 FileListReq：把这个目录的内容发过去。
+    ///
+    /// <paramref name="roots"/> 只在 <paramref name="relPath"/> 是空串（列根）时给，
+    /// 其它情况传 null。
+    /// </summary>
+    public Task SendFileListRespAsync(string reqId, string relPath,
+                                      IReadOnlyList<FileRoot>? roots,
+                                      IReadOnlyList<FileEntry> entries,
+                                      CancellationToken ct = default)
+        => SendMessageAsync(MessageType.FileListResp,
+                            ProtocolCodec.BuildFileListResp(reqId, relPath, roots, entries), ct);
 
     /// <summary>
     /// 当前文件传输是否在进行（发起方等待对端确认 / 接收方等待数据）。

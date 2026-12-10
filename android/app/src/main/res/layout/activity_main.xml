@@ -1002,9 +1002,20 @@
                 android:text="@string/files_tab_local"
                 android:textColor="#FFB8BEC9"
                 android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnTabPc"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:layout_marginLeft="8dp"
+                android:background="#333A3D44"
+                android:text="@string/files_tab_pc"
+                android:textColor="#FFB8BEC9"
+                android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- 「手机上的」页签专用的目录行（电脑发来的隐藏） -->
+        <!-- 「手机上的」「电脑上的」页签专用的目录行（电脑发来的隐藏） -->
         <LinearLayout
             android:id="@+id/filesDirRow"
             android:layout_width="match_parent"

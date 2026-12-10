@@ -226,9 +226,15 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
 | 0x20  | FileChunk   | 发起方 → 接收方 | 原始文件字节（分块；单块 ≤ 256KB）                          |
 | 0x21  | FileEnd     | 发起方 → 接收方 | 无                                                            |
 | 0x22  | FileAck     | 接收方 → 发起方 | savedPathLen:u16, savedPath:utf8 [, reqIdLen:u16, reqId:utf8] |
-| 0x23  | FileListReq | PC → 平板      | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
-| 0x24  | FileListResp| 平板 → PC      | 见下                                                         |
-| 0x25  | FileGetReq  | PC → 平板      | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
+| 0x23  | FileListReq | 双向            | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
+| 0x24  | FileListResp| 双向            | 见下                                                         |
+| 0x25  | FileGetReq  | 双向            | reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8       |
+
+⚠️ **0x23 / 0x24 / 0x25 是双向的**（2026-12-10 起）：
+谁发 `FileListReq` 谁就是在**浏览对方**的文件，应答走 `FileListResp`。
+早先只有「PC 浏览平板」这个方向（PC 发请求），平板端收到 `FileListResp` 直接丢弃 ——
+现在平板也会发请求去看电脑上的共享目录，两端都必须**既会发也会收**。
+
 
 ### 字节布局（必须两端逐字节对齐）
 
@@ -280,35 +286,53 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
   两边的 `FileChunk` 会互相串到对方的文件里 —— 两个坏文件，而且双方都以为成功了。
   两端都在发起前检查「有没有传输在进行」。
 
-### 浏览平板上的文件（PC 主动发起）
+### 浏览文件（两个方向通用）
 
 ```
-PC -> 平板: FileListReq(reqId, relPath)
-平板 -> PC: FileListResp(reqId, relPath, roots[], entries[])
-PC -> 平板: FileGetReq(reqId, relPath)
-平板 -> PC: FileBegin(name, size, reqId) -> FileChunk* -> FileEnd
-PC -> 平板: FileAck(savedPath, reqId)
+发起方 -> 对端: FileListReq(reqId, relPath)
+对端 -> 发起方: FileListResp(reqId, relPath, roots[], entries[])
+发起方 -> 对端: FileGetReq(reqId, relPath)
+对端 -> 发起方: FileBegin(name, size, reqId) -> FileChunk* -> FileEnd
+发起方 -> 对端: FileAck(savedPath, reqId)
 ```
 
-* `relPath` 是**相对路径**（用 `/` 分隔，`""` 表示根），
-  第一段是「根」的 id：
-  * `recv` —— App 自己的接收目录（`getExternalFilesDir(null)`），普通 `File` 就能读；
-  * `saf` —— 用户在平板「手机上的」页签里选的文件夹（SAF 树），
-    覆盖相册 / 下载 / U 盘等任意位置。
+`relPath` 一律是**相对路径**（用 `/` 分隔，`""` 表示根），第一段是「根」的 id。
+两端的根各自定义：
 
-  ⚠️ **不要传绝对路径**（`/storage/emulated/0/...`）：Android 11+ 上也读不到，
-  而且 PC 端不该依赖平板的存储布局（换台机器路径就变了）。
-  平板自己把相对路径映射成真实的 SAF document id。
-* 相对路径里任何一段是 `..` / 含斜杠 / 空段 → **整条路径拒掉**
-  （否则 PC 端传 `recv/../../../data/data/...` 就能爬出 App 目录）。
-  这是**跨端输入**，必须当不可信处理。
+| 端 | 根 id | 含义 |
+|---|---|---|
+| 平板 | `sdcard` | 整个内置存储（`/storage/emulated/0`），需要「所有文件访问」（`MANAGE_EXTERNAL_STORAGE`）；没授权时这个根不出现 |
+| 平板 | `recv` | App 自己的接收目录（`getExternalFilesDir(null)`），普通 `File` 就能读 |
+| 平板 | `saf` | 用户在「手机上的」页签里选的文件夹（SAF 树），覆盖相册 / 下载 / U 盘 |
+| PC | `share0` / `share1` / … | Windows 设置里「共享目录」卡片配的每个文件夹，按顺序编号 |
+
+⚠️ **不要传绝对路径**（`/storage/emulated/0/...` 或 `C:\Users\...`）：
+Android 11+ 上读不到，而且对端不该依赖另一台机器的存储布局。
+另外 PC 端的 `shareN` 编号让平板**看不到盘符**，也爬不出共享目录之外。
+
 * `FileListResp` payload：
   `reqIdLen:u16, reqId:utf8, relPathLen:u16, relPath:utf8` +
   `rootCount:u8` + `{ rootIdLen:u16, rootId:utf8, rootNameLen:u16, rootName:utf8 }*` +
   `count:u32` + `{ nameLen:u16, name:utf8, size:u32, flags:u8, mtime:u64 }*`
   （`flags` bit0 = 是目录；`rootCount` 只在列根时有内容）。
-* 下载走的是**已有的** `FileBegin/Chunk/End`，只是 `FileBegin` 里带上了 reqId ——
+  任何长度对不上（截断 / 老版本格式）解析方一律当「读不到」处理，**不许抛异常**
+  （抛异常会把接收线程打死）。
+* 下载 / 上传走的是**已有的** `FileBegin/Chunk/End`，只是 `FileBegin` 里带上了 reqId ——
   不需要新的传输类型。
+
+### 安全边界（两端都要做，不能只靠协议层）
+
+协议层「`..` / 含斜杠 / 空段一律拒掉」只是**第一道**。真正拦住越界的是
+**规范化路径前缀比对**：
+
+* PC 端 `SharedFolderBrowser.Resolve()`：拼出 `root + 相对路径` 后用
+  `Path.GetFullPath` 规范化，再比 `startswith(rootFullPath + separator)`。
+  只靠字符串拒 `..` 挡不住符号链接 / 大小写差异 / `C:\a\..\..\b` 这类写法。
+* 平板端 `BrowsePath` / `resolveExternal()`：`..` 逐段拒，再 `canonicalFile` 比前缀
+  （双保险）。
+* **越界和「不存在」返回同一个结果**（null / 空），不区分 ——
+  否则对端能靠「报错 vs 空」探测路径是否存在。
+
 
 ### 触发方式
 
@@ -321,10 +345,12 @@ PC -> 平板: FileAck(savedPath, reqId)
   代理用 `FileTransferReporter` 写这个文件（进度按 200ms 节流，先写 `.tmp` 再改名，
   免得界面读到半截 JSON）。
   旧的 `send-file.flag`（写一行路径）**仍然兼容**，但不再有进度回传。
-* **平板 → PC**：顶栏「文件」按钮 → 文件传递面板，两个页签：
+* **平板 → PC**：顶栏「文件」按钮 → 文件传递面板，**三个页签**：
   「电脑发来的」（App 接收目录，点一条发回电脑）、
-  「手机上的」（SAF 选一个文件夹后浏览，`ACTION_OPEN_DOCUMENT_TREE` +
-  `takePersistableUriPermission`）。发送走 `ScreenLinkService.sendLocalFileToWindows`
+  「手机上的」（先选一个库内文件夹后浏览，`ACTION_OPEN_DOCUMENT_TREE` +
+  `takePersistableUriPermission`；有「所有文件访问」时也能看整个存储）、
+  「电脑上的」（**反向浏览**：发 `FileListReq` 看电脑设置里的共享目录，
+  点文件 = 下载到平板）。发送走 `ScreenLinkService.sendLocalFileToWindows`
   或 `sendFileToWindows`（Begin → Chunk → End → 等 Ack），**边读边发**不整文件进内存，
   且用 `sendFrameBlocking` —— 普通 `sendFrame` 队列满会丢帧，对视频只是闪一下，
   对文件就是坏文件。
@@ -336,6 +362,13 @@ PC -> 平板: FileAck(savedPath, reqId)
     这期间界面可能又发了新请求 —— 共用一个文件的话新请求会被旧的清掉。
   * 结果里的 `ErrorCode` 是**机器可读的**（`not_connected` / `timeout` / `io_error`），
     界面据此选本地化文案，不去依赖 `Error` 的措辞。
+* **平板浏览电脑文件（反向）**：Windows 设置页 →「共享目录」卡片里配若干文件夹
+  （拒绝整盘根，避免把 C:\ 全摊出去），存进 `screenlink.json` 的 `SharedFolders`。
+  Agent 检测到配置变化就重建 `SharedFolderBrowser`（实时生效，不用重启服务/平板）：
+  * 平板发 `FileListReq` → Agent 回 `FileListResp`（Agent 日志「平板浏览电脑: share0（N 项）」）；
+  * 平板发 `FileGetReq` → Agent 用 `SendFileFromStreamAsync` **流式**回传，带 reqId，
+    落盘复用 `FileBegin/Chunk/End` → 平板接收目录；
+  * 平板端用 `filesPcReqId` 丢弃过期回包（连点两次「上一级」会并发两个请求）。
 
 ### 发送前先确认链路
 

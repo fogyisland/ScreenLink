@@ -89,13 +89,21 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private lateinit var filesDirRow: android.view.View
     private lateinit var btnTabReceived: Button
     private lateinit var btnTabLocal: Button
+    private lateinit var btnTabPc: Button
 
-    /** 当前页签：true = 从电脑收到的，false = 手机上的文件浏览器。 */
-    private var filesShowingReceived = true
+    /** 当前页签：0 = 从电脑收到的，1 = 手机上的文件浏览器，2 = 电脑上的。 */
+    private var filesTab = 0
 
     /** SAF 浏览栈：进入子目录时压栈，返回上一级时出栈。 */
     private val filesSafStack = ArrayList<String>()
     private val filesSafStackNames = ArrayList<String>()
+
+    /** 「电脑上的」页签的浏览栈（相对路径、显示名）。空栈 = 根（共享目录列表）。 */
+    private val filesPcStack = ArrayList<String>()
+    private val filesPcStackNames = ArrayList<String>()
+
+    /** 「电脑上的」页签最近一次请求的 id（用来丢掉过期的回包）。 */
+    private var filesPcReqId = ""
 
     /** 设置面板最下面的「连接方式」说明（IP + 端口 + 发现状态）。 */
     private lateinit var tvNetworkMode: TextView
@@ -368,6 +376,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         filesDirRow = findViewById(R.id.filesDirRow)
         btnTabReceived = findViewById(R.id.btnTabReceived)
         btnTabLocal = findViewById(R.id.btnTabLocal)
+        btnTabPc = findViewById(R.id.btnTabPc)
         swTouchReturn = findViewById(R.id.swTouchReturn)
         swKeepScreenOn = findViewById(R.id.swKeepScreenOn)
         swShowDetail = findViewById(R.id.swShowDetail)
@@ -444,8 +453,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         findViewById<Button>(R.id.btnCloseFiles).setOnClickListener {
             filesPanel.visibility = View.GONE
         }
-        btnTabReceived.setOnClickListener { showFilesTab(received = true) }
-        btnTabLocal.setOnClickListener { showFilesTab(received = false) }
+        btnTabReceived.setOnClickListener { showFilesTab(0) }
+        btnTabLocal.setOnClickListener { showFilesTab(1) }
+        btnTabPc.setOnClickListener { showFilesTab(2) }
         findViewById<Button>(R.id.btnFilesUp).setOnClickListener { filesGoUp() }
         findViewById<Button>(R.id.btnFilesPickOther).setOnClickListener { launchSendFilePicker() }
 
@@ -747,11 +757,23 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         service?.setListener(this@MainActivity)
         startStateRefresh()
 
+        // 从「所有文件访问」设置页回来时，权限可能刚被打开 ——
+        // 文件面板开着的话重刷一遍，不然用户看到还是那句"去授权"。
+        if (filesPanel.visibility == View.VISIBLE) refreshFilesList()
+
         // 抢占全屏：如果还是小窗（用户之前把它缩到小窗了，或者别的应用
         // 占了全屏导致我们被塞进小窗），回到前台时再请求一次全屏。
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             if (isInSmallWindow()) exitSmallWindow()
         }, 500)
+    }
+
+    /** Android 10 及以下：普通存储权限申请结果。 */
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_READ_STORAGE) refreshFilesList()
     }
 
     /**
@@ -1566,15 +1588,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     // ------------------------------------------------------------------
     // 文件传递面板（顶栏「文件」按钮）
     //
-    // 两个页签：
+    // 三个页签：
     //   * 电脑发来的  —— 直接列 App 的接收目录（getExternalFilesDir），点一条发回电脑
     //   * 手机上的    —— 用 SAF 选一个文件夹（记住选择），在里面点文件发到电脑
+    //   * 电脑上的    —— 反向浏览：PC 端配置了「共享目录」的话，在这里翻电脑的文件夹，
+    //                    点文件就下到平板（落进接收目录，走既有的 FileBegin 链路）
     //
-    // ⚠️ 为什么「手机上的」要用 SAF 而不是直接 listFiles：
-    //    targetSdk 34 + 分区存储，`Environment.getExternalStoragePublicDirectory(DOWNLOADS)`
-    //    用 File API 列出来是**空**的（不报错，静默失败），MIUI 上尤其如此。
-    //    走 SAF 只拿用户明确授权的那个目录，既不要 MANAGE_EXTERNAL_STORAGE
-    //    （要用户去系统设置里手开、商店审核也拦），也不用猜路径。
+    // ⚠️ 为什么「手机上的」用 SAF、而「电脑上的」只能看共享目录：
+    //    SAF 是平板自己给出去的授权，用户选哪个文件夹都行（不受分区存储限制）；
+    //    反过来平板**没有**办法列电脑的盘符 —— 那需要 computer 端配合，
+    //    所以只能由用户在 PC 设置里显式列出共享目录（SharedFolders）。
+    //    这样语义清晰，也不需要给平板任何"读整台电脑"的能力。
     // ------------------------------------------------------------------
 
     /** 文件面板里的一行：要么是「电脑发来的」里的一个文件，要么是 SAF 里的一个条目。 */
@@ -1585,7 +1609,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         /** 点「发送到电脑」时执行；返回 false = 发送失败。 */
         val send: (() -> Boolean)? = null,
         /** 目录：点整行进目录。 */
-        val enter: (() -> Unit)? = null
+        val enter: (() -> Unit)? = null,
+        /**
+         * 按钮上的字（默认「发送到电脑」）。
+         *
+         * 「电脑上的」页签是反向的（点一条 = **下载到平板**），
+         * 继续写「发送到电脑」会让用户以为按了会把文件推回电脑。
+         */
+        val actionLabel: String? = null
     )
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1596,77 +1627,218 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             // 两个浮层互斥，同时开着会叠在一起
             settingsPanel.visibility = View.GONE
             filesPanel.visibility = View.VISIBLE
-            if (filesShowingReceived) showFilesTab(received = true) else showFilesTab(received = false)
+            showFilesTab(filesTab)
         } else {
             filesPanel.visibility = View.GONE
         }
     }
 
-    private fun showFilesTab(received: Boolean) {
-        filesShowingReceived = received
+    /**
+     * 切文件面板的页签。
+     *
+     * @param tab 0 = 电脑发来的（接收目录），1 = 手机上的（SAF），2 = 电脑上的（共享目录）。
+     */
+    private fun showFilesTab(tab: Int) {
+        filesTab = tab
         val activeBg = 0x332288FF
         val idleBg = 0x333A3D44
         val activeText = 0xFFE4E6EB.toInt()
         val idleText = 0xFFB8BEC9.toInt()
-        btnTabReceived.setBackgroundColor(if (received) activeBg else idleBg)
-        btnTabLocal.setBackgroundColor(if (received) idleBg else activeBg)
-        btnTabReceived.setTextColor(if (received) activeText else idleText)
-        btnTabLocal.setTextColor(if (received) idleText else activeText)
-        filesDirRow.visibility = if (received) View.GONE else View.VISIBLE
+
+        btnTabReceived.setBackgroundColor(if (tab == 0) activeBg else idleBg)
+        btnTabLocal.setBackgroundColor(if (tab == 1) activeBg else idleBg)
+        btnTabPc.setBackgroundColor(if (tab == 2) activeBg else idleBg)
+        btnTabReceived.setTextColor(if (tab == 0) activeText else idleText)
+        btnTabLocal.setTextColor(if (tab == 1) activeText else idleText)
+        btnTabPc.setTextColor(if (tab == 2) activeText else idleText)
+
+        filesDirRow.visibility = if (tab == 0) View.GONE else View.VISIBLE
+
+        // 「选其他文件…」只在两个"本地发送"页签有意义（电脑上的只能下载）
+        findViewById<Button>(R.id.btnFilesPickOther).visibility =
+            if (tab == 2) View.GONE else View.VISIBLE
+
         refreshFilesList()
     }
 
     /** 重新填一遍当前页签的列表。 */
     private fun refreshFilesList() {
         filesList.removeAllViews()
-        if (filesShowingReceived) {
-            listReceivedFiles()
-        } else {
-            // SAF 的 query 可能很慢（几千个文件的目录要 1~2 秒），
-            // 放主线程会 ANR —— 后台查完再回主线程画。
-            filesList.removeAllViews()
-            val tree = prefs.getString(KEY_SAF_TREE, null)
-            if (tree == null) {
-                tvFilesDir.text = "—"
-                // 授权被撤销过（清数据 / 卸载重装）—— 栈里的旧 docId 已经没意义了
-                filesSafStack.clear()
-                filesSafStackNames.clear()
-                addFilesHint(getString(R.string.files_saf_hint))
-                addFilesAction(getString(R.string.files_pick_folder)) { pickSafFolder() }
+        when (filesTab) {
+            0 -> listReceivedFiles()
+            2 -> listPcFiles()
+            else -> listLocalFiles()
+        }
+    }
+
+    /**
+     * 「手机上的」页签：SAF 目录浏览。
+     *
+     * 抽出来是因为 [refreshFilesList] 现在要分三路，原来那个 if/else 太长了。
+     */
+    private fun listLocalFiles() {
+        // SAF 的 query 可能很慢（几千个文件的目录要 1~2 秒），
+        // 放主线程会 ANR —— 后台查完再回主线程画。
+        filesList.removeAllViews()
+
+        // ⚠️ 先提示「所有文件访问」：没有它 PC 端只看得到接收目录
+        //    （= 只有电脑自己发过去的文件），整个存储一个都看不到。
+        //    这是最容易被忽略的一步 —— 用户装了新版还是"读不到东西"。
+        if (!FileBrowser(this).hasAllFilesAccess()) {
+            addFilesHint(getString(R.string.files_all_hint))
+            addFilesAction(getString(R.string.files_all_grant)) { openAllFilesSettings() }
+        }
+
+        val tree = prefs.getString(KEY_SAF_TREE, null)
+        if (tree == null) {
+            tvFilesDir.text = "—"
+            // 授权被撤销过（清数据 / 卸载重装）—— 栈里的旧 docId 已经没意义了
+            filesSafStack.clear()
+            filesSafStackNames.clear()
+            addFilesHint(getString(R.string.files_saf_hint))
+            addFilesAction(getString(R.string.files_pick_folder)) { pickSafFolder() }
+            return
+        }
+
+        val treeUri = android.net.Uri.parse(tree)
+        val currentDocId = filesSafStack.lastOrNull()
+            ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                .getOrNull()
+        if (currentDocId == null) {
+            // 授权失效（用户清了应用数据 / 卸载重装 / 撤销授权）
+            prefs.edit().remove(KEY_SAF_TREE).apply()
+            filesSafStack.clear()
+            filesSafStackNames.clear()
+            refreshFilesList()
+            return
+        }
+
+        tvFilesDir.text = filesSafStackNames.joinToString("/").ifEmpty {
+            getString(R.string.files_dir_root)
+        }
+
+        Thread {
+            val entries = querySafChildren(treeUri, currentDocId)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // 期间用户可能切了页签 / 换了目录，只画还在这个页签的情况
+                if (filesTab != 1 || filesPanel.visibility != View.VISIBLE) return@runOnUiThread
+                // 也确认目录没变（连点「上一级」两次会同时跑两个查询）
+                val nowDocId = filesSafStack.lastOrNull()
+                    ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                        .getOrNull()
+                if (nowDocId != currentDocId) return@runOnUiThread
+                renderSafEntries(treeUri, entries)
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 「电脑上的」页签：向电脑发 FileListReq，回包在 [onPcList] 里画。
+     *
+     * ⚠️ 必须**记下 reqId**：用户连点两次「上一级」会同时发出两个请求，
+     *    回包按 reqId 只认最新的那个，否则列表会来回闪。
+     */
+    private fun listPcFiles() {
+        filesList.removeAllViews()
+
+        val relPath = filesPcStack.joinToString("/")
+        tvFilesDir.text = filesPcStackNames.joinToString("/").ifEmpty {
+            getString(R.string.files_pc_root)
+        }
+
+        val svc = service
+        if (svc == null) {
+            addFilesHint(getString(R.string.files_pc_no_link))
+            return
+        }
+
+        val reqId = svc.requestPcList(relPath)
+        if (reqId == null) {
+            addFilesHint(getString(R.string.files_pc_no_link))
+            return
+        }
+        filesPcReqId = reqId
+        addFilesHint(getString(R.string.files_pc_loading))
+    }
+
+    /**
+     * 电脑回了目录列表（服务后台线程 → 这里已经切到主线程）。
+     *
+     * 过期的回包直接丢掉（reqId 对不上 = 用户已经切走了）。
+     */
+    private fun renderPcList(
+        reqId: String,
+        relPath: String,
+        roots: List<com.screenlink.android.protocol.BrowseRoot>,
+        entries: List<com.screenlink.android.protocol.BrowseEntry>
+    ) {
+        if (reqId != filesPcReqId) return
+        if (filesTab != 2 || filesPanel.visibility != View.VISIBLE) return
+
+        filesList.removeAllViews()
+
+        // 根这一层：电脑返回的是**共享目录列表**（它不暴露盘符）
+        if (relPath.isEmpty()) {
+            if (roots.isEmpty()) {
+                addFilesHint(getString(R.string.files_pc_no_shares))
                 return
             }
-
-            val treeUri = android.net.Uri.parse(tree)
-            val currentDocId = filesSafStack.lastOrNull()
-                ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
-                    .getOrNull()
-            if (currentDocId == null) {
-                // 授权失效（用户清了应用数据 / 卸载重装 / 撤销授权）
-                prefs.edit().remove(KEY_SAF_TREE).apply()
-                filesSafStack.clear()
-                filesSafStackNames.clear()
-                refreshFilesList()
-                return
+            for (r in roots) {
+                addFileRow(
+                    FileRow(
+                        name = r.name,
+                        size = -1,
+                        isDir = true,
+                        enter = {
+                            filesPcStack.add(r.id)
+                            filesPcStackNames.add(r.name)
+                            refreshFilesList()
+                        }
+                    )
+                )
             }
+            return
+        }
 
-            tvFilesDir.text = filesSafStackNames.joinToString("/").ifEmpty {
-                getString(R.string.files_dir_root)
+        if (entries.isEmpty()) {
+            addFilesHint(getString(R.string.files_pc_empty))
+            return
+        }
+        for (e in entries) {
+            if (e.isDir) {
+                addFileRow(
+                    FileRow(
+                        name = e.name,
+                        size = -1,
+                        isDir = true,
+                        enter = {
+                            filesPcStack.add(e.name)
+                            filesPcStackNames.add(e.name)
+                            refreshFilesList()
+                        }
+                    )
+                )
+            } else {
+                addFileRow(
+                    FileRow(
+                        name = e.name,
+                        size = e.size,
+                        isDir = false,
+                        send = {
+                            val svc = service ?: return@FileRow false
+                            val ok = svc.requestPcFile(
+                                (filesPcStack + e.name).joinToString("/")
+                            )
+                            if (ok) {
+                                filesList.postDelayed({ refreshFilesList() }, 300)
+                            }
+                            ok
+                        },
+                        actionLabel = getString(R.string.files_download_to_tablet)
+                    )
+                )
             }
-
-            Thread {
-                val entries = querySafChildren(treeUri, currentDocId)
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    // 期间用户可能切了页签 / 换了目录，只画还在这个页签的情况
-                    if (filesShowingReceived || filesPanel.visibility != View.VISIBLE) return@runOnUiThread
-                    // 也确认目录没变（连点「上一级」两次会同时跑两个查询）
-                    val nowDocId = filesSafStack.lastOrNull()
-                        ?: runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
-                            .getOrNull()
-                    if (nowDocId != currentDocId) return@runOnUiThread
-                    renderSafEntries(treeUri, entries)
-                }
-            }.apply { isDaemon = true }.start()
         }
     }
 
@@ -1773,6 +1945,21 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     }
 
     private fun filesGoUp() {
+        when (filesTab) {
+            2 -> {
+                // 「电脑上的」：在根层再往上没意义，直接重列（电脑不给盘符列表）
+                if (filesPcStack.isEmpty()) {
+                    refreshFilesList()
+                    return
+                }
+                filesPcStack.removeAt(filesPcStack.size - 1)
+                filesPcStackNames.removeAt(filesPcStackNames.size - 1)
+                refreshFilesList()
+                return
+            }
+            0 -> return   // 「电脑发来的」没有目录层级
+        }
+
         if (filesSafStack.isEmpty()) {
             // 已经在树根 —— 再往上就重新选文件夹
             pickSafFolder()
@@ -1787,6 +1974,38 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_FOLDER
         )
+    }
+
+    /**
+     * 跳「所有文件访问」授权页（Android 11+）。
+     *
+     * 这个权限**没法用 requestPermissions 申请** —— 必须让用户自己去系统设置里开。
+     * 所以只能跳过去，回来时 onResume 里刷新列表（见 refreshFilesList 的调用点）。
+     */
+    private fun openAllFilesSettings() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            // Android 10 及以下用普通存储权限
+            requestPermissions(
+                arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE),
+                REQUEST_READ_STORAGE
+            )
+            return
+        }
+        try {
+            startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    android.net.Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) {
+            // 有些 ROM 没有「按应用」的那个页面 → 退回总列表
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            } catch (e2: Exception) {
+                Toast.makeText(this, getString(R.string.files_all_manual), Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     /** 加一行「空提示」文字。 */
@@ -1852,7 +2071,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
             layout.addView(
                 Button(this).apply {
-                    text = getString(R.string.files_send_to_pc)
+                    text = row.actionLabel ?: getString(R.string.files_send_to_pc)
                     setTextColor(0xFFE4E6EB.toInt())
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
                     setBackgroundColor(0x332288FF)
@@ -1907,9 +2126,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             // 界面这里不去碰那个标志位。
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                // tab 2 = 「电脑上的」：这是**下载到平板**，不是发到电脑
+                val okText = if (filesTab == 2) R.string.files_download_ok
+                             else R.string.files_sent_ok
                 Toast.makeText(
                     this,
-                    getString(if (ok) R.string.files_sent_ok else R.string.toast_file_send_failed),
+                    getString(if (ok) okText else R.string.toast_file_send_failed),
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -2487,6 +2709,20 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
     }
 
+    /**
+     * 电脑回了目录列表（平板浏览电脑文件）。
+     *
+     * 服务已经在主线程投递（mainHandler.post），这里只是转给渲染函数。
+     */
+    override fun onPcList(
+        reqId: String,
+        relPath: String,
+        roots: List<com.screenlink.android.protocol.BrowseRoot>,
+        entries: List<com.screenlink.android.protocol.BrowseEntry>
+    ) {
+        renderPcList(reqId, relPath, roots, entries)
+    }
+
     /** 下拉框里的每一项：整个桌面 / 各个显示器。 */
     private data class DisplayChoice(
         val index: Int,          // -1 = 整个虚拟桌面
@@ -2722,6 +2958,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         /** 「手机上的」页签：选一个文件夹（ACTION_OPEN_DOCUMENT_TREE）。 */
         private const val REQUEST_PICK_FOLDER = 1002
+
+        /** Android 10 及以下申请读外部存储（11+ 走「所有文件访问」设置页）。 */
+        private const val REQUEST_READ_STORAGE = 1003
 
         /** 记住的文件浏览器根目录（SAF 授权过的 tree uri）。 */
         private const val KEY_SAF_TREE = "safTree"

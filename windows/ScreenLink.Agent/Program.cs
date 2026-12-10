@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using ScreenLink.Windows.Core;
 using ScreenLink.Windows.Core.Capture;
 using ScreenLink.Windows.Core.Configuration;
@@ -209,6 +209,83 @@ internal static class Program
         };
 
         runner.Log += Log;
+
+        // ------------------------------------------------------------------
+        // 平板浏览电脑文件（PC → 平板方向）
+        //
+        // 平板发 FileListReq / FileGetReq 过来 → 这里用共享目录回应。
+        // 共享目录由用户在设置里指定（options.SharedFolders），没配 = 功能关闭。
+        //
+        // ⚠️ 必须**起后台线程**：列目录 / 读文件都要碰磁盘（几千个文件要几百毫秒），
+        //    直接在这条接收消息的线程上做会把视频流卡住。
+        // ------------------------------------------------------------------
+        runner.SharedFolders = new SharedFolderBrowser(options.SharedFolders);
+        if (runner.SharedFolders.HasShares)
+            Log($"共享目录: {string.Join(", ", options.SharedFolders)}");
+        else
+            Log("共享目录: 未配置（平板看不到电脑上的文件）");
+
+        runner.RemoteBrowseRequested += (reqId, relPath, isDownload, sourceId) =>
+        {
+            var browser = runner.SharedFolders;
+            if (browser is null) return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (isDownload)
+                    {
+                        // 下载：打开文件 → 流式回传（带 reqId，平板靠它配对）
+                        var stream = browser.Open(relPath);
+                        if (stream is null)
+                        {
+                            Log($"平板要的文件打不开: {relPath}");
+                            // 不能干等：回一条「列目录」形式的空列表当"没有"，
+                            // 平板那边就不会一直转圈（它按 reqId 配对）。
+                            await runner.SendFileListRespAsync(reqId, relPath, null,
+                                                               new List<FileEntry>(),
+                                                               sourceId);
+                            return;
+                        }
+
+                        await using (stream)
+                        {
+                            string name = Path.GetFileName(relPath);
+                            await runner.SendFileFromStreamAsync(
+                                name, stream.Length, stream, reqId, sourceId);
+                        }
+                        Log($"已回传平板请求的文件: {relPath}");
+                        return;
+                    }
+
+                    // 列目录：根层（relPath 空）返回共享目录列表
+                    var segs = SharedFolderBrowser.SplitPath(relPath);
+                    if (segs is null)
+                    {
+                        await runner.SendFileListRespAsync(reqId, relPath, null,
+                                                           new List<FileEntry>(), sourceId);
+                        return;
+                    }
+
+                    if (segs.Count == 0)
+                    {
+                        await runner.SendFileListRespAsync(
+                            reqId, relPath, browser.Roots(),
+                            new List<FileEntry>(), sourceId);
+                        return;
+                    }
+
+                    var entries = browser.List(relPath) ?? new List<FileEntry>();
+                    Log($"平板浏览电脑: {relPath}（{entries.Count} 项）");
+                    await runner.SendFileListRespAsync(reqId, relPath, null, entries, sourceId);
+                }
+                catch (Exception ex)
+                {
+                    Log($"平板浏览电脑失败（{relPath}）: {ex.Message}");
+                }
+            });
+        };
 
         // 选输入注入后端：默认 SendInput（现有方式）；
         // 装了虚拟 HID 驱动的话可以切过去（能在安全桌面上打字）。
@@ -582,6 +659,16 @@ internal static class Program
                 runner.BroadcastMaxPeers = now.BroadcastMaxPeers;
                 Log($"配置变化：广播最多副屏数 → {now.BroadcastMaxPeers}");
             }
+            // 共享目录（平板浏览电脑文件）—— 只比较内容，不看引用
+            if (!(now.SharedFolders ?? new List<string>())
+                    .SequenceEqual(last.SharedFolders ?? new List<string>(), StringComparer.OrdinalIgnoreCase))
+            {
+                runner.SharedFolders = new SharedFolderBrowser(now.SharedFolders);
+                int n = now.SharedFolders?.Count ?? 0;
+                Log(n > 0
+                    ? $"配置变化：共享目录 → {string.Join(", ", now.SharedFolders ?? new List<string>())}"
+                    : "配置变化：共享目录 → 已清空（平板看不到电脑上的文件）");
+            }
             if (!string.Equals(now.Encoder, last.Encoder, StringComparison.OrdinalIgnoreCase))
             {
                 runner.EncoderPreference = ParseEncoderPreference(now.Encoder);
@@ -660,6 +747,9 @@ internal static class Program
             last.DiscoveryPort = now.DiscoveryPort;
             last.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
             last.DisplayMode = now.DisplayMode;
+            // ⚠️ 共享目录要**深拷贝**：last 是同一份加载出来的对象，
+            //    直接赋引用的话下一轮比较永远是"相等"，配置改了也发现不了。
+            last.SharedFolders = (now.SharedFolders ?? new List<string>()).ToList();
         }
 
         // 等待退出信号

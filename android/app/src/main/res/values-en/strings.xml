@@ -166,8 +166,22 @@
     <string name="files_saf_hint">Pick a folder to browse the files inside</string>
     <string name="files_pick_folder">Choose folder…</string>
     <string name="files_dir_root">Selected folder</string>
+    <string name="files_root_sdcard">All files</string>
     <string name="files_root_recv">Received files</string>
     <string name="files_root_saf">Phone folder</string>
+    <string name="files_all_hint">To let the PC see all files on the tablet, grant the “All files access” permission.</string>
+    <string name="files_all_grant">Grant “All files access”…</string>
+    <string name="files_all_manual">Please allow “All files access” in system settings</string>
+
+    <!-- "On the PC" tab (browse the PC from the tablet) -->
+    <string name="files_tab_pc">On the PC</string>
+    <string name="files_download_to_tablet">Download</string>
+    <string name="files_download_ok">Downloaded to tablet</string>
+    <string name="files_pc_root">Shared folders on the PC</string>
+    <string name="files_pc_loading">Reading folders on the PC…</string>
+    <string name="files_pc_empty">This folder is empty.</string>
+    <string name="files_pc_no_link">Not connected to the PC — can\'t read its files.</string>
+    <string name="files_pc_no_shares">The PC has no shared folders. Add some under Settings → Connection → Shared folders on the PC.</string>
 
     <!-- ================= Remote logon dialog ================= -->
     <string name="logon_title">Sign in to Windows remotely</string>

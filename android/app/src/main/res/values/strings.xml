@@ -181,8 +181,22 @@
     <string name="files_saf_hint">选一个文件夹，浏览里面的文件</string>
     <string name="files_pick_folder">选择文件夹…</string>
     <string name="files_dir_root">选定的文件夹</string>
+    <string name="files_root_sdcard">全部文件</string>
     <string name="files_root_recv">接收目录</string>
     <string name="files_root_saf">手机上的文件夹</string>
+    <string name="files_all_hint">要让电脑看到平板上的全部文件，需要开启「所有文件访问」权限。</string>
+    <string name="files_all_grant">开启「所有文件访问」…</string>
+    <string name="files_all_manual">请在系统设置里手动允许「所有文件访问」</string>
+
+    <!-- 「电脑上的」页签（平板浏览电脑文件） -->
+    <string name="files_tab_pc">电脑上的</string>
+    <string name="files_download_to_tablet">下载到平板</string>
+    <string name="files_download_ok">已下载到平板</string>
+    <string name="files_pc_root">电脑上的共享目录</string>
+    <string name="files_pc_loading">正在读取电脑上的文件夹…</string>
+    <string name="files_pc_empty">这个文件夹是空的。</string>
+    <string name="files_pc_no_link">没有连上电脑，读不到电脑上的文件。</string>
+    <string name="files_pc_no_shares">电脑上没有共享任何文件夹。请在电脑端「设置 → 连接方式 → 共享目录」里添加。</string>
 
     <!-- ================= 远程登录对话框 ================= -->
     <string name="logon_title">远程登录 Windows</string>

@@ -413,7 +413,14 @@ public partial class FileTransferWindow : Window
         }
 
         TabletEmpty.Visibility = _tabletEntries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (_tabletEntries.Count == 0) TabletEmpty.Text = Loc.Get("Files_Tablet_Empty");
+        if (_tabletEntries.Count == 0)
+        {
+            // 根层空 = 平板一个根都没给（旧版 App 只有 recv，新版正常情况下
+            // 至少有「全部文件」和「接收目录」）。说清楚缺什么，别只写"空的"。
+            TabletEmpty.Text = _tabletPath.Length == 0
+                ? Loc.Get("Files_Tablet_NoRoots")
+                : Loc.Get("Files_Tablet_Empty");
+        }
 
         UpdateTabletPathText();
         _tabletReqId = "";

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- TCP 服务端需要网络 -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -27,6 +28,26 @@
 
     <!-- 开机自启：平板重启后自动把投屏服务拉起来 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!--
+        文件浏览：PC 端「平板上的文件」要能看**整个内置存储**。
+
+        Android 11+ 分区存储下，READ_EXTERNAL_STORAGE 只给媒体类文件（图片/音频/视频），
+        PDF / zip / apk / 文档一律读不到 —— 那对"浏览平板文件"来说等于残废。
+        所以走 MANAGE_EXTERNAL_STORAGE（「所有文件访问」）。
+
+        ⚠️ 这是敏感权限，商店会审；本项目不分发商店（自己装 / 绿色版），
+        且这个功能是用户显式要求的（PC 端浏览平板文件）。没授权时
+        FileBrowser.roots() 不会把 sdcard 根列出来，功能优雅退化。
+    -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <!-- Android 10 及以下用它读外部存储（11+ 请求会被系统直接拒，无副作用） -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
 
     <application
         android:allowBackup="true"

@@ -321,6 +321,19 @@ public sealed class ServiceOptions
     /// </summary>
     public int BroadcastMaxPeers { get; set; } = 8;
 
+    /// <summary>
+    /// 允许**平板浏览的共享目录**（PC → 平板方向的文件浏览）。
+    ///
+    /// 每条是一个绝对路径（如 `D:\电影`）。空列表 = 这个功能关闭（默认）。
+    /// 平板端只会看到这些目录，**看不到盘符列表、也出不了这些目录**
+    /// （`..` 已被协议层拒掉，这里再做一次规范化比对）。
+    ///
+    /// ⚠️ 为什么不做「整个磁盘」：平板能读 C:\Windows\System32\config 这种东西
+    ///    没有任何好处，而泄露代价很大。共享目录由用户在 PC 上显式指定，
+    ///    语义清晰（"我把这个文件夹给你看"），也不需要额外的权限模型。
+    /// </summary>
+    public List<string> SharedFolders { get; set; } = new();
+
     /// <summary>是否由服务自动在交互式会话中拉起代理。</summary>
     public bool AutoLaunchAgent { get; set; } = true;
 

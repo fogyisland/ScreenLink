@@ -593,8 +593,7 @@ fun parseBrowseRequest(payload: ByteArray): BrowseRequest? {
 }
 
 /** 构造 FILE_LIST_RESP 的负载。 */
-fun buildFileListResp(
-    reqId: String,
+fun buildFileListResp(    reqId: String,
     relPath: String,
     roots: List<BrowseRoot>,
     entries: List<BrowseEntry>
@@ -617,7 +616,77 @@ fun buildFileListResp(
     return w.toByteArray()
 }
 
-/** 触摸事件类型 */
+/**
+ * 解析 FILE_LIST_RESP 的负载（**电脑回给我们的**目录列表）。
+ *
+ * ⚠️ 以前只发不收 —— 因为只有「PC 浏览平板」这个方向。
+ *    现在平板也能看电脑的文件，所以要把电脑的回包读出来。
+ *
+ * 任何长度对不上（截断 / 老版本格式）都返回 null，调用方当作「读不到」处理。
+ */
+fun parseFileListResp(payload: ByteArray): BrowseListResp? {
+    var p = 0
+
+    fun readStr(): String? {
+        if (payload.size < p + 2) return null
+        val len = (payload[p].toInt() and 0xFF) or ((payload[p + 1].toInt() and 0xFF) shl 8)
+        p += 2
+        if (payload.size < p + len) return null
+        val s = String(payload, p, len, Charsets.UTF_8)
+        p += len
+        return s
+    }
+
+    val reqId = readStr() ?: return null
+    val relPath = readStr() ?: return null
+
+    if (payload.size < p + 1) return null
+    val rootCount = payload[p].toInt() and 0xFF
+    p += 1
+    val roots = ArrayList<BrowseRoot>(rootCount)
+    repeat(rootCount) {
+        val id = readStr() ?: return null
+        val name = readStr() ?: return null
+        roots.add(BrowseRoot(id, name))
+    }
+
+    if (payload.size < p + 4) return null
+    val entryCount = ((payload[p].toLong() and 0xFF) or
+        ((payload[p + 1].toLong() and 0xFF) shl 8) or
+        ((payload[p + 2].toLong() and 0xFF) shl 16) or
+        ((payload[p + 3].toLong() and 0xFF) shl 24)).toInt()
+    p += 4
+    if (entryCount < 0) return null
+
+    val entries = ArrayList<BrowseEntry>(minOf(entryCount, 4096))
+    repeat(entryCount) {
+        val name = readStr() ?: return null
+        if (payload.size < p + 4) return null
+        val size = ((payload[p].toLong() and 0xFF) or
+            ((payload[p + 1].toLong() and 0xFF) shl 8) or
+            ((payload[p + 2].toLong() and 0xFF) shl 16) or
+            ((payload[p + 3].toLong() and 0xFF) shl 24))
+        p += 4
+        if (payload.size < p + 1) return null
+        val isDir = (payload[p].toInt() and 0xFF) != 0
+        p += 1
+        if (payload.size < p + 8) return null
+        var mtime = 0L
+        for (i in 0 until 8) mtime = mtime or ((payload[p + i].toLong() and 0xFF) shl (8 * i))
+        p += 8
+        entries.add(BrowseEntry(name, size, isDir, mtime))
+    }
+
+    return BrowseListResp(reqId, relPath, roots, entries)
+}
+
+/** 电脑回的目录列表（FILE_LIST_RESP 的解析结果）。 */
+class BrowseListResp(
+    val reqId: String,
+    val relPath: String,
+    val roots: List<BrowseRoot>,
+    val entries: List<BrowseEntry>
+)
 object InputKind {
     const val DOWN = 0
     const val MOVE = 1

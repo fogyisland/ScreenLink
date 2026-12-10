@@ -51,6 +51,7 @@
   "Files_Tablet_Refresh": "刷新",
   "Files_Tablet_Root": "根目录",
   "Files_Tablet_Empty": "这个文件夹是空的。",
+  "Files_Tablet_NoRoots": "平板没有提供任何可浏览的位置。请在平板的「文件」面板里开启「所有文件访问」权限。",
   "Files_Tablet_Downloading": "正在下载 {0}…",
   "Files_Tablet_Downloaded": "已下载到 {0}",
   "Files_Tablet_NotConnected": "还没连上平板。连上之后再试（顶部状态可以看当前连接）。",

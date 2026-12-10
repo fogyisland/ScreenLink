@@ -190,6 +190,12 @@ internal static class Program
             return await FakeTablet.RunAsync(udpPort, tcpPort, secs);
         }
 
+        // 平板浏览电脑（反向浏览）的回环：模拟端用裸 socket 发请求
+        if (args.Length > 0 && args[0] == "shloop")
+        {
+            return await SharedFolderLoopbackTest.RunAsync();
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;
@@ -251,6 +257,12 @@ internal static class Program
         if (args.Length > 0 && args[0] == "displayhex")
         {
             return DisplayHexDump.Run();
+        }
+
+        // FileListResp 的真实字节（喂给 Android 端做跨语言断言）
+        if (args.Length > 0 && args[0] == "browsehex")
+        {
+            return BrowseHexDump.Run();
         }
 
         if (args.Length > 0 && args[0] == "encopts")

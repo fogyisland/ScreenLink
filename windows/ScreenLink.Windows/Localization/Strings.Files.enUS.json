@@ -51,6 +51,7 @@
   "Files_Tablet_Refresh": "Refresh",
   "Files_Tablet_Root": "Root",
   "Files_Tablet_Empty": "This folder is empty.",
+  "Files_Tablet_NoRoots": "The tablet offered no browsable location. Turn on “All files access” in the tablet's Files panel.",
   "Files_Tablet_Downloading": "Downloading {0}…",
   "Files_Tablet_Downloaded": "Saved to {0}",
   "Files_Tablet_NotConnected": "The tablet is not connected yet. Connect first (see the status above).",
