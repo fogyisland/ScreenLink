@@ -17,6 +17,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.screenlink.android.codec.H264Decoder
+import com.screenlink.android.session.TabletSession
 import com.screenlink.android.protocol.FrameReader
 import com.screenlink.android.protocol.MsgType
 import com.screenlink.android.protocol.PROTOCOL_VERSION
@@ -180,61 +181,105 @@ class ScreenLinkService : Service() {
     @Volatile
     private var session: LinkSession? = null
 
-    // ---------------- 解码器 ----------------
-    private lateinit var decoder: H264Decoder
-    @Volatile
-    private var currentSurface: Surface? = null
+    /**
+     * 这条链路的状态容器（M1：始终只有一个）。
+     *
+     * ⚠️ 为什么用"服务里留同名转发属性"而不是把 148 处引用全改掉：
+     *    `ScreenLinkService` 有 2159 行、`session`/`decoder`/`streamWidth` 等
+     *    共 148 处引用。一次性改名极易改漏，而漏一处就是运行时才炸。
+     *    转发属性让**所有现有代码一行不动**，字段却已经搬进 `TabletSession` ——
+     *    M2 把这里换成 `sessions` 列表时，改动面就收敛到这些属性本身。
+     *
+     * 用 lazy 而不是 lateinit：`onCreate` 之前（比如 Application 里）
+     * 万一有代码读 `remoteAddress`，`lateinit` 会抛
+     * `UninitializedPropertyAccessException` 直接崩；lazy 则自动就绪。
+     */
+    private val link: TabletSession by lazy { TabletSession(id = 1) }
+
+    /** 兼容访问器：`decoder` 现在是 `link.decoder`。 */
+    private var decoder: H264Decoder
+        get() = link.decoder
+        set(v) { link.decoder = v }
+
+    private var currentSurface: Surface?
+        get() = link.surface
+        set(v) { link.surface = v }
 
     // ---------------- 状态 ----------------
     private var deviceName: String = "Android"
-    private var streamWidth = 0
-    private var streamHeight = 0
-    private var videoBitrate = 0
-    private var videoGop = 0
-    private var sourceTitle = ""
-    private var regionW = 0
-    private var regionH = 0
+
+    private var streamWidth: Int
+        get() = link.streamWidth
+        set(v) { link.streamWidth = v }
+
+    private var streamHeight: Int
+        get() = link.streamHeight
+        set(v) { link.streamHeight = v }
+
+    private var videoBitrate: Int
+        get() = link.videoBitrate
+        set(v) { link.videoBitrate = v }
+
+    private var videoGop: Int
+        get() = link.videoGop
+        set(v) { link.videoGop = v }
+
+    private var sourceTitle: String
+        get() = link.sourceTitle
+        set(v) { link.sourceTitle = v }
+
+    private var regionW: Int
+        get() = link.regionW
+        set(v) { link.regionW = v }
+
+    private var regionH: Int
+        get() = link.regionH
+        set(v) { link.regionH = v }
 
     /**
      * 当前连进来的 Windows 端地址（如 "192.168.31.193:54321"；空 = 没人连）。
      *
-     * `@Volatile` + 只读暴露：读发生在 UI 线程，写发生在 accept 线程。
-     * 设置面板打开时要能看到最新的值。
+     * 读发生在 UI 线程，写发生在 accept 线程。设置面板打开时要能看到最新的值。
      */
-    @Volatile
-    var remoteAddress: String = ""
-        private set
+    var remoteAddress: String
+        get() = link.remoteAddress
+        private set(v) { link.remoteAddress = v }
 
-    private var fpsEstimate = 0
-    private var lastStatFrames = 0L
+    private var fpsEstimate: Int
+        get() = link.fpsEstimate
+        set(v) { link.fpsEstimate = v }
+
+    private var lastStatFrames: Long
+        get() = link.lastStatFrames
+        set(v) { link.lastStatFrames = v }
 
     /** Windows 端可投屏的会话列表（由 SessionList 消息更新）。 */
-    @Volatile
-    var availableSessions: List<SessionEntry> = emptyList()
-        private set
+    var availableSessions: List<SessionEntry>
+        get() = link.availableSessions
+        private set(v) { link.availableSessions = v }
 
     /** Windows 端可投屏的显示器列表（由 DisplayList 消息更新，主屏 / 副屏）。 */
-    @Volatile
-    var availableDisplays: List<DisplayEntry> = emptyList()
-        private set
+    var availableDisplays: List<DisplayEntry>
+        get() = link.availableDisplays
+        private set(v) { link.availableDisplays = v }
 
     /** 当前选中的显示器序号（-1 = 整个虚拟桌面）。 */
-    @Volatile
-    var selectedDisplayIndex: Int = -1
-        private set
+    var selectedDisplayIndex: Int
+        get() = link.selectedDisplayIndex
+        private set(v) { link.selectedDisplayIndex = v }
 
     /** 当前正在投屏的 Windows 会话 id（0 = 未知）。 */
-    @Volatile
-    var currentSessionId: Int = 0
-        private set
+    var currentSessionId: Int
+        get() = link.currentSessionId
+        private set(v) { link.currentSessionId = v }
 
     /**
      * Windows 端当前无法注入输入（RDP 会话断开等）。
      * 这时平板上的点击不会有任何反应，界面要明确告诉用户。
      */
-    @Volatile
-    var inputUnavailable: Boolean = false
-        private set
+    var inputUnavailable: Boolean
+        get() = link.inputUnavailable
+        private set(v) { link.inputUnavailable = v }
 
     /**
      * Windows 端**采集不到画面**（物理控制台会话没人登录时就是这个状态）。
@@ -242,28 +287,28 @@ class ScreenLinkService : Service() {
      * 这时链路是通的，但没有帧可发 —— 界面要明确告诉用户，
      * 否则用户只能对着黑屏猜是不是程序坏了。
      */
-    @Volatile
-    var noPictureState: Boolean = false
-        private set
+    var noPictureState: Boolean
+        get() = link.noPictureState
+        private set(v) { link.noPictureState = v }
 
     /** 最近一次收到「已发送 Ctrl+Alt+Del」通知的时间戳（0 = 没有）。 */
-    @Volatile
-    var cadEvent: Long = 0
-        private set
+    var cadEvent: Long
+        get() = link.cadEvent
+        private set(v) { link.cadEvent = v }
 
     /** 最近一次 CAD 是否发送失败（目标会话没有登录用户）。 */
-    @Volatile
-    var cadFailedState: Boolean = false
-        private set
+    var cadFailedState: Boolean
+        get() = link.cadFailedState
+        private set(v) { link.cadFailedState = v }
 
     /**
      * Windows 端停在登录界面（安全桌面）。
      *
      * 这时 Windows 禁止注入输入，平板上的点击按键都不会生效。
      */
-    @Volatile
-    var secureDesktopState: Boolean = false
-        private set
+    var secureDesktopState: Boolean
+        get() = link.secureDesktopState
+        private set(v) { link.secureDesktopState = v }
 
     // ---------------- 文件传输（协议 FileBegin / FileChunk / FileEnd / FileAck） ----------------
 
@@ -296,9 +341,9 @@ class ScreenLinkService : Service() {
     private var pendingSentFileName: String? = null
 
     /** 文件传输是否在进行（接收方等数据 / 发起方等确认）。 */
-    @Volatile
-    var fileTransferActive: Boolean = false
-        private set
+    var fileTransferActive: Boolean
+        get() = link.fileTransferActive
+        private set(v) { link.fileTransferActive = v }
 
     /**
      * 请求切换到某一个 Windows 会话。
@@ -1180,16 +1225,12 @@ class ScreenLinkService : Service() {
         remoteAddress = remote
         Log.i(TAG, "Windows 端已连接: $remote")
 
-        // ⚠️ 新连接一律把"当前投的屏"归零。
-        //    selectedDisplayIndex 是**进程级**字段（服务不随连接重建），
-        //    上一条链路里选的 "主屏" 对这台新连进来的 Windows 未必存在 ——
-        //    残留值会让 requestDisplay(0) 被幂等判断吃掉，
+        // ⚠️ 新连接要先清掉上一条链路的残留（尤其是 selectedDisplayIndex）。
+        //    它是**进程级**的，上一条链路选的 "主屏" 对这台新连进来的 Windows
+        //    未必存在 —— 残留值会让 requestDisplay(0) 被幂等判断吃掉，
         //    用户勾了「主屏」却没反应（要再点一次别的屏才生效）。
-        //
-        //    之后由 Windows 端的 StreamConfig 纠偏（见 handleStreamConfig 的
-        //    displayIndex），因为 Windows 可能保存着"投某块屏"的配置。
-        selectedDisplayIndex = -1
-        availableDisplays = emptyList()
+        //    之后由 Windows 端的 StreamConfig 纠偏（见 handleStreamConfig）。
+        link.resetForNewConnection()
 
         publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_connected_wait_hello))
 
