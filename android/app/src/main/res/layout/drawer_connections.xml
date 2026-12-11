@@ -70,7 +70,49 @@
             android:paddingTop="12dp"
             android:paddingBottom="12dp">
 
-            <!-- 当前连接 -->
+            <!-- 显示方式：四宫格 / 单画面 -->
+            <TextView
+                style="@style/SettingsGroupTitle"
+                android:text="@string/drawer_section_display" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnDrawerGrid"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:background="#333A3D44"
+                    android:text="@string/drawer_mode_grid"
+                    android:textColor="#FFE4E6EB"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnDrawerSingle"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginLeft="8dp"
+                    android:layout_weight="1"
+                    android:background="#333A3D44"
+                    android:text="@string/drawer_mode_single"
+                    android:textColor="#FFE4E6EB"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:layout_marginBottom="12dp"
+                android:text="@string/drawer_mode_hint"
+                android:textColor="#FF7A7F8C"
+                android:textSize="11sp"
+                android:lineSpacingExtra="2dp" />
+
+            <!-- 当前连接：点一行 = 把这一路放大成单画面 -->
             <TextView
                 style="@style/SettingsGroupTitle"
                 android:text="@string/drawer_section_current" />

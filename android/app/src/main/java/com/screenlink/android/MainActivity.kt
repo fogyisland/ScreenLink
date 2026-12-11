@@ -254,6 +254,21 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private var gridModeUserSet = false
 
     /**
+     * 大图（[videoView]）的 Surface **现在是否真的可用**。
+     *
+     * ⚠️ 为什么不能只看 `holder.surface.isValid`：
+     *    `fullscreenContainer` 从 INVISIBLE 变 VISIBLE 时，`surfaceCreated`
+     *    是**异步**回调的。在那之前的几毫秒里，`holder.surface` 仍返回
+     *    **上一次已经释放的那个对象**，而 `isValid` 还没来得及变 false
+     *    → 交给 `MediaCodec.setOutputSurface` 会抛
+     *    `IllegalArgumentException: nativeWindowConnect ... -22`，解码器白白重建一次。
+     *    实测（2026-12-11）：点 ⛶ / 抽屉里点一行放大时必现一次。
+     *
+     * 所以由 SurfaceHolder 回调自己维护这个标志，`applyDisplayMode` 只认它。
+     */
+    private var bigSurfaceReady = false
+
+    /**
      * 单画面模式下**锁定**显示哪一路（0 = 跟随焦点）。
      *
      * 点格子上的 ⛶ 时会设成那一路 —— 这样即使焦点随后变了，
@@ -312,6 +327,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private lateinit var drawerHistoryEmpty: TextView
     private lateinit var etDrawerAddress: EditText
     private lateinit var tvDrawerStatus: TextView
+    private lateinit var btnDrawerGrid: Button
+    private lateinit var btnDrawerSingle: Button
 
     /** 抽屉是否已滑出。 */
     private var drawerOpen = false
@@ -851,6 +868,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         videoView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
             override fun surfaceCreated(holder: android.view.SurfaceHolder) {
                 Log.i(TAG, "Surface 已创建")
+                bigSurfaceReady = true
                 applyDisplayMode()
             }
 
@@ -866,6 +884,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
             override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
                 Log.i(TAG, "Surface 已销毁")
+                bigSurfaceReady = false
                 // 先把这块 Surface 从服务里摘掉（别让解码器往死掉的 Surface 上画）
                 service?.detachSurface(holder.surface)
                 // 再重新分配一次（大 Surface 没了 → 要放大的那一路回格子里 / 摘掉）
@@ -1315,14 +1334,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             expand.setOnClickListener {
                 val summaries = service?.sessionSummaries() ?: emptyList()
                 val s = summaries.getOrNull(slot - 1) ?: return@setOnClickListener
-                focusSession(s.id)
-                // 切到单画面，并把大画面锁定给这一路
-                focusSessionId = s.id
-                gridMode = false
-                // ⚠️ 必须置 true：否则 applyDisplayMode 会按"≥2 路自动四宫格"
-                //    又把它切回四宫格（用户点了 ⛶ 却什么都没发生）。
-                gridModeUserSet = true
-                applyDisplayMode()
+                showSessionExpanded(s.id)
             }
         }
     }
@@ -1629,8 +1641,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     ?: summaries.firstOrNull()?.id ?: 0
             }
         } else 0
-        service?.bindGridSurfaces(
-            mapping, bigId, if (bigId != 0) videoView.holder.surface else null)
+        // ⚠️ 大图 Surface 只在**确实已就绪**时才交出去（见 [bigSurfaceReady]）。
+        //    没就绪就先交 null → 服务会把这一路退回它自己的格子继续解码，
+        //    等 surfaceCreated 触发的下一次 applyDisplayMode 再切到大图。
+        //    这样不会出现"往死 Surface 上画 → 抛异常 → 重建解码器 → 黑一下"。
+        val bigSurface = if (bigId != 0 && bigSurfaceReady) {
+            videoView.holder.surface?.takeIf { it.isValid }
+        } else null
+        service?.bindGridSurfaces(mapping, bigId, bigSurface)
         singleModeSessionId = bigId
 
         applyGridLayout(showGrid, summaries.size)
@@ -1639,6 +1657,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         updateGridToggleButton()
         // 单画面的 letterbox 要按"大图那一路"的分辨率算，重新套一次
         if (!showGrid) syncVideoSizeFromFocus(bigId)
+        // 抽屉里的模式按钮 / 当前连接列表跟着真实状态走
+        updateDrawerModeButtons()
+        if (drawerOpen) refreshDrawerCurrent()
     }
 
     /**
@@ -1681,11 +1702,26 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      *    用户主动切回单画面时应该跟焦点走，而不是还锁着上一次放大的那一路。
      */
     private fun toggleGridMode() {
+        setGridMode(!gridMode)
+    }
+
+    /**
+     * 切显示模式（顶栏 ▦ 与抽屉里那两个按钮共用）。
+     *
+     * ⚠️ 切到单画面时要清掉 [focusSessionId] —— 那个是"⛶ 锁定了某一路"，
+     *    用户主动切到单画面时应该跟焦点走，而不是还锁着上一次放大的那一路。
+     */
+    private fun setGridMode(grid: Boolean) {
         val summaries = service?.sessionSummaries() ?: emptyList()
-        if (summaries.size < 2) return
-        gridMode = !gridMode
+        if (summaries.size < 2) {
+            // 1 路时四宫格没有意义，给一句提示而不是静默无反应
+            showDrawerStatus(getString(R.string.drawer_mode_need_two))
+            updateDrawerModeButtons()
+            return
+        }
+        gridMode = grid
         gridModeUserSet = true
-        if (!gridMode) focusSessionId = 0
+        if (!grid) focusSessionId = 0
         applyDisplayMode()
     }
 
@@ -1737,6 +1773,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         findViewById<Button>(R.id.btnDrawerConnect).setOnClickListener {
             connectFromDrawer()
         }
+
+        // 「显示方式」的两个按钮（和顶栏 ▦ 是同一件事，只是多一个入口）
+        btnDrawerGrid = findViewById(R.id.btnDrawerGrid)
+        btnDrawerSingle = findViewById(R.id.btnDrawerSingle)
+        btnDrawerGrid.setOnClickListener { setGridMode(true) }
+        btnDrawerSingle.setOnClickListener { setGridMode(false) }
         findViewById<Button>(R.id.btnDrawerClearHistory).setOnClickListener {
             service?.clearHistory()
             refreshDrawerHistory()
@@ -1754,6 +1796,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         drawerOpen = true
         refreshDrawerCurrent()
         refreshDrawerHistory()
+        updateDrawerModeButtons()
 
         drawerScrim.visibility = View.VISIBLE
         drawerScrim.alpha = 0f
@@ -1782,29 +1825,59 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             .start()
     }
 
-    /** 渲染「当前连接」列表。 */
+    /**
+     * 渲染「当前连接」列表。
+     *
+     * **点一行 = 把这一路放大成单画面**（和格子上的 ⛶ 是同一件事）。
+     * 早先点一行只切焦点（键盘/触摸的目标），画面不动 ——
+     * 用户点了却"看不出发生了什么"，以为没生效。
+     */
     private fun refreshDrawerCurrent() {
         if (!::drawerCurrentList.isInitialized) return
         drawerCurrentList.removeAllViews()
         val summaries = service?.sessionSummaries() ?: emptyList()
         drawerCurrentEmpty.visibility = if (summaries.isEmpty()) View.VISIBLE else View.GONE
 
+        // 现在正被放大显示的是哪一路（只有单画面模式下才有意义）
+        val expandedId =
+            if (shouldShowGrid(summaries.size)) 0 else singleModeSessionId
+
         for (s in summaries) {
             val name = s.title.ifEmpty { s.address.ifEmpty { "#${s.id}" } }
             val detail = if (s.width > 0) "${s.width}×${s.height} · ${s.fps}fps" else "-"
-            val row = TextView(this).apply {
+            val expanded = s.id == expandedId
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(10, 12, 10, 12)
+                background = android.graphics.drawable.ColorDrawable(
+                    if (expanded) 0x5544AA88 else 0x33FFFFFF
+                )
+                isClickable = true
+                isFocusable = true
+                contentDescription = getString(R.string.cd_drawer_expand)
+            }
+            val label = TextView(this).apply {
                 text = getString(R.string.drawer_item_current, name, detail)
                 setTextColor(0xFFE4E6EB.toInt())
                 textSize = 13f
-                setPadding(10, 12, 10, 12)
-                background = android.graphics.drawable.ColorDrawable(0x33FFFFFF)
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    service?.focusSession(s.id)
-                    refreshDrawerCurrent()
-                    refreshGridCells()
-                }
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            row.addView(label)
+            if (expanded) {
+                row.addView(TextView(this).apply {
+                    text = getString(R.string.drawer_badge_expanded)
+                    setTextColor(0xFF8FD6C4.toInt())
+                    textSize = 11f
+                    setPadding(8, 0, 0, 0)
+                })
+            }
+            row.setOnClickListener {
+                // 和格子上的 ⛶ 同一套动作：焦点 + 锁定这一路 + 单画面
+                showSessionExpanded(s.id)
             }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1813,6 +1886,42 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             lp.bottomMargin = 6
             drawerCurrentList.addView(row, lp)
         }
+    }
+
+    /**
+     * 把某一路放大成单画面（⛶ 与抽屉里点一行共用）。
+     *
+     * ⚠️ `gridModeUserSet` 必须置 true：否则 [applyDisplayMode] 会按
+     *    「≥2 路自动四宫格」又切回四宫格，用户点了像什么也没发生。
+     */
+    private fun showSessionExpanded(sessionId: Int) {
+        service?.focusSession(sessionId)
+        focusSessionId = sessionId
+        gridMode = false
+        gridModeUserSet = true
+        applyDisplayMode()
+        if (drawerOpen) closeDrawer()
+    }
+
+    /**
+     * 抽屉里的「四宫格 / 单画面」两个按钮：按**当前真实模式**高亮。
+     *
+     * 只有 1 路时「四宫格」置灰（切了也看不出区别）。
+     */
+    private fun updateDrawerModeButtons() {
+        if (!::btnDrawerGrid.isInitialized) return
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        val canGrid = summaries.size >= 2
+        val showingGrid = shouldShowGrid(summaries.size)
+
+        btnDrawerGrid.isEnabled = canGrid
+        btnDrawerGrid.alpha = if (canGrid) 1f else 0.4f
+        btnDrawerGrid.background = android.graphics.drawable.ColorDrawable(
+            if (canGrid && showingGrid) 0xFF2F6F8F.toInt() else 0x333A3D44.toInt()
+        )
+        btnDrawerSingle.background = android.graphics.drawable.ColorDrawable(
+            if (!showingGrid) 0xFF2F6F8F.toInt() else 0x333A3D44.toInt()
+        )
     }
 
     /** 渲染「连过的电脑」历史列表。 */

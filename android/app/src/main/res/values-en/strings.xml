@@ -275,6 +275,13 @@
     <string name="drawer_connect_ok">Connecting to %1$s …</string>
     <string name="drawer_max_reached">At most %1$d computers can be connected at once</string>
     <string name="drawer_focus_hint">Controlling: %1$s</string>
+    <string name="drawer_section_display">Display</string>
+    <string name="drawer_mode_grid">Four-grid</string>
+    <string name="drawer_mode_single">Single view</string>
+    <string name="drawer_mode_hint">Tap a computer below to show it full screen; the rest keep decoding in the background. Four-grid needs at least two computers.</string>
+    <string name="cd_drawer_expand">Tap this row to enlarge this stream</string>
+    <string name="drawer_badge_expanded">Showing</string>
+    <string name="drawer_mode_need_two">Only one computer connected — four-grid needs at least two</string>
 
     <!-- ================= Four-grid ================= -->
     <string name="grid_cell_label">%1$s</string>

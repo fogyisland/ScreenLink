@@ -289,6 +289,13 @@
     <string name="drawer_connect_ok">正在连接 %1$s …</string>
     <string name="drawer_max_reached">最多同时连 %1$d 台电脑</string>
     <string name="drawer_focus_hint">当前操作：%1$s</string>
+    <string name="drawer_section_display">显示方式</string>
+    <string name="drawer_mode_grid">四宫格</string>
+    <string name="drawer_mode_single">单画面</string>
+    <string name="drawer_mode_hint">点下面任一台电脑，就把它放大成单画面（其余几台继续在后台解码）。连上两台以上才能用四宫格。</string>
+    <string name="cd_drawer_expand">点这一行，把这一路放大显示</string>
+    <string name="drawer_badge_expanded">显示中</string>
+    <string name="drawer_mode_need_two">只连了一台电脑，四宫格用不上（至少两台）</string>
 
     <!-- ================= 四宫格 ================= -->
     <string name="grid_cell_label">%1$s</string>
