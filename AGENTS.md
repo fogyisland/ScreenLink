@@ -844,7 +844,8 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
 
 ### 7.1 平板多实例（一台平板同时投 4 台 Windows）
 
-方案见 `docs/MULTI-INSTANCE-PLAN.md`（**未开工**）。两条最容易搞错的结论：
+方案见 `docs/MULTI-INSTANCE-PLAN.md`。**M1/M2/M3 已完成**（2026-12-11 提交
+`1132dbc` / `a658d2d` / `c9bc889`）。几条最容易搞错的结论：
 
 - **Windows 端一行都不用改**。`AcceptIncoming` 默认 `true`，`EnsureListener()` 在
   `IPAddress.Any` 上监听，WiFi 模式下每轮都会先挂监听 —— 平板主动拨号连进来这条路
@@ -858,6 +859,51 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
 - 实测底数（平板 30481af8）：`c2.qti.avc.decoder.low_latency` 并发上限 **16**、
   内存 7.6 GB、8 核 → 4 路硬解没问题；瓶颈是 **WiFi 带宽**（4×6 Mbps = 24 Mbps），
   所以推荐「四宫格缩略 5fps + 点开放大全速」。
+
+#### 四宫格的三个硬约束（2026-12-11 实测踩出来的）
+
+1. **格子位置永远不动**。SurfaceView 在 View 树里移动会**重建 Surface**
+   （surfaceDestroyed → surfaceCreated），画面会黑一下。所以固定建 4 个格子，
+   连了几台就显示几格（其余 GONE），切换单画面/四宫格时改的是
+   "哪个解码器绑到哪块 Surface"，**不是**搬 SurfaceView。
+2. **每路一块 Surface、一个解码器**。共用一块会让两台电脑的画面互相覆盖（乱闪）。
+   `MediaCodec` 也不能同时输出到两个 Surface。
+3. **每格独立触摸**。在 A 那格点一下必须打到 A，不能打到"当前焦点那一路"——
+   看着 A 的画面却操控了 B，这种错位最难察觉。
+   服务侧对应 `sendInputTo(sessionId, ...)`，不能复用 `sendInput()`（那个走焦点）。
+
+#### 四个必须判 `isValid` 的地方（都是"SurfaceView 隐藏后仍返回那个对象"）
+
+`holder.surface` 在 SurfaceView 被隐藏/销毁后**仍返回原对象**，但原生 Surface 已释放：
+- `MediaCodec.setOutputSurface()` → `IllegalArgumentException: The surface has been released`
+- `H264Decoder.Cmd.SetSurface` → 必须判 `isValid`，无效就 `releaseCodec()`
+- 服务侧 `bindSessionSurface` / `attachDecoderSurface` → 无效的 Surface 不绑
+
+#### 解码器跟着 Surface 走，不跟着连接走
+
+没有 Surface 的链路**不要建解码器**：建了每收到一帧就白跑一次解码，
+而且 `Cmd.SetConfig` 会因为"分辨率从 0 变成 1920"反复"重建解码器"——
+日志每秒刷几百条、画面全黑。实测踩过。
+
+#### 平板端「连接」抽屉 + 连接历史
+
+- 顶栏最左 ☰ 按钮 → 左侧滑出 340dp 抽屉（当前连接 / 连过的电脑 / 添加电脑 / 清空历史）。
+- 连接历史存**独立 prefs 文件** `screenlink_history`（不跟服务的 `screenlink` 混，
+  免得服务重启时把历史覆盖掉）。
+- **只记平板主动拨出去、且握手成功的地址**——连不上的不记，
+  否则用户下次点了又连不上，反而以为程序坏了。
+- 编解码是**纯 Kotlin**（`HistoryCodec`，制表符分隔 + 转义），
+  不引第三方库也不碰 `org.json`（那个在 JVM 单测里是抛异常的桩）→ 能直接单测。
+
+#### 验证多路时怎么造第二台电脑
+
+`tools/fake-windows.py` 有两种模式：
+- **客户端模式**（默认）：假 Windows **拨进**平板（要 `adb forward tcp:6001 tcp:5000`）
+- **服务端模式**（`--listen`）：假 Windows **监听**，等平板拨进去
+  （要 `adb reverse tcp:6101 tcp:6101`）—— 用来验证"平板端接入"那条路
+
+⚠️ Windows 端服务跑着时会把 `adb forward` 全清掉并抢走 5000 端口，
+造多路假 Windows 前要先 `Stop-Service ScreenLink`。
 
 ## 八、多语言（中英双语）
 
