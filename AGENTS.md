@@ -864,8 +864,8 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
 
 1. **格子位置永远不动**。SurfaceView 在 View 树里移动会**重建 Surface**
    （surfaceDestroyed → surfaceCreated），画面会黑一下。所以固定建 4 个格子，
-   连了几台就显示几格（其余 GONE），切换单画面/四宫格时改的是
-   "哪个解码器绑到哪块 Surface"，**不是**搬 SurfaceView。
+   连了几台就显示几格（没连的那几格**缩成 1px**，不是 GONE —— 见下），
+   切换单画面/四宫格时改的是"哪个解码器绑到哪块 Surface"，**不是**搬 SurfaceView。
 2. **每路一块 Surface、一个解码器**。共用一块会让两台电脑的画面互相覆盖（乱闪）。
    `MediaCodec` 也不能同时输出到两个 Surface。
 3. **每格独立触摸**。在 A 那格点一下必须打到 A，不能打到"当前焦点那一路"——
@@ -877,13 +877,40 @@ UDP 应答发现探测包（和 Android 端一样）+ TCP 接收视频帧和文�
 `holder.surface` 在 SurfaceView 被隐藏/销毁后**仍返回原对象**，但原生 Surface 已释放：
 - `MediaCodec.setOutputSurface()` → `IllegalArgumentException: The surface has been released`
 - `H264Decoder.Cmd.SetSurface` → 必须判 `isValid`，无效就 `releaseCodec()`
-- 服务侧 `bindSessionSurface` / `attachDecoderSurface` → 无效的 Surface 不绑
+- 服务侧 `bindGridSurfaces` / `attachDecoderSurface` → 无效的 Surface 不绑
 
 #### 解码器跟着 Surface 走，不跟着连接走
 
 没有 Surface 的链路**不要建解码器**：建了每收到一帧就白跑一次解码，
 而且 `Cmd.SetConfig` 会因为"分辨率从 0 变成 1920"反复"重建解码器"——
 日志每秒刷几百条、画面全黑。实测踩过。
+
+#### 放大单路 + 顶栏 ▦ 切四宫格（2026-12-11）
+
+产品语义：**每个格子都能单独放大**（⛶），顶栏还有个 ▦ 一键在 4 屏 / 单屏之间切。
+
+- **⛶ 在每格标题条右侧**。点画面 = "操作这台电脑"，点 ⛶ = "看这台电脑"，
+  所以 ⛶ 要 `focusSessionId = 该路` + `gridMode = false` + `gridModeUserSet = true`。
+  ⚠️ 最后那个标志**必须置 true**：否则 `applyDisplayMode` 按"≥2 路自动四宫格"
+  又切回四宫格 → 点了 ⛶ 像什么都没发生。
+- **▦ 只有 ≥2 路时可点**（1 路时置灰），切到单画面时**清掉 `focusSessionId`**
+  （那是 ⛶ 的锁定；用户按 ▦ 应该跟焦点走，不该还锁着上次放大的那一路）。
+- ⚠️ **单画面时格子缩成 1px，绝不能 GONE/INVISIBLE**：
+  SurfaceView 一旦不可见，Surface 立刻销毁 → 正在解码的那几路当场报
+  `rendering to non-initialized(obsolete) surface`，画面全黑，切回来还要等一个 IDR。
+  缩成 1px 时 View 仍是 VISIBLE、Surface 活着、解码器继续跑 → **切换是瞬时的**。
+  实测 ▦ 来回切、⛶ 进出都没有黑帧。
+- **`singleModeSessionId` 记"大图现在画的是哪一路"**，大画面的触摸按它路由
+  （`sendInputTo(singleModeSessionId, …)`）。不能按"当前焦点"路由 ——
+  看着 A 的画面却操控了 B 是最难察觉的错位。实测单画面点一下只有放大那台收到 Input。
+- **大图那一路断开要能自动退回**：`applyDisplayMode` 重算 `bigId`
+  （锁定的那路没了 → 跟焦点 → 再不行取第一路）。实测杀掉放大中的假 A，画面换成另一路。
+- 布局按连接数走 `applyGridLayout`：1 路满屏 / 2 路左右各半 / 3 路上排两格 + 下排整格 /
+  4 路 2×2（≥3 路留 6dp 缝）。**只改 `layoutParams`**（宽高 + 边距 + gravity）。
+  途中断开一路会立刻重排（实测 4 路 → 杀掉一路 → 自动变 3 路布局）。
+- ⚠️ 同一路**不能**既绑格子又绑大图（一个 MediaCodec 只能输出一块 Surface）。
+  对照表里允许同时出现，由服务按"大图是否 isValid"做优先级兜底 —— 那是为了
+  切单画面那一瞬间 `videoView.holder.surface` 还没建好时不至于两头都空。
 
 #### 平板端「连接」抽屉 + 连接历史
 

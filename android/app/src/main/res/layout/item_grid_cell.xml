@@ -3,55 +3,83 @@
     四宫格里的**一个格子**。
 
     结构：
-      cellRoot (FrameLayout)
-        ├── surfaceView   ← 视频（SurfaceView，独立图层）
-        └── cellLabel     ← 标题条（普通 View，浮在画面上方）
-        └── cellBorder    ← 焦点框（聚焦的那一路会亮起来）
+      cellRoot (LinearLayout 竖排)
+        ├── videoArea (FrameLayout, weight=1)   ← 画面区
+        │    ├── cellSurface   ← 视频（SurfaceView，独立图层）
+        │    └── cellFocusBorder ← 焦点框（聚焦的那一路会亮起来）
+        └── cellBar (LinearLayout 横排)        ← 底部标题条
+             ├── cellLabel   ← 名字 + 分辨率 + fps
+             └── cellExpand  ← ⛶ 放大成单画面
 
-    ⚠️ 为什么标题条是**普通 View** 而不是画在视频里：
-    SurfaceView 是独立图层，普通 View 浮在它上面没问题；
-    但反过来（把普通 View 盖在 SurfaceView 之下）就会被视频遮住。
+    ⚠️ 为什么标题条放在画面**外面**（而不是浮在画面上）：
+    SurfaceView 是独立图层，同级的普通 View 画在它**上面**没问题，
+    但落在 SurfaceView 挖的"洞"里的部分会被**丢掉**（画了也看不见）。
+    把标题条放到画面区外面，就完全绕开了这个问题。
 
-    ⚠️ 这个布局是**动态创建**的（四宫格有几个格子就建几个），
-    不是写在 activity_main.xml 里的 —— 格子数取决于连了几台电脑。
+    ⚠️ 这个布局是**动态创建**的（四宫格固定 4 格），
+    格子位置由代码算（[MainActivity.applyGridLayout]），
+    不同台数时排布不一样（1 台满屏、2 台左右分、4 台四宫格）。
 -->
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:orientation="vertical"
     android:background="#FF000000">
 
-    <SurfaceView
-        android:id="@+id/cellSurface"
+    <FrameLayout
+        android:id="@+id/cellVideoArea"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="0dp"
+        android:layout_weight="1">
 
-    <!--
-        标题条：显示"这是哪台电脑 + 分辨率 + fps"。
+        <SurfaceView
+            android:id="@+id/cellSurface"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
 
-        ⚠️ 放在**底部**而不是顶部：顶栏下面那条提示条（放大提示）
-        也在上面，两条挨着容易看混。
-    -->
-    <TextView
-        android:id="@+id/cellLabel"
+        <!-- 焦点框：聚焦的那一路会亮一条青边（告诉用户"触摸/按键发给它"） -->
+        <View
+            android:id="@+id/cellFocusBorder"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/cell_focus_border"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <!-- 底部标题条：左边是"这是哪台电脑"，右边是"放大成单画面"。 -->
+    <LinearLayout
+        android:id="@+id/cellBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
         android:background="#B3000000"
         android:paddingLeft="8dp"
-        android:paddingRight="8dp"
-        android:paddingTop="4dp"
-        android:paddingBottom="4dp"
-        android:singleLine="true"
-        android:ellipsize="end"
-        android:textColor="#FFB8BEC9"
-        android:textSize="11sp" />
+        android:paddingRight="2dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="2dp">
 
-    <!-- 焦点框：聚焦的那一路会亮一条青边（告诉用户"触摸/按键发给它"） -->
-    <View
-        android:id="@+id/cellFocusBorder"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@drawable/cell_focus_border"
-        android:visibility="gone" />
+        <TextView
+            android:id="@+id/cellLabel"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:singleLine="true"
+            android:ellipsize="end"
+            android:textColor="#FFB8BEC9"
+            android:textSize="11sp" />
 
-</FrameLayout>
+        <TextView
+            android:id="@+id/cellExpand"
+            android:layout_width="34dp"
+            android:layout_height="28dp"
+            android:gravity="center"
+            android:text="⛶"
+            android:textColor="#FFB8BEC9"
+            android:textSize="15sp"
+            android:clickable="true"
+            android:focusable="true"
+            android:contentDescription="@string/cd_cell_expand" />
+    </LinearLayout>
+
+</LinearLayout>

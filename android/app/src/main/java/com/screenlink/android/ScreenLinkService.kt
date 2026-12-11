@@ -234,15 +234,6 @@ class ScreenLinkService : Service() {
     private val decoder: H264Decoder?
         get() = link.decoder
 
-    /**
-     * 界面那一块 Surface（Activity 传进来的）。
-     *
-     * ⚠️ 必须和"某一路的 Surface"分开存：链路断开 / 切换显示的那一路时，
-     *    界面这块 Surface 还在，得能把它重新挂到新的那一路解码器上。
-     */
-    @Volatile
-    private var uiSurface: Surface? = null
-
     // ---------------- 状态 ----------------
     private var deviceName: String = "Android"
 
@@ -553,37 +544,13 @@ class ScreenLinkService : Service() {
         lastState ?: LinkState(phase = currentPhase(), deviceName = deviceName)
 
     /**
-     * Activity 的 Surface 创建后调用。
-     *
-     * @param sessionId 这一块 Surface 是给**哪一路**的。
-     *   0 = "还没定给谁" —— 界面随后会调 [applyDisplayMode] 重新分配。
-     *
-     * ⚠️ 四宫格（M3）起，界面有**多块** Surface（每个格子一块），
-     *    每块都要绑定到**自己那一路**的解码器上。
-     *    共用一块会让两台电脑的画面互相覆盖（乱闪）。
-     */
-    fun attachSurface(surface: Surface, sessionId: Int = 0) {
-        if (sessionId <= 0) {
-            // 还没分配到具体某路：先记着，等界面知道该给谁时再绑定
-            uiSurface = surface
-            return
-        }
-        synchronized(sessionLock) {
-            sessionSurfaces[sessionId] = surface
-        }
-        val ls = findLink(sessionId)
-        if (ls != null) {
-            ls.state.surface = surface
-            ls.state.displayed = true
-            ls.state.decoder?.setSurface(surface)
-        }
-    }
-
-    /**
-     * Activity 的 Surface 销毁后调用（等待新的 Surface）。
+     * Activity 的 Surface 销毁后调用（等新的 Surface）。
      *
      * ⚠️ 只摘**正在用这一块的那一路** —— 别的路还在正常显示，
      *    一起摘掉会凭空黑屏（2026-12-11 实测踩过）。
+     *
+     * ⚠️ 摘掉之后**不立刻重建**：界面马上会调 [bindGridSurfaces] 重新分配，
+     *    那时才知道这一路该去哪（大图还是格子）。这里只做"标记失效"。
      */
     fun detachSurface(surface: Surface, sessionId: Int = 0) {
         // 找出到底是谁在用这块 Surface（Surface 重建后旧的那块会迟到，
@@ -597,7 +564,6 @@ class ScreenLinkService : Service() {
             if (found != null) sessionSurfaces.remove(found)
             found
         }
-        if (uiSurface === surface) uiSurface = null
         if (owner == null) return
         val ls = findLink(owner)
         if (ls != null) {
@@ -650,42 +616,67 @@ class ScreenLinkService : Service() {
     }
 
     /**
-     * 界面重新分配 Surface 时调用：**格子序号 → 会话序号**的映射。
+     * 界面重新分配 Surface 时调用。
      *
-     * @param mapping 位置 i（第 i 个格子）对应哪个会话（[SessionSummary.id]）。
+     * @param cellMapping 格子位置 i → 会话（[SessionSummary.id]）。
+     *   **不包含**要用大图的那一路。
+     * @param bigSessionId 用大图（单画面）显示的是哪一路（0 = 不用大图）。
+     * @param bigSurface 大图那块 Surface（可空）。
      *
-     * ⚠️ 为什么要有这个"映射"：
+     * ⚠️ 为什么要有"格子 ↔ 会话"的对照表：
      *    服务里的会话序号是**动态分配**的（断了会复用空闲编号），
      *    而界面上的格子是**固定 4 个**（位置不能动 —— 移动 SurfaceView
      *    会重建 Surface，画面会黑一下）。
      *    所以两边要有一张对照表。
      *
-     * @param singleSurface 单画面模式下用的那块 Surface（可空）。
+     * ⚠️ **同一个解码器只能输出到一个 Surface**：
+     *    同一路不能既画在格子里、又画在大图上（会互相覆盖）。
+     *    所以"格子 ↔ 会话"和"大图 ↔ 会话"必须互不重叠。
+     *
+     * 两种显示模式：
+     * - **四宫格**：会话 i → 格子 i；大图不用。
+     * - **单画面**：要看的那一路 → 大图；其余会话 → 各自的格子
+     *   （后台继续解码，切回四宫格时不用重建解码器）。
      */
-    fun bindGridSurfaces(mapping: List<Int>, singleSurface: Surface?) {
-        synchronized(sessionLock) {
-            // 先把没被映射到的会话摘掉（别让解码器往看不见的 Surface 上画）
-            val used = mapping.toSet()
-            for (ls in links) {
-                if (!used.contains(ls.state.id)) {
-                    sessionSurfaces.remove(ls.state.id)
-                    ls.state.surface = null
-                    ls.state.displayed = false
-                    ls.state.decoder?.setSurface(null)
+    fun bindGridSurfaces(
+        cellMapping: List<Int>,
+        bigSessionId: Int,
+        bigSurface: Surface?,
+    ) {
+        val snapshot = synchronized(sessionLock) { links.toList() }
+
+        // "格子位置 → 会话"的对照
+        val cellOwner = HashMap<Int, Int>()   // sessionId → 格子位置
+        cellMapping.forEachIndexed { index, sid -> cellOwner[sid] = index }
+
+        for (ls in snapshot) {
+            val sid = ls.state.id
+            val st = ls.state
+            val cellIndex: Int = cellOwner[sid] ?: -1
+
+            // 目标 Surface：大图优先，其次格子
+            val surf = when {
+                sid == bigSessionId && bigSurface != null && bigSurface.isValid -> bigSurface
+                cellIndex >= 0 -> gridSurfaceOf(cellIndex)
+                else -> null
+            }
+
+            if (surf == null || !surf.isValid) {
+                // 没有可用的 Surface → 摘掉（解码器会释放，等有 Surface 了再建）
+                if (st.surface != null) {
+                    st.surface = null
+                    st.displayed = false
+                    st.decoder?.setSurface(null)
                 }
+                continue
             }
-        }
-        // 逐个绑定：格子序号 → 会话序号
-        mapping.forEachIndexed { index, sessionId ->
-            val surf = gridSurfaceOf(index) ?: return@forEachIndexed
-            bindSessionSurface(sessionId, surf)
-        }
-        // 单画面模式：焦点那一路用大 Surface
-        if (mapping.size <= 1) {
-            val focus = session
-            if (focus != null && singleSurface != null) {
-                bindSessionSurface(focus.state.id, singleSurface)
-            }
+            if (st.surface === surf) continue   // 没变，别重复 setSurface（会闪）
+
+            synchronized(sessionLock) { sessionSurfaces[sid] = surf }
+            st.surface = surf
+            st.displayed = true
+            ensureDecoder(ls)
+            st.decoder?.setSurface(surf)
         }
     }
 
@@ -1625,7 +1616,7 @@ class ScreenLinkService : Service() {
                         // ⚠️ 这里**不能**在解码器缺失时反复重建：
                         //    界面还没给这一路分配 Surface 时（或者刚被撤走），
                         //    每帧都重建一次 = 日志刷屏 + 画面全黑。
-                        //    解码器由 [bindSessionSurface] 在拿到 Surface 时建。
+                        //    解码器由 [bindGridSurfaces] 在拿到 Surface 时建。
                         st.decoder?.submitFrame(frame.payload)
                         streaming = true
                     }
@@ -1977,7 +1968,7 @@ class ScreenLinkService : Service() {
      * "重建解码器" —— 日志里每秒刷几百条，画面全黑。
      *
      * 所以解码器的生命周期**跟着 Surface 走**：
-     * 界面把 Surface 绑过来（[bindSessionSurface]）时才建，
+     * 界面把 Surface 绑过来（[bindGridSurfaces]）时才建，
      * Surface 被撤走时才停。
      */
     private fun ensureDecoder(ls: LinkSession) {
@@ -2023,29 +2014,6 @@ class ScreenLinkService : Service() {
         st.surface = usable
         st.displayed = usable != null
         st.decoder?.setSurface(usable)
-    }
-
-    /**
-     * 把某一路绑定到一块 Surface 上（并按需建解码器）。
-     *
-     * 这是**唯一**该建解码器的地方 —— 界面每次重新分配 Surface 都走这里。
-     *
-     * ⚠️ 必须检查 [Surface.isValid]：SurfaceView 被隐藏/销毁后，
-     *    `holder.surface` 仍然返回那个对象，但原生 Surface 已经释放了。
-     *    拿它去 `setOutputSurface` 会抛
-     *    `IllegalArgumentException: The surface has been released`。
-     */
-    private fun bindSessionSurface(sessionId: Int, surf: Surface) {
-        if (!surf.isValid) {
-            Log.w(TAG, "忽略失效的 Surface（会话 $sessionId）")
-            return
-        }
-        val ls = findLink(sessionId) ?: return
-        synchronized(sessionLock) { sessionSurfaces[sessionId] = surf }
-        ls.state.surface = surf
-        ls.state.displayed = true
-        ensureDecoder(ls)
-        ls.state.decoder?.setSurface(surf)
     }
 
     /** 分配一个会话序号（1..[maxLinks]，复用已断开的编号）。 */

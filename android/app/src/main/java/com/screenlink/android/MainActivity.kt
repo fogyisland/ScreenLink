@@ -233,8 +233,42 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     // 四宫格（多路同时显示）
     // ------------------------------------------------------------------
 
-    /** 四宫格容器（2×2）。 */
-    private lateinit var gridContainer: android.widget.GridLayout
+    /** 四宫格容器（2×2，位置由 [applyGridLayout] 算）。 */
+    private lateinit var gridContainer: android.widget.FrameLayout
+
+    /** 单画面（放大）那一路的容器。 */
+    private lateinit var fullscreenContainer: android.view.ViewGroup
+
+    /** 顶栏的 ▦ 按钮（单画面 / 四宫格 切换）。 */
+    private lateinit var btnGridToggle: Button
+
+    /**
+     * 四宫格当前是否显示。
+     *
+     * 1 路时自动是单画面；2 路以上自动是四宫格。
+     * 用户点顶栏 ▦ 之后 [gridModeUserSet] 变 true，就听用户的了。
+     */
+    private var gridMode = false
+
+    /** 用户手动切过模式（切过之后不再按路数自动切）。 */
+    private var gridModeUserSet = false
+
+    /**
+     * 单画面模式下**锁定**显示哪一路（0 = 跟随焦点）。
+     *
+     * 点格子上的 ⛶ 时会设成那一路 —— 这样即使焦点随后变了，
+     * 大画面也还是那一路（用户明确要求看它）。
+     */
+    private var focusSessionId = 0
+
+    /**
+     * 单画面模式下，**大图那块 Surface 现在画的是哪一路**（0 = 没人）。
+     *
+     * ⚠️ 大画面的触摸必须发给它，不能发给"焦点那一路" ——
+     *    用户 ⛶ 放大的是 B，之后焦点万一跳到 A（比如 A 重连），
+     *    在大画面上点一下却操作了 A，看的是 B 却操控了 A，这种错位最难察觉。
+     */
+    private var singleModeSessionId = 0
 
     /**
      * 四宫格的**固定 4 个格子**（不是"有几个连接就建几个"）。
@@ -246,18 +280,25 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     private val gridCells = ArrayList<GridCell>(4)
 
-    /** 四宫格当前是否显示（≥2 路连接时为 true）。 */
-    private var gridMode = false
-
     /**
-     * 一个格子 = 一块 SurfaceView + 标题条 + 焦点框。
+     * 一个格子 = 一块 SurfaceView + 画面区 + 标题条 + 焦点框。
      */
     private class GridCell(
         val root: android.view.View,
         val surface: android.view.SurfaceView,
+        val videoArea: android.view.View,
         val label: TextView,
+        val expand: TextView,
         val focusBorder: android.view.View,
     )
+
+    /**
+     * 四宫格当前显示的是**哪一路**（-1 = 不在四宫格里）。
+     *
+     * ⚠️ 这不是"会话序号"（那个会复用），而是**界面上第几格**。
+     *    界面第 N 格 ↔ 会话 summaries[N-1]。
+     */
+    private var gridSlotOfSession = 0
 
     // ------------------------------------------------------------------
     // 左侧滑出的「连接」抽屉
@@ -436,6 +477,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         // 四宫格：固定建 4 个格子（位置不动，避免 Surface 重建）
         setupGrid()
+
+        // 顶栏的 ▦ 按钮（单画面 / 四宫格 切换）
+        btnGridToggle = findViewById(R.id.btnGridToggle)
+        btnGridToggle.setOnClickListener { toggleGridMode() }
 
         // 左侧滑出的「连接」抽屉
         setupDrawer()
@@ -790,6 +835,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 视频区域尺寸变化（旋转 / 分屏）后重新计算 letterbox
         container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             applyVideoLayout()
+            // 格子位置是按容器宽高算的，容器变了要重排（只改 layoutParams，不动 Surface）
+            val summaries = service?.sessionSummaries() ?: emptyList()
+            applyGridLayout(shouldShowGrid(summaries.size), summaries.size)
             applyGridCellLayout()
             checkSmallWindow()
         }
@@ -818,7 +866,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
             override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
                 Log.i(TAG, "Surface 已销毁")
+                // 先把这块 Surface 从服务里摘掉（别让解码器往死掉的 Surface 上画）
                 service?.detachSurface(holder.surface)
+                // 再重新分配一次（大 Surface 没了 → 要放大的那一路回格子里 / 摘掉）
+                applyDisplayMode()
             }
         })
 
@@ -1193,29 +1244,28 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      *    SurfaceView 在 View 树里移动会重建 Surface（surfaceDestroyed → surfaceCreated），
      *    画面会黑一下。所以连了几台就显示几格，其余隐藏 —— 格子本身始终在原地。
      *
-     * 每个格子绑定一个"机位号"（1..4），跟服务里的会话序号一一对应。
+     * 格子↔会话的对应由 [applyDisplayMode] 统一算（界面第 N 格 ↔ 第 N 路）。
      */
     private fun setupGrid() {
         gridContainer = findViewById(R.id.gridContainer)
+        fullscreenContainer = findViewById(R.id.fullscreenContainer)
 
         for (slot in 1..4) {
             val cell = layoutInflater.inflate(R.layout.item_grid_cell, gridContainer, false)
             val surface = cell.findViewById<android.view.SurfaceView>(R.id.cellSurface)
+            val videoArea = cell.findViewById<android.view.View>(R.id.cellVideoArea)
             val label = cell.findViewById<TextView>(R.id.cellLabel)
+            val expand = cell.findViewById<TextView>(R.id.cellExpand)
             val border = cell.findViewById<android.view.View>(R.id.cellFocusBorder)
 
-            val lp = android.widget.GridLayout.LayoutParams()
-            lp.width = 0
-            lp.height = 0
-            // GridLayout 里用 weight 平分空间（每格 50%）
-            lp.columnSpec = android.widget.GridLayout.spec(
-                (slot - 1) % 2, 1, 1f)
-            lp.rowSpec = android.widget.GridLayout.spec(
-                (slot - 1) / 2, 1, 1f)
-            cell.layoutParams = lp
+            // ⚠️ 宽高交给 [applyGridLayout] 算（1/2/3/4 台的排布不一样），
+            //    这里只给一个占位的默认尺寸（match_parent = 单台满屏）。
+            cell.layoutParams = android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT)
             gridContainer.addView(cell)
 
-            val gc = GridCell(cell, surface, label, border)
+            val gc = GridCell(cell, surface, videoArea, label, expand, border)
             gridCells.add(gc)
 
             // Surface 创建/销毁时重新分配一次。
@@ -1223,7 +1273,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             // ⚠️ 这里**不能**直接 attachSurface(surface, slot) ——
             //    格子序号和会话序号是两回事（会话序号是动态分配的，
             //    断了会复用空闲编号）。真正的对应关系由
-            //    [applyDisplayMode] 通过 [bindGridSurfaces] 统一处理。
+            //    [applyDisplayMode] 通过 [bindSurfaces] 统一处理。
             surface.holder.addCallback(object : android.view.SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: android.view.SurfaceHolder) {
                     Log.i(TAG, "格子 $slot 的 Surface 已创建")
@@ -1241,7 +1291,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
                 override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
                     Log.i(TAG, "格子 $slot 的 Surface 已销毁")
+                    // 先把这一块 Surface 从服务里摘掉（别让解码器往死掉的 Surface 上画）
                     service?.detachSurface(holder.surface)
+                    // 再重新分配一次（单画面模式下，这一路要改用大图）
+                    applyDisplayMode()
                 }
             })
 
@@ -1252,13 +1305,32 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                 if (s == null) return@setOnTouchListener true
                 // 触摸落在这块画面上 → 焦点切到这一路（键盘/按键跟着走）
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    service?.focusSession(s.id)
-                    refreshGridCells()
+                    focusSession(s.id)
                 }
-                handleCellTouch(slot - 1, s.id, v, event)
+                handleCellTouch(slot - 1, s.id, event)
                 true
             }
+
+            // ⛶ = 把这一路放大成单画面（点画面是"操作这台电脑"，⛶ 是"看这台电脑"）
+            expand.setOnClickListener {
+                val summaries = service?.sessionSummaries() ?: emptyList()
+                val s = summaries.getOrNull(slot - 1) ?: return@setOnClickListener
+                focusSession(s.id)
+                // 切到单画面，并把大画面锁定给这一路
+                focusSessionId = s.id
+                gridMode = false
+                // ⚠️ 必须置 true：否则 applyDisplayMode 会按"≥2 路自动四宫格"
+                //    又把它切回四宫格（用户点了 ⛶ 却什么都没发生）。
+                gridModeUserSet = true
+                applyDisplayMode()
+            }
         }
+    }
+
+    /** 把焦点切到某一路（键盘/按键发给它），并刷新界面。 */
+    private fun focusSession(sessionId: Int) {
+        service?.focusSession(sessionId)
+        refreshGridCells()
     }
 
     /**
@@ -1273,7 +1345,6 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private fun handleCellTouch(
         cellIndex: Int,
         sessionId: Int,
-        view: android.view.View,
         event: MotionEvent,
     ) {
         val kind = when (event.actionMasked) {
@@ -1298,11 +1369,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val vh = s.height
         if (vw <= 0 || vh <= 0) return
 
-        val root = cell.root
-        // 视图坐标 → 格子坐标
-        val localX = event.getX(pointer) + view.left
-        val localY = event.getY(pointer) + view.top
-        val rect = VideoGeometry.contentRect(root.width, root.height, vw, vh, false)
+        // 画面区（SurfaceView 的父容器）的尺寸 → letterbox 矩形
+        val area = cell.videoArea
+        val rect = VideoGeometry.contentRect(area.width, area.height, vw, vh, false)
+        // SurfaceView 在画面区里是**居中**的（gravity=CENTER），
+        // 它的左上角相对于画面区 = (画面区宽 - 画面宽)/2
+        val surf = cell.surface
+        val localX = event.getX(pointer) + surf.left
+        val localY = event.getY(pointer) + surf.top
         val n = VideoGeometry.normalize(localX, localY, rect) ?: return
         var pressure = event.getPressure(pointer)
         if (pressure <= 0f) pressure = 1f
@@ -1337,6 +1411,106 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     }
 
     /**
+     * 按**当前连接数**排布格子。
+     *
+     * 排布规则（2 列）：
+     * - 1 路：满屏（此时正常走单画面，这里只是兜底）
+     * - 2 路：左右各一半
+     * - 3 路：上排两格，下排一整格
+     * - 4 路：标准 2×2
+     *
+     * 单画面模式（`showGrid = false`）：**所有格子都缩成 1px**，
+     * 放在大图底下（被盖住）。它们还在解码，切回四宫格是瞬时的。
+     * 放大那一路的格子虽然空着（Surface 给了大图），也一样缩成 1px ——
+     * 统一处理，不必区分是哪一路（大图没了它还得回去接着画）。
+     *
+     * ⚠️ 只改 layoutParams（宽高 + 边距），**绝不 removeView/addView** ——
+     *    换父容器 / 出树入树都会销毁 SurfaceView 的 Surface，
+     *    画面当场黑掉，还得等下一个 IDR 才恢复。
+     *    只改尺寸走的是 surfaceChanged，Surface 活着。
+     *
+     * ⚠️ 也别用 View.GONE / INVISIBLE 藏格子 —— 同样会销毁 Surface。
+     *    缩成 1px 既看不见，又保住了 Surface。
+     */
+    private fun applyGridLayout(showGrid: Boolean, sessionCount: Int) {
+        if (!::gridContainer.isInitialized) return
+        val cw = gridContainer.width
+        val ch = gridContainer.height
+        if (cw <= 0 || ch <= 0) return
+        if (sessionCount <= 0) return
+
+        val count = minOf(sessionCount, gridCells.size)
+
+        // 单画面：所有格子缩成 1px（被大图盖住，但 Surface 活着）
+        if (!showGrid) {
+            for (i in gridCells.indices) {
+                val lp = gridCells[i].root.layoutParams
+                    as? android.widget.FrameLayout.LayoutParams ?: continue
+                if (lp.width != 1 || lp.height != 1 ||
+                    lp.leftMargin != 0 || lp.topMargin != 0) {
+                    lp.width = 1
+                    lp.height = 1
+                    lp.leftMargin = 0
+                    lp.topMargin = 0
+                    lp.gravity = Gravity.TOP or Gravity.LEFT
+                    gridCells[i].root.layoutParams = lp
+                }
+            }
+            return
+        }
+
+        // 2 列；3 路以上留一点缝，方便看出是几路
+        val gap = if (count >= 3) (6 * resources.displayMetrics.density).toInt() else 0
+        val halfW = (cw - gap) / 2
+        val halfH = (ch - gap) / 2
+
+        // 没连的那几格也缩成 1px（它们本来就没有 Surface，无所谓）
+        for (i in count until gridCells.size) {
+            val lp = gridCells[i].root.layoutParams
+                as? android.widget.FrameLayout.LayoutParams ?: continue
+            if (lp.width != 1 || lp.height != 1) {
+                lp.width = 1
+                lp.height = 1
+                lp.gravity = Gravity.TOP or Gravity.LEFT
+                gridCells[i].root.layoutParams = lp
+            }
+        }
+
+        for (i in 0 until count) {
+            val lp = gridCells[i].root.layoutParams as? android.widget.FrameLayout.LayoutParams
+                ?: continue
+            val (w, h, l, t) = when (count) {
+                1 -> intArrayOf(cw, ch, 0, 0)
+                2 -> if (i == 0) intArrayOf(halfW, ch, 0, 0)
+                     else intArrayOf(cw - halfW, ch, halfW, 0)
+                3 -> when (i) {
+                    0 -> intArrayOf(halfW, halfH, 0, 0)
+                    1 -> intArrayOf(cw - halfW, halfH, halfW, 0)
+                    else -> intArrayOf(cw, ch - halfH - gap, 0, halfH + gap)
+                }
+                else -> {
+                    val col = i % 2
+                    val row = i / 2
+                    val left = if (col == 0) 0 else halfW + gap
+                    val top = if (row == 0) 0 else halfH + gap
+                    val ww = if (col == 0) halfW else cw - halfW - gap
+                    val hh = if (row == 0) halfH else ch - halfH - gap
+                    intArrayOf(ww, hh, left, top)
+                }
+            }
+            if (lp.width != w || lp.height != h ||
+                lp.leftMargin != l || lp.topMargin != t) {
+                lp.width = w
+                lp.height = h
+                lp.leftMargin = l
+                lp.topMargin = t
+                lp.gravity = Gravity.TOP or Gravity.LEFT
+                gridCells[i].root.layoutParams = lp
+            }
+        }
+    }
+
+    /**
      * 把每个格子的 SurfaceView 缩到该路的**视频内容矩形**（letterbox）。
      *
      * ⚠️ 不缩放的话，16:9 的画面会被硬拉到格子的宽高比（变形）。
@@ -1351,24 +1525,24 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         for (i in gridCells.indices) {
             val cell = gridCells[i]
             val s = summaries.getOrNull(i)
-            val rootW = cell.root.width
-            val rootH = cell.root.height
-            if (rootW <= 0 || rootH <= 0) continue
+            // letterbox 要按**画面区**的尺寸算（标题条在画面区外面）
+            val areaW = cell.videoArea.width
+            val areaH = cell.videoArea.height
+            if (areaW <= 0 || areaH <= 0) continue
             val vw = s?.width ?: 0
             val vh = s?.height ?: 0
+            val lp = cell.surface.layoutParams as? android.widget.FrameLayout.LayoutParams ?: continue
             if (vw <= 0 || vh <= 0) {
                 // 还没拿到分辨率 → 先铺满，等有了再 letterbox
-                val lp0 = cell.surface.layoutParams as? android.widget.FrameLayout.LayoutParams
-                if (lp0 != null && (lp0.width != rootW || lp0.height != rootH)) {
-                    lp0.width = rootW
-                    lp0.height = rootH
-                    lp0.gravity = Gravity.CENTER
-                    cell.surface.layoutParams = lp0
+                if (lp.width != areaW || lp.height != areaH) {
+                    lp.width = areaW
+                    lp.height = areaH
+                    lp.gravity = Gravity.CENTER
+                    cell.surface.layoutParams = lp
                 }
                 continue
             }
-            val rect = VideoGeometry.contentRect(rootW, rootH, vw, vh, false)
-            val lp = cell.surface.layoutParams as? android.widget.FrameLayout.LayoutParams ?: continue
+            val rect = VideoGeometry.contentRect(areaW, areaH, vw, vh, false)
             val w = Math.round(rect.width)
             val h = Math.round(rect.height)
             if (lp.width != w || lp.height != h) {
@@ -1381,42 +1555,138 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     }
 
     /**
+     * 现在到底该显示四宫格吗（和 [applyDisplayMode] 里的判断保持一致）。
+     *
+     * 1 路时不可能是四宫格；2 路以上按"用户手动切过没有"决定。
+     */
+    private fun shouldShowGrid(sessionCount: Int): Boolean {
+        if (sessionCount < 2) return false
+        return if (gridModeUserSet) gridMode else true
+    }
+
+    /**
      * 决定用**单画面**还是**四宫格**显示，并重新分配 Surface。
      *
      * - 1 路连接 → 单画面（全屏 + 触摸回传，就是现在的行为）
      * - 2~4 路连接 → 四宫格（每格一路）
      *
-     * ⚠️ 切换时必须**重新绑定 Surface**：单画面模式用 [videoView]，
-     *    四宫格模式用格子里的 SurfaceView —— 同一个解码器只能输出到一个 Surface。
+     * 用户可以用顶栏的 ▦ 按钮**手动**在两种模式间切换；
+     * 也可以点某个格子上的 ⛶ 把那一路**单独放大**（单画面模式，锁定这一路）。
+     *
+     * ⚠️ 切换时必须**重新绑定 Surface**：单画面模式用大 Surface，
+     *    四宫格模式用格子里的 Surface —— 同一个解码器只能输出到一个 Surface。
      */
     private fun applyDisplayMode() {
         val summaries = service?.sessionSummaries() ?: emptyList()
-        val wantGrid = summaries.size >= 2
+
+        // 用户手动切过之后，就听用户的（不再按路数自动切）
+        val wantGrid = if (gridModeUserSet) gridMode else summaries.size >= 2
 
         if (wantGrid != gridMode) {
             gridMode = wantGrid
             Log.i(TAG, "显示模式切换为：${if (gridMode) "四宫格（${summaries.size} 路）" else "单画面"}")
         }
 
-        gridContainer.visibility = if (gridMode) View.VISIBLE else View.GONE
-        videoView.visibility = if (gridMode) View.GONE else View.VISIBLE
+        // 真正的"显示方式"：路数不够时格子是空的，那就只能单画面
+        val showGrid = shouldShowGrid(summaries.size)
 
-        // 多余的格子藏起来（并且把 Surface 摘掉，别让解码器往黑屏上画）
-        for (i in summaries.size until gridCells.size) {
-            gridCells[i].root.visibility = View.GONE
-        }
-        // 用到的格子显示出来
-        for (i in 0 until minOf(summaries.size, gridCells.size)) {
-            gridCells[i].root.visibility = View.VISIBLE
-        }
+        // ⚠️ **四宫格容器始终 VISIBLE**（即使单画面时也是）。
+        //
+        //    原因：SurfaceView 一旦不可见（GONE 或 INVISIBLE），
+        //    它的 Surface 就被销毁（surfaceDestroyed），
+        //    正在解码的那几路当场报 `rendering to non-initialized(obsolete) surface`，
+        //    画面全黑；切回来还得等下一个 IDR（最长一个 GOP）。
+        //
+        //    所以单画面时把格子**缩成 1px**（见 [applyGridLayout]）：
+        //    View 还是 VISIBLE，Surface 不销毁，解码器继续跑，
+        //    切回四宫格是**瞬时**的（Surface 没重建、解码器没重建）。
+        gridContainer.visibility = View.VISIBLE
+        // 大图容器：单画面时可见；四宫格时 INVISIBLE（那时没人用它，
+        // 它的 Surface 销毁没关系，切回来 surfaceCreated 会重新绑）
+        fullscreenContainer.visibility =
+            if (showGrid) View.INVISIBLE else View.VISIBLE
 
         // 用「格子序号 → 会话序号」的对照表交给服务，由它去绑定 Surface。
-        // 只有一格时用大 Surface（videoView），多格时用格子里的。
+        //
+        // - 四宫格：每一路 → 自己的格子（格子序号 = 在 summaries 里的位置）。
+        // - 单画面：要看的那一路 → 大图（videoView），其余人继续在格子里解码。
+        //
+        // ⚠️ 对照表里**始终包含全部会话**（包括要放大的那一路）：
+        //    切到单画面的那一瞬间 `videoView.holder.surface` 可能还没创建好
+        //    （surfaceCreated 是异步的）。如果这时把它从格子里摘掉，
+        //    它就"既没有大图也没有格子" → 解码器被摘 → 黑屏。
+        //    交给服务做"大图优先、无效就退回自己的格子"的兜底。
+        //
+        // ⚠️ 同一路不能既在格子又在大图（一个解码器只能输出到一个 Surface），
+        //    但这是一张**对照表**，真正绑哪块由服务按"大图是否可用"决定。
         val mapping = summaries.map { it.id }
-        service?.bindGridSurfaces(mapping, videoView.holder.surface)
+        val bigId = if (!showGrid) {
+            when {
+                // 锁定的那一路还在 → 用它
+                focusSessionId != 0 && summaries.any { it.id == focusSessionId } -> focusSessionId
+                // 否则跟焦点；再不行就第一路
+                else -> summaries.firstOrNull { it.focused }?.id
+                    ?: summaries.firstOrNull()?.id ?: 0
+            }
+        } else 0
+        service?.bindGridSurfaces(
+            mapping, bigId, if (bigId != 0) videoView.holder.surface else null)
+        singleModeSessionId = bigId
 
+        applyGridLayout(showGrid, summaries.size)
         refreshGridCells()
         applyGridCellLayout()
+        updateGridToggleButton()
+        // 单画面的 letterbox 要按"大图那一路"的分辨率算，重新套一次
+        if (!showGrid) syncVideoSizeFromFocus(bigId)
+    }
+
+    /**
+     * 单画面时把 [videoWidth]/[videoHeight] 同步成**大图那一路**的分辨率。
+     *
+     * ⚠️ 状态是按"焦点"报上来的（[LinkState] 是焦点那一路的快照），
+     *    所以放大的是哪一路，letterbox 就得按那一路的宽高比算，
+     *    否则 4:3 的画面放进 16:9 的框里会被拉伸。
+     */
+    private fun syncVideoSizeFromFocus(sessionId: Int) {
+        if (sessionId == 0) return
+        val summaries = service?.sessionSummaries() ?: return
+        val s = summaries.firstOrNull { it.id == sessionId } ?: return
+        if (s.width > 0 && s.height > 0 &&
+            (s.width != videoWidth || s.height != videoHeight)) {
+            videoWidth = s.width
+            videoHeight = s.height
+            applyVideoLayout()
+        }
+    }
+
+    /** 顶栏 ▦ 按钮：手动在四宫格 / 单画面之间切换。 */
+    private fun updateGridToggleButton() {
+        if (!::btnGridToggle.isInitialized) return
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        // 只有 1 路时切了也看不出区别 → 置灰
+        val usable = summaries.size >= 2
+        val active = usable && gridMode
+        btnGridToggle.isEnabled = usable
+        btnGridToggle.background = android.graphics.drawable.ColorDrawable(
+            if (active) 0xFF2F6F8F.toInt() else 0x333A3D44.toInt()
+        )
+        btnGridToggle.alpha = if (usable) 1f else 0.45f
+    }
+
+    /**
+     * 顶栏 ▦ 按钮被点：手动切模式。
+     *
+     * ⚠️ 切到单画面时要清掉 [focusSessionId] —— 那个是"⛶ 锁定了某一路"，
+     *    用户主动切回单画面时应该跟焦点走，而不是还锁着上一次放大的那一路。
+     */
+    private fun toggleGridMode() {
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        if (summaries.size < 2) return
+        gridMode = !gridMode
+        gridModeUserSet = true
+        if (!gridMode) focusSessionId = 0
+        applyDisplayMode()
     }
 
     /** 刷新四宫格每个格子的标题条 + 焦点框。 */
@@ -1429,12 +1699,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             if (s == null) {
                 cell.label.text = getString(R.string.grid_cell_idle, i + 1)
                 cell.focusBorder.visibility = View.GONE
+                cell.expand.visibility = View.GONE
                 continue
             }
             val name = s.title.ifEmpty { s.address.ifEmpty { "#${s.id}" } }
             val res = if (s.width > 0) "${s.width}×${s.height}" else "-"
             cell.label.text = "$name · $res · ${s.fps}fps"
             cell.focusBorder.visibility = if (s.focused) View.VISIBLE else View.GONE
+            cell.expand.visibility = View.VISIBLE
         }
     }
 
@@ -1740,7 +2012,13 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
         var pressure = event.getPressure(index)
         if (pressure <= 0f) pressure = 1f
-        service?.sendInput(kind, norm[0], norm[1], pressure)
+        // ⚠️ 单画面模式下，大画面画的是 singleModeSessionId 那一路 ——
+        //    触摸必须发给**它**，不能发给"焦点那一路"（可能已经不是同一台了）。
+        if (singleModeSessionId != 0 && gridMode.not()) {
+            service?.sendInputTo(singleModeSessionId, kind, norm[0], norm[1], pressure)
+        } else {
+            service?.sendInput(kind, norm[0], norm[1], pressure)
+        }
 
         // 触摸坐标链诊断（只在按下时记一条，方便核对偏移）
         //

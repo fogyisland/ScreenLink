@@ -280,5 +280,11 @@
     <string name="grid_cell_label">%1$s</string>
     <string name="grid_cell_idle">Slot %1$d</string>
 
+    <!-- ================= Four-grid / single view toggle ================= -->
+    <string name="cd_grid_toggle">Four-grid / single view</string>
+    <string name="cd_cell_expand">Expand to single view</string>
+    <string name="grid_expanded_hint">Single view · tap ▦ in the top bar to go back</string>
+
 </resources>
+
 

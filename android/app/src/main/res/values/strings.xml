@@ -294,5 +294,11 @@
     <string name="grid_cell_label">%1$s</string>
     <string name="grid_cell_idle">%1$d 号机位</string>
 
+    <!-- ================= 四宫格 / 单画面切换 ================= -->
+    <string name="cd_grid_toggle">四宫格 / 单画面</string>
+    <string name="cd_cell_expand">放大成单画面</string>
+    <string name="grid_expanded_hint">单画面显示中 · 点顶栏 ▦ 回到四宫格</string>
+
 </resources>
+
 

@@ -74,6 +74,25 @@
                 android:textSize="16sp"
                 android:contentDescription="@string/cd_drawer" />
 
+            <!--
+                四宫格 / 单画面切换按钮（▦）。
+
+                单画面 = 满屏显示当前那一路；四宫格 = 2~4 路同时显示。
+                点格子上的 ⛶ = 把那一路放大（等价于切到单画面并聚焦它）。
+            -->
+            <Button
+                android:id="@+id/btnGridToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="6dp"
+                android:background="#333A3D44"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="▦"
+                android:textColor="#FFE4E6EB"
+                android:textSize="15sp"
+                android:contentDescription="@string/cd_grid_toggle" />
+
             <TextView
                 android:id="@+id/txtStatus"
                 android:layout_width="0dp"
@@ -255,10 +274,20 @@
             <!--
                 四宫格（多路同时显示）。
 
-                ⚠️ 与 [videoView] 的关系：两者**互斥**显示 ——
-                    1 路 → 单画面（videoView，全屏 + 触摸回传）
+                ⚠️ 用 FrameLayout + **代码算绝对位置**（[MainActivity.applyGridLayout]），
+                    不用 GridLayout：GridLayout 的 weight 只在"一行里的所有列都带 weight"
+                    时才按预期平分，接 3 台时的那一行会算歪。
+                    自己算位置反而更稳，而且能照顾"1 台满屏 / 2 台左右分 /
+                    3 台上面两格 + 下面一整格"这几种排布。
+
+                ⚠️ 格子位置**变了也不能换父容器**（removeView/addView 会重建 Surface）。
+                    这里只改 layoutParams 的宽高和边距 —— SurfaceView 的
+                    Surface 只会走 surfaceChanged，不会销毁重建。
+
+                ⚠️ 与 [fullscreenContainer] 的关系：两者**互斥**显示 ——
+                    1 路 → 单画面（fullscreenContainer，满屏 + 触摸回传）
                     2~4 路 → 四宫格（gridContainer，每个格子一路）
-                界面靠 [MainActivity.applyDisplayMode] 切换两者的可见性。
+                界面靠 [MainActivity.applyDisplayMode] 切换。
 
                 为什么不用同一个 SurfaceView 反复搬位置：
                 SurfaceView 在 View 树里移动会**重建 Surface**
@@ -266,19 +295,41 @@
                 所以格子是**固定 4 个**、位置不动，
                 连了几台就显示几格（其余隐藏）。
             -->
-            <GridLayout
+            <FrameLayout
                 android:id="@+id/gridContainer"
                 android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:columnCount="2"
-                android:rowCount="2"
-                android:visibility="gone" />
+                android:layout_height="match_parent" />
 
-            <SurfaceView
-                android:id="@+id/videoView"
+            <!--
+                单画面（放大）那一路。
+
+                ⚠️ **必须排在 gridContainer 之后**（z 序在上面）：
+                    单画面模式靠它盖住四宫格，而四宫格**不能 GONE/INVISIBLE**
+                    —— SurfaceView 一旦不可见，它的 Surface 就被销毁
+                    （surfaceDestroyed），没被看的那几路当场断流，
+                    切回四宫格要等下一个 IDR，画面黑一下。
+
+                    所以四宫格一直保持 VISIBLE（解码继续跑），
+                    单画面时用这个**不透明**容器压在上面盖住它。
+
+                ⚠️ 反过来，四宫格模式要把这个容器设成 INVISIBLE：
+                    它的 Surface 销毁没关系（那时没人用它），
+                    切到单画面时 surfaceCreated 会重新绑给要放大的那一路
+                    （MediaCodec.setOutputSurface 活切换，不重建解码器）。
+            -->
+            <FrameLayout
+                android:id="@+id/fullscreenContainer"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:layout_gravity="center" />
+                android:background="#FF000000"
+                android:visibility="invisible">
+
+                <SurfaceView
+                    android:id="@+id/videoView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_gravity="center" />
+            </FrameLayout>
 
             <!--
                 隐藏的输入框：用来唤起软键盘并把输入（含退格）转发到 Windows。
