@@ -229,6 +229,52 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     /** 视频内容矩形（容器坐标系） */
     private var contentRect = ContentRect(0f, 0f, 0f, 0f)
 
+    // ------------------------------------------------------------------
+    // 四宫格（多路同时显示）
+    // ------------------------------------------------------------------
+
+    /** 四宫格容器（2×2）。 */
+    private lateinit var gridContainer: android.widget.GridLayout
+
+    /**
+     * 四宫格的**固定 4 个格子**（不是"有几个连接就建几个"）。
+     *
+     * ⚠️ 为什么固定 4 个、位置不动：
+     *    SurfaceView 在 View 树里移动会**重建 Surface**
+     *    （surfaceDestroyed → surfaceCreated），画面会黑一下。
+     *    所以格子一直待在原地，连了几台就显示几格，其余设成 GONE。
+     */
+    private val gridCells = ArrayList<GridCell>(4)
+
+    /** 四宫格当前是否显示（≥2 路连接时为 true）。 */
+    private var gridMode = false
+
+    /**
+     * 一个格子 = 一块 SurfaceView + 标题条 + 焦点框。
+     */
+    private class GridCell(
+        val root: android.view.View,
+        val surface: android.view.SurfaceView,
+        val label: TextView,
+        val focusBorder: android.view.View,
+    )
+
+    // ------------------------------------------------------------------
+    // 左侧滑出的「连接」抽屉
+    // ------------------------------------------------------------------
+
+    private lateinit var drawerPanel: android.view.View
+    private lateinit var drawerScrim: android.view.View
+    private lateinit var drawerCurrentList: LinearLayout
+    private lateinit var drawerHistoryList: LinearLayout
+    private lateinit var drawerCurrentEmpty: TextView
+    private lateinit var drawerHistoryEmpty: TextView
+    private lateinit var etDrawerAddress: EditText
+    private lateinit var tvDrawerStatus: TextView
+
+    /** 抽屉是否已滑出。 */
+    private var drawerOpen = false
+
     /**
      * 手势检测器。
      *
@@ -387,6 +433,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 功能键行：Tab / Esc / 方向键 / F 键 / 修饰键
         // （系统输入法里没有这些键，但 Windows 上很常用）
         setupFunctionKeyBar()
+
+        // 四宫格：固定建 4 个格子（位置不动，避免 Surface 重建）
+        setupGrid()
+
+        // 左侧滑出的「连接」抽屉
+        setupDrawer()
 
         // 触摸反馈涟漪：盖在视频上面（SurfaceView 是独立图层，必须叠在上面才看得见）
         touchOverlay = TouchRippleView(this).also { ov ->
@@ -738,6 +790,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 视频区域尺寸变化（旋转 / 分屏）后重新计算 letterbox
         container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             applyVideoLayout()
+            applyGridCellLayout()
             checkSmallWindow()
         }
 
@@ -750,7 +803,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         videoView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
             override fun surfaceCreated(holder: android.view.SurfaceHolder) {
                 Log.i(TAG, "Surface 已创建")
-                service?.attachSurface(holder.surface)
+                applyDisplayMode()
             }
 
             override fun surfaceChanged(
@@ -760,7 +813,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                 height: Int
             ) {
                 // 尺寸变化时 Surface 可能被重建，需要重新绑定给解码器
-                service?.attachSurface(holder.surface)
+                applyDisplayMode()
             }
 
             override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
@@ -825,10 +878,38 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
     private val refreshHandler = Handler(Looper.getMainLooper())
 
+    /**
+     * 上一次刷新时的**链路状态指纹**。
+     *
+     * 用来判断"要不要重新分配 Surface"（单画面 ↔ 四宫格）。
+     *
+     * ⚠️ 不能每 500ms 都调 [applyDisplayMode]：那会反复重绑 Surface，
+     *    导致解码器反复 `setOutputSurface`（画面会闪）。
+     *    只有**路数变了**才重绑。
+     *
+     * 指纹 = 路数 + 焦点会话序号 + 各路 Surface 是否已就绪。
+     * 少了任何一项都会漏掉一种变化（比如"掉了一路又同时接上一路"，
+     * 路数没变但焦点变了）。
+     */
+    private var lastLinkSignature = ""
+
     private val stateRefreshRunnable = object : Runnable {
         override fun run() {
             try {
                 service?.currentState()?.let { onLinkState(it) }
+                val summaries = service?.sessionSummaries() ?: emptyList()
+                // 焦点那一路变了，或者路数变了 → 重新分配 Surface
+                val focusId = summaries.firstOrNull { it.focused }?.id ?: 0
+                val signature = summaries.size.toString() + ":" + focusId + ":" +
+                        summaries.joinToString(",") { "${it.id}:${it.width}x${it.height}" }
+                if (signature != lastLinkSignature) {
+                    lastLinkSignature = signature
+                    applyDisplayMode()
+                } else {
+                    refreshGridCells()
+                    applyGridCellLayout()
+                }
+                if (drawerOpen) refreshDrawerCurrent()
             } catch (e: Exception) {
                 Log.w(TAG, "刷新状态失败", e)
             }
@@ -870,8 +951,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             val local = binder as? ScreenLinkService.LocalBinder ?: return
             service = local.service
             service?.setListener(this@MainActivity)
+            // 服务连上了 → 现在才能把"格子 → Surface"的查询方式告诉它
+            registerGridSurfaceProvider()
             // 服务可能晚于 Surface 创建，这里补一次绑定
-            videoView.holder.surface?.let { service?.attachSurface(it) }
+            applyDisplayMode()
 
             // 连接方式以**服务**为准（它决定 bind 在哪），
             // 把开关同步成服务的真实状态 —— 否则界面会和实际不一致。
@@ -1097,6 +1180,476 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         functionKeyBar = bar
+    }
+
+    // ------------------------------------------------------------------
+    // 四宫格（多路同时显示）
+    // ------------------------------------------------------------------
+
+    /**
+     * 建四宫格的 4 个格子。
+     *
+     * ⚠️ 格子是**固定 4 个、位置不动**的：
+     *    SurfaceView 在 View 树里移动会重建 Surface（surfaceDestroyed → surfaceCreated），
+     *    画面会黑一下。所以连了几台就显示几格，其余隐藏 —— 格子本身始终在原地。
+     *
+     * 每个格子绑定一个"机位号"（1..4），跟服务里的会话序号一一对应。
+     */
+    private fun setupGrid() {
+        gridContainer = findViewById(R.id.gridContainer)
+
+        for (slot in 1..4) {
+            val cell = layoutInflater.inflate(R.layout.item_grid_cell, gridContainer, false)
+            val surface = cell.findViewById<android.view.SurfaceView>(R.id.cellSurface)
+            val label = cell.findViewById<TextView>(R.id.cellLabel)
+            val border = cell.findViewById<android.view.View>(R.id.cellFocusBorder)
+
+            val lp = android.widget.GridLayout.LayoutParams()
+            lp.width = 0
+            lp.height = 0
+            // GridLayout 里用 weight 平分空间（每格 50%）
+            lp.columnSpec = android.widget.GridLayout.spec(
+                (slot - 1) % 2, 1, 1f)
+            lp.rowSpec = android.widget.GridLayout.spec(
+                (slot - 1) / 2, 1, 1f)
+            cell.layoutParams = lp
+            gridContainer.addView(cell)
+
+            val gc = GridCell(cell, surface, label, border)
+            gridCells.add(gc)
+
+            // Surface 创建/销毁时重新分配一次。
+            //
+            // ⚠️ 这里**不能**直接 attachSurface(surface, slot) ——
+            //    格子序号和会话序号是两回事（会话序号是动态分配的，
+            //    断了会复用空闲编号）。真正的对应关系由
+            //    [applyDisplayMode] 通过 [bindGridSurfaces] 统一处理。
+            surface.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                    Log.i(TAG, "格子 $slot 的 Surface 已创建")
+                    applyDisplayMode()
+                }
+
+                override fun surfaceChanged(
+                    holder: android.view.SurfaceHolder,
+                    format: Int,
+                    width: Int,
+                    height: Int,
+                ) {
+                    applyDisplayMode()
+                }
+
+                override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                    Log.i(TAG, "格子 $slot 的 Surface 已销毁")
+                    service?.detachSurface(holder.surface)
+                }
+            })
+
+            // 格子里的触摸 → 回传给**这一路**（四宫格里每台电脑各自独立）
+            surface.setOnTouchListener { v, event ->
+                val summaries = service?.sessionSummaries() ?: emptyList()
+                val s = summaries.getOrNull(slot - 1)
+                if (s == null) return@setOnTouchListener true
+                // 触摸落在这块画面上 → 焦点切到这一路（键盘/按键跟着走）
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    service?.focusSession(s.id)
+                    refreshGridCells()
+                }
+                handleCellTouch(slot - 1, s.id, v, event)
+                true
+            }
+        }
+    }
+
+    /**
+     * 四宫格某一路的触摸 → 归一化 → 回传给那一台电脑。
+     *
+     * @param cellIndex 格子序号（0..3）。
+     * @param sessionId 这一格对应哪一路。
+     *
+     * ⚠️ 坐标要按**这一格自己的**视频内容矩形算，不能用主画面的：
+     *    每格分辨率不同、格子大小也不同，混用会点错位置。
+     */
+    private fun handleCellTouch(
+        cellIndex: Int,
+        sessionId: Int,
+        view: android.view.View,
+        event: MotionEvent,
+    ) {
+        val kind = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> InputKind.DOWN
+            MotionEvent.ACTION_MOVE -> InputKind.MOVE
+            MotionEvent.ACTION_UP -> InputKind.UP
+            MotionEvent.ACTION_CANCEL -> InputKind.CANCEL
+            else -> -1
+        }
+        if (kind < 0) return
+        val pointer = if (event.actionMasked == MotionEvent.ACTION_MOVE) 0 else event.actionIndex
+        if (pointer >= event.pointerCount) return
+
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        val s = summaries.getOrNull(cellIndex) ?: return
+
+        // ⚠️ 全部在**格子自己的坐标系**里算（不换算到容器）：
+        //    换算到容器再拿格子的 contentRect 去比对 = 两个坐标系混用，
+        //    点出来永远是 null（触摸直接被丢掉）。
+        val cell = gridCells.getOrNull(cellIndex) ?: return
+        val vw = s.width
+        val vh = s.height
+        if (vw <= 0 || vh <= 0) return
+
+        val root = cell.root
+        // 视图坐标 → 格子坐标
+        val localX = event.getX(pointer) + view.left
+        val localY = event.getY(pointer) + view.top
+        val rect = VideoGeometry.contentRect(root.width, root.height, vw, vh, false)
+        val n = VideoGeometry.normalize(localX, localY, rect) ?: return
+        var pressure = event.getPressure(pointer)
+        if (pressure <= 0f) pressure = 1f
+        // 诊断日志：只在"按下"时记（连续滑动会刷爆日志）。
+        // 前 20 条全记，之后每 10 条记一条 —— 与主画面的"触摸链"日志同一套节流。
+        if (kind == InputKind.DOWN) {
+            _cellTouchCount++
+            if (_cellTouchCount <= 20 || _cellTouchCount % 10 == 0) {
+                Log.i(TAG, "格子触摸$cellIndex → 会话$sessionId: local=(${localX.toInt()},${localY.toInt()}) " +
+                        "rect=(${rect.left.toInt()},${rect.top.toInt()},${rect.width.toInt()},${rect.height.toInt()}) " +
+                        "video=${vw}x$vh -> norm=(${n.first},${n.second})")
+            }
+        }
+        service?.sendInputTo(sessionId, kind, n.first, n.second, pressure)
+    }
+
+    /** 已记录的格子触摸条数（用来给诊断日志节流）。 */
+    private var _cellTouchCount = 0
+
+    /**
+     * 告诉服务"第 index 个格子的 Surface 是哪个"。
+     *
+     * ⚠️ 必须在**服务连上之后**登记 —— `setupGrid()` 跑的时候 `service` 还是 null，
+     *    那时候登记等于没登记（服务拿不到格子地址 → 永远绑不上 Surface →
+     *    画面全黑）。这是 2026-12-11 实测踩到的坑。
+     */
+    private fun registerGridSurfaceProvider() {
+        service?.setGridSurfacesProvider { index ->
+            gridCells.getOrNull(index)?.surface?.holder?.surface
+                ?.takeIf { it.isValid }
+        }
+    }
+
+    /**
+     * 把每个格子的 SurfaceView 缩到该路的**视频内容矩形**（letterbox）。
+     *
+     * ⚠️ 不缩放的话，16:9 的画面会被硬拉到格子的宽高比（变形）。
+     *    主画面那边一直是这么做的（[applyVideoLayout]），格子这边要一样。
+     *
+     * ⚠️ 每路的分辨率可能不同（1920x1080 和 800x600 混着），
+     *    所以要**逐格**算，不能共用一个。
+     */
+    private fun applyGridCellLayout() {
+        if (!::gridContainer.isInitialized) return
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        for (i in gridCells.indices) {
+            val cell = gridCells[i]
+            val s = summaries.getOrNull(i)
+            val rootW = cell.root.width
+            val rootH = cell.root.height
+            if (rootW <= 0 || rootH <= 0) continue
+            val vw = s?.width ?: 0
+            val vh = s?.height ?: 0
+            if (vw <= 0 || vh <= 0) {
+                // 还没拿到分辨率 → 先铺满，等有了再 letterbox
+                val lp0 = cell.surface.layoutParams as? android.widget.FrameLayout.LayoutParams
+                if (lp0 != null && (lp0.width != rootW || lp0.height != rootH)) {
+                    lp0.width = rootW
+                    lp0.height = rootH
+                    lp0.gravity = Gravity.CENTER
+                    cell.surface.layoutParams = lp0
+                }
+                continue
+            }
+            val rect = VideoGeometry.contentRect(rootW, rootH, vw, vh, false)
+            val lp = cell.surface.layoutParams as? android.widget.FrameLayout.LayoutParams ?: continue
+            val w = Math.round(rect.width)
+            val h = Math.round(rect.height)
+            if (lp.width != w || lp.height != h) {
+                lp.width = w
+                lp.height = h
+                lp.gravity = Gravity.CENTER
+                cell.surface.layoutParams = lp
+            }
+        }
+    }
+
+    /**
+     * 决定用**单画面**还是**四宫格**显示，并重新分配 Surface。
+     *
+     * - 1 路连接 → 单画面（全屏 + 触摸回传，就是现在的行为）
+     * - 2~4 路连接 → 四宫格（每格一路）
+     *
+     * ⚠️ 切换时必须**重新绑定 Surface**：单画面模式用 [videoView]，
+     *    四宫格模式用格子里的 SurfaceView —— 同一个解码器只能输出到一个 Surface。
+     */
+    private fun applyDisplayMode() {
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        val wantGrid = summaries.size >= 2
+
+        if (wantGrid != gridMode) {
+            gridMode = wantGrid
+            Log.i(TAG, "显示模式切换为：${if (gridMode) "四宫格（${summaries.size} 路）" else "单画面"}")
+        }
+
+        gridContainer.visibility = if (gridMode) View.VISIBLE else View.GONE
+        videoView.visibility = if (gridMode) View.GONE else View.VISIBLE
+
+        // 多余的格子藏起来（并且把 Surface 摘掉，别让解码器往黑屏上画）
+        for (i in summaries.size until gridCells.size) {
+            gridCells[i].root.visibility = View.GONE
+        }
+        // 用到的格子显示出来
+        for (i in 0 until minOf(summaries.size, gridCells.size)) {
+            gridCells[i].root.visibility = View.VISIBLE
+        }
+
+        // 用「格子序号 → 会话序号」的对照表交给服务，由它去绑定 Surface。
+        // 只有一格时用大 Surface（videoView），多格时用格子里的。
+        val mapping = summaries.map { it.id }
+        service?.bindGridSurfaces(mapping, videoView.holder.surface)
+
+        refreshGridCells()
+        applyGridCellLayout()
+    }
+
+    /** 刷新四宫格每个格子的标题条 + 焦点框。 */
+    private fun refreshGridCells() {
+        if (!::gridContainer.isInitialized) return
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        for (i in gridCells.indices) {
+            val cell = gridCells[i]
+            val s = summaries.getOrNull(i)
+            if (s == null) {
+                cell.label.text = getString(R.string.grid_cell_idle, i + 1)
+                cell.focusBorder.visibility = View.GONE
+                continue
+            }
+            val name = s.title.ifEmpty { s.address.ifEmpty { "#${s.id}" } }
+            val res = if (s.width > 0) "${s.width}×${s.height}" else "-"
+            cell.label.text = "$name · $res · ${s.fps}fps"
+            cell.focusBorder.visibility = if (s.focused) View.VISIBLE else View.GONE
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 左侧滑出的「连接」抽屉
+    // ------------------------------------------------------------------
+
+    /** 搭好抽屉：顶栏按钮、遮罩、列表渲染。 */
+    private fun setupDrawer() {
+        drawerPanel = findViewById(R.id.drawerPanel)
+        drawerScrim = findViewById(R.id.drawerScrim)
+        drawerCurrentList = findViewById(R.id.drawerCurrentList)
+        drawerHistoryList = findViewById(R.id.drawerHistoryList)
+        drawerCurrentEmpty = findViewById(R.id.drawerCurrentEmpty)
+        drawerHistoryEmpty = findViewById(R.id.drawerHistoryEmpty)
+        etDrawerAddress = findViewById(R.id.etDrawerAddress)
+        tvDrawerStatus = findViewById(R.id.tvDrawerStatus)
+
+        // 初始状态：抽屉在屏幕外（左移一整个宽度）
+        drawerPanel.post {
+            drawerPanel.translationX = -drawerPanel.width.toFloat()
+        }
+
+        findViewById<Button>(R.id.btnDrawer).setOnClickListener { toggleDrawer() }
+        findViewById<Button>(R.id.btnCloseDrawer).setOnClickListener { closeDrawer() }
+        drawerScrim.setOnClickListener { closeDrawer() }
+
+        findViewById<Button>(R.id.btnDrawerConnect).setOnClickListener {
+            connectFromDrawer()
+        }
+        findViewById<Button>(R.id.btnDrawerClearHistory).setOnClickListener {
+            service?.clearHistory()
+            refreshDrawerHistory()
+        }
+    }
+
+    /** 开/关抽屉。 */
+    private fun toggleDrawer() {
+        if (drawerOpen) closeDrawer() else openDrawer()
+    }
+
+    /** 滑出抽屉。 */
+    private fun openDrawer() {
+        if (!::drawerPanel.isInitialized) return
+        drawerOpen = true
+        refreshDrawerCurrent()
+        refreshDrawerHistory()
+
+        drawerScrim.visibility = View.VISIBLE
+        drawerScrim.alpha = 0f
+        drawerScrim.animate().alpha(1f).setDuration(180).start()
+
+        // 从左边滑进来
+        drawerPanel.translationX = -drawerPanel.width.toFloat()
+        drawerPanel.visibility = View.VISIBLE
+        drawerPanel.animate()
+            .translationX(0f)
+            .setDuration(200)
+            .start()
+    }
+
+    /** 收回抽屉。 */
+    private fun closeDrawer() {
+        if (!::drawerPanel.isInitialized || !drawerOpen) return
+        drawerOpen = false
+        drawerPanel.animate()
+            .translationX(-drawerPanel.width.toFloat())
+            .setDuration(180)
+            .withEndAction { drawerPanel.visibility = View.GONE }
+            .start()
+        drawerScrim.animate().alpha(0f).setDuration(180)
+            .withEndAction { drawerScrim.visibility = View.GONE }
+            .start()
+    }
+
+    /** 渲染「当前连接」列表。 */
+    private fun refreshDrawerCurrent() {
+        if (!::drawerCurrentList.isInitialized) return
+        drawerCurrentList.removeAllViews()
+        val summaries = service?.sessionSummaries() ?: emptyList()
+        drawerCurrentEmpty.visibility = if (summaries.isEmpty()) View.VISIBLE else View.GONE
+
+        for (s in summaries) {
+            val name = s.title.ifEmpty { s.address.ifEmpty { "#${s.id}" } }
+            val detail = if (s.width > 0) "${s.width}×${s.height} · ${s.fps}fps" else "-"
+            val row = TextView(this).apply {
+                text = getString(R.string.drawer_item_current, name, detail)
+                setTextColor(0xFFE4E6EB.toInt())
+                textSize = 13f
+                setPadding(10, 12, 10, 12)
+                background = android.graphics.drawable.ColorDrawable(0x33FFFFFF)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    service?.focusSession(s.id)
+                    refreshDrawerCurrent()
+                    refreshGridCells()
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = 6
+            drawerCurrentList.addView(row, lp)
+        }
+    }
+
+    /** 渲染「连过的电脑」历史列表。 */
+    private fun refreshDrawerHistory() {
+        if (!::drawerHistoryList.isInitialized) return
+        drawerHistoryList.removeAllViews()
+        val list = service?.historyList() ?: emptyList()
+        drawerHistoryEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+
+        for (e in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(10, 10, 6, 10)
+                background = android.graphics.drawable.ColorDrawable(0x26FFFFFF)
+                isClickable = true
+                isFocusable = true
+            }
+            val name = TextView(this).apply {
+                text = e.display()
+                setTextColor(0xFFB8BEC9.toInt())
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            val whenTxt = TextView(this).apply {
+                text = formatRelativeTime(e.lastUsedAt)
+                setTextColor(0xFF7A7F8C.toInt())
+                textSize = 11f
+                setPadding(8, 0, 0, 0)
+            }
+            // 删除按钮
+            val del = TextView(this).apply {
+                text = "✕"
+                setTextColor(0xFF8A909E.toInt())
+                textSize = 15f
+                setPadding(14, 0, 8, 0)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    service?.removeHistory(e.host, e.port)
+                    refreshDrawerHistory()
+                }
+            }
+            row.addView(name)
+            row.addView(whenTxt)
+            row.addView(del)
+            row.setOnClickListener {
+                connectToHistory(e)
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = 6
+            drawerHistoryList.addView(row, lp)
+        }
+    }
+
+    /**
+     * 相对时间（"刚刚 / 5 分钟前 / 2 小时前 / 3 天前"）。
+     */
+    private fun formatRelativeTime(ts: Long): String {
+        val diff = System.currentTimeMillis() - ts
+        val min = diff / 60_000L
+        val hour = diff / 3_600_000L
+        val day = diff / 86_400_000L
+        return when {
+            min < 1 -> getString(R.string.drawer_history_just_now)
+            min < 60 -> getString(R.string.drawer_history_minutes, min.toInt())
+            hour < 24 -> getString(R.string.drawer_history_hours, hour.toInt())
+            else -> getString(R.string.drawer_history_days, day.toInt())
+        }
+    }
+
+    /** 点历史条目 → 立刻重连那台电脑。 */
+    private fun connectToHistory(e: com.screenlink.android.session.HistoryEntry) {
+        val addr = e.display()
+        val ok = service?.connectToWindows(addr) ?: false
+        if (!ok) {
+            showDrawerStatus(getString(R.string.drawer_connect_failed, addr))
+            return
+        }
+        showDrawerStatus(getString(R.string.drawer_connect_ok, addr))
+        closeDrawer()
+    }
+
+    /** 抽屉里的地址框 → 连接。 */
+    private fun connectFromDrawer() {
+        val addr = etDrawerAddress.text?.toString()?.trim() ?: ""
+        if (addr.isEmpty()) {
+            showDrawerStatus(getString(R.string.drawer_connect_failed, addr))
+            return
+        }
+        val ok = service?.connectToWindows(addr) ?: false
+        if (!ok) {
+            showDrawerStatus(getString(R.string.drawer_connect_failed, addr))
+            return
+        }
+        showDrawerStatus(getString(R.string.drawer_connect_ok, addr))
+        etDrawerAddress.setText("")
+    }
+
+    /** 在抽屉底部显示一条提示。 */
+    private fun showDrawerStatus(msg: String) {
+        if (!::tvDrawerStatus.isInitialized) return
+        tvDrawerStatus.text = msg
+        tvDrawerStatus.visibility = View.VISIBLE
     }
 
     /**
@@ -2398,6 +2951,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     /** 返回键的统一处理（onBackPressed 与预测式返回共用）。 */
     private fun handleBack() {
         when {
+            // 抽屉开着 → 先关抽屉（不然会直接退出 App）
+            drawerOpen -> {
+                closeDrawer()
+            }
             ::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE -> {
                 settingsPanel.visibility = View.GONE
             }

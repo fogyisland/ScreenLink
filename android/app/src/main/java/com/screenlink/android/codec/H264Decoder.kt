@@ -363,7 +363,7 @@ class H264Decoder(
                         val c = codec
                         if (c != null) {
                             try {
-                                if (cmd.surface != null) {
+                                if (cmd.surface != null && cmd.surface.isValid) {
                                     // 先丢弃输出缓冲，避免渲染到旧 Surface
                                     drainOutput(render = false)
                                     c.setOutputSurface(cmd.surface)
@@ -371,6 +371,11 @@ class H264Decoder(
                                     // Surface 已被销毁（旋转 / Activity 重建）：
                                     // 继续把 buffer 提交给已失效的 Surface 会让 MediaCodec 进入 ERROR 状态，
                                     // 因此直接释放解码器；CSD 会保留，拿到新 Surface 后自动重建。
+                                    //
+                                    // ⚠️ `isValid` 也要判：SurfaceView 被隐藏后
+                                    //    `holder.surface` 仍返回那个对象，但原生 Surface 已经释放，
+                                    //    `setOutputSurface` 会抛
+                                    //    "IllegalArgumentException: The surface has been released"。
                                     Log.i(TAG, "${tag}Surface 已失效，释放解码器，等待新的 Surface")
                                     releaseCodec()
                                 }

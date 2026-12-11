@@ -83,6 +83,58 @@ class FakeWindows:
         self.got_input = 0
         self.lock = threading.Lock()
         self.access_units = []
+        self.listener = None
+
+    # ---------------- 服务端模式（平板主动拨进来） ----------------
+
+    def run_server(self):
+        """监听端口，等平板**主动拨进来**。
+
+        这是"平板端接入"那条路：平板当客户端，Windows 当服务端。
+        用法：
+
+            python tools/fake-windows.py --listen --port 6101 ...
+            # 平板侧：adb reverse tcp:6101 tcp:6101，然后在抽屉里填 127.0.0.1:6101
+        """
+        self.access_units = split_annexb(load_h264(self.args.h264))
+        print(f'[fake] 码流: {len(self.access_units)} 个访问单元', flush=True)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.args.host, self.args.port))
+        srv.listen(1)
+        self.listener = srv
+        print(f'[fake] 监听 {self.args.host}:{self.args.port}（等平板拨进来）', flush=True)
+
+        srv.settimeout(30)
+        try:
+            conn, addr = srv.accept()
+        except socket.timeout:
+            print('[fake] 等待超时，没有人来连', flush=True)
+            return
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = conn
+        print(f'[fake] 平板已拨入: {addr}', flush=True)
+
+        # ⚠️ 协议是**平板先发 Ready、Windows 回 Hello**（两个方向都这样，
+        #    见 docs/PROTOCOL.md）。所以这里**不要**主动发 Ready ——
+        #    等着收平板的 Ready，收到后回 Hello 即可。
+        #    （handle() 里的 READY 分支已经做了这件事。）
+
+        t = threading.Thread(target=self.recv_loop, daemon=True)
+        t.start()
+        try:
+            while not self.done:
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            print(f'[fake] 结束：推了 {self.sent_frames} 帧，'
+                  f'收到 {self.got_stats} 条 Stats、{self.got_input} 个输入', flush=True)
 
     # ---------------- 发 ----------------
 
@@ -176,6 +228,17 @@ class FakeWindows:
             print(f'[fake] 收到 Ready: v{ver} 设备={name} 屏幕={sw}x{sh}', flush=True)
             # Windows 端收到 Ready 后就发 Hello
             threading.Timer(0.1, self.send_hello).start()
+        elif msg_type == HELLO:
+            # 平板主动拨进来时，它先发 Hello（不是 Ready）
+            ver = struct.unpack_from('<I', payload, 0)[0]
+            flags = struct.unpack_from('<I', payload, 4)[0]
+            print(f'[fake] 收到 Hello: v{ver} flags={flags}', flush=True)
+            self.send(HELLO_ACK, struct.pack('<I', PROTOCOL_VERSION))
+            self.send_stream_config()
+            self.send_session_list()
+            self.send_display_list()
+            self.send_status()
+            threading.Thread(target=self.stream_loop, daemon=True).start()
         elif msg_type == HELLO_ACK:
             print('[fake] 收到 HelloAck -> 开始推流', flush=True)
             self.send_stream_config()
@@ -328,12 +391,18 @@ def main() -> int:
     ap.add_argument('--bitrate', type=int, default=6_000_000)
     ap.add_argument('--display-index', type=int, default=0)
     ap.add_argument('--h264', default='test.h264', help='Annex-B 码流文件')
+    ap.add_argument('--listen', action='store_true',
+                    help='服务端模式：监听端口等平板主动拨进来（验证"平板端接入"）')
     ap.add_argument('--secure', action='store_true', help='上报"停在登录界面"')
     ap.add_argument('--input-unavailable', action='store_true', help='上报"无法注入输入"')
     ap.add_argument('--no-picture', action='store_true', help='上报"采集不到画面"')
     args = ap.parse_args()
 
-    FakeWindows(args).run()
+    fake = FakeWindows(args)
+    if args.listen:
+        fake.run_server()
+    else:
+        fake.run()
     return 0
 
 

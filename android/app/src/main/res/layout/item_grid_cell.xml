@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    四宫格里的**一个格子**。
+
+    结构：
+      cellRoot (FrameLayout)
+        ├── surfaceView   ← 视频（SurfaceView，独立图层）
+        └── cellLabel     ← 标题条（普通 View，浮在画面上方）
+        └── cellBorder    ← 焦点框（聚焦的那一路会亮起来）
+
+    ⚠️ 为什么标题条是**普通 View** 而不是画在视频里：
+    SurfaceView 是独立图层，普通 View 浮在它上面没问题；
+    但反过来（把普通 View 盖在 SurfaceView 之下）就会被视频遮住。
+
+    ⚠️ 这个布局是**动态创建**的（四宫格有几个格子就建几个），
+    不是写在 activity_main.xml 里的 —— 格子数取决于连了几台电脑。
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FF000000">
+
+    <SurfaceView
+        android:id="@+id/cellSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!--
+        标题条：显示"这是哪台电脑 + 分辨率 + fps"。
+
+        ⚠️ 放在**底部**而不是顶部：顶栏下面那条提示条（放大提示）
+        也在上面，两条挨着容易看混。
+    -->
+    <TextView
+        android:id="@+id/cellLabel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#B3000000"
+        android:paddingLeft="8dp"
+        android:paddingRight="8dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:singleLine="true"
+        android:ellipsize="end"
+        android:textColor="#FFB8BEC9"
+        android:textSize="11sp" />
+
+    <!-- 焦点框：聚焦的那一路会亮一条青边（告诉用户"触摸/按键发给它"） -->
+    <View
+        android:id="@+id/cellFocusBorder"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/cell_focus_border"
+        android:visibility="gone" />
+
+</FrameLayout>

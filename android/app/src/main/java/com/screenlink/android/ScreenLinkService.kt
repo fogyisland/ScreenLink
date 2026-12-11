@@ -17,6 +17,9 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.screenlink.android.codec.H264Decoder
+import com.screenlink.android.session.ConnectionHistory
+import com.screenlink.android.session.HistoryEntry
+import com.screenlink.android.session.SessionSummary
 import com.screenlink.android.session.TabletSession
 import com.screenlink.android.protocol.FrameReader
 import com.screenlink.android.protocol.MsgType
@@ -179,17 +182,32 @@ class ScreenLinkService : Service() {
     )
 
     /**
-     * **显示中的那一路**链路（界面正在看的那条）。
+     * **当前聚焦的那一路**（界面正在看/正在操作的那条链路）。
      *
      * M2 的语义：第一条连进来的链路占这个位置，界面只显示它；
-     * 之后再连进来的链路在 [links] 里**静默跑**（各自独立解码、独立状态），
-     * 四宫格界面是 M3 的事。
+     * 之后再连进来的链路在 [links] 里**静默跑**。
+     *
+     * M3（四宫格）起：界面同时显示**多路**，每一路有自己的 Surface。
+     * 但"触摸/按键发给谁""顶栏显示谁的分辨率"仍然需要有一个**焦点**，
+     * 就是这里指的这一路。
      */
     @Volatile
     private var session: LinkSession? = null
 
-    /** 所有活跃链路（含显示中的那一路）。读写都要持 [sessionLock]。 */
+    /** 所有活跃链路（含聚焦的那一路）。读写都要持 [sessionLock]。 */
     private val links = ArrayList<LinkSession>()
+
+    /**
+     * 每一路各自绑定的 Surface（四宫格：每个格子一个）。
+     *
+     * key = [TabletSession.id]。
+     *
+     * ⚠️ 为什么不能共用一块 Surface：多个解码器渲染到同一个 Surface
+     *    会互相覆盖（画面在两台电脑之间乱闪）。MediaCodec 也不能同时
+     *    输出到两个 Surface（`setOutputSurface` 只能有一个）。
+     *    所以**每路一块**，这是硬约束。
+     */
+    private val sessionSurfaces = HashMap<Int, Surface>()
 
     /**
      * 一条连接都没有时，界面读到的状态从这里来（全 0 / 空列表）。
@@ -534,29 +552,157 @@ class ScreenLinkService : Service() {
     fun currentState(): LinkState =
         lastState ?: LinkState(phase = currentPhase(), deviceName = deviceName)
 
-    /** Activity 的 Surface 创建后调用。 */
-    fun attachSurface(surface: Surface) {
-        uiSurface = surface
-        val shown = synchronized(sessionLock) { session }
-        if (shown != null) {
-            // 挂到"显示中"的那一路；其他路不拿 Surface（M2 只有一路显示）
-            attachDecoderSurface(shown)
+    /**
+     * Activity 的 Surface 创建后调用。
+     *
+     * @param sessionId 这一块 Surface 是给**哪一路**的。
+     *   0 = "还没定给谁" —— 界面随后会调 [applyDisplayMode] 重新分配。
+     *
+     * ⚠️ 四宫格（M3）起，界面有**多块** Surface（每个格子一块），
+     *    每块都要绑定到**自己那一路**的解码器上。
+     *    共用一块会让两台电脑的画面互相覆盖（乱闪）。
+     */
+    fun attachSurface(surface: Surface, sessionId: Int = 0) {
+        if (sessionId <= 0) {
+            // 还没分配到具体某路：先记着，等界面知道该给谁时再绑定
+            uiSurface = surface
+            return
+        }
+        synchronized(sessionLock) {
+            sessionSurfaces[sessionId] = surface
+        }
+        val ls = findLink(sessionId)
+        if (ls != null) {
+            ls.state.surface = surface
+            ls.state.displayed = true
+            ls.state.decoder?.setSurface(surface)
         }
     }
 
-    /** Activity 的 Surface 销毁后调用（等待新的 Surface）。 */
-    fun detachSurface(surface: Surface) {
-        if (uiSurface === surface) {
-            uiSurface = null
-            // 所有路都摘掉（Surface 已经销毁了，再渲染会进 MediaCodec ERROR 状态）
-            val snapshot = synchronized(sessionLock) { links.toList() }
-            for (ls in snapshot) {
-                ls.state.surface = null
-                ls.state.displayed = false
-                ls.state.decoder?.setSurface(null)
+    /**
+     * Activity 的 Surface 销毁后调用（等待新的 Surface）。
+     *
+     * ⚠️ 只摘**正在用这一块的那一路** —— 别的路还在正常显示，
+     *    一起摘掉会凭空黑屏（2026-12-11 实测踩过）。
+     */
+    fun detachSurface(surface: Surface, sessionId: Int = 0) {
+        // 找出到底是谁在用这块 Surface（Surface 重建后旧的那块会迟到，
+        // 所以不能只看"传进来的 sessionId 对不对"）
+        val owner: Int? = synchronized(sessionLock) {
+            val found = if (sessionId > 0 && sessionSurfaces[sessionId] === surface) {
+                sessionId
+            } else {
+                sessionSurfaces.entries.firstOrNull { it.value === surface }?.key
+            }
+            if (found != null) sessionSurfaces.remove(found)
+            found
+        }
+        if (uiSurface === surface) uiSurface = null
+        if (owner == null) return
+        val ls = findLink(owner)
+        if (ls != null) {
+            ls.state.surface = null
+            ls.state.displayed = false
+            // Surface 已经销毁了，再渲染会进 MediaCodec ERROR 状态 → 必须先摘掉
+            ls.state.decoder?.setSurface(null)
+        }
+    }
+
+    /** 按会话序号找链路（找不到返回 null）。 */
+    private fun findLink(sessionId: Int): LinkSession? =
+        synchronized(sessionLock) { links.firstOrNull { it.state.id == sessionId } }
+
+    /**
+     * 当前所有链路的快照（界面用它渲染四宫格）。
+     *
+     * ⚠️ 返回的是**副本**：里面的字段都是 [TabletSession] 上的可变状态，
+     *    直接把对象暴露给界面，界面一不小心就能改坏服务的状态。
+     */
+    fun sessionSummaries(): List<SessionSummary> {
+        val snapshot = synchronized(sessionLock) { links.toList() }
+        val focus = session
+        return snapshot.map { ls ->
+            val st = ls.state
+            SessionSummary(
+                id = st.id,
+                host = st.host,
+                port = st.port,
+                title = st.sourceTitle,
+                width = st.streamWidth,
+                height = st.streamHeight,
+                fps = st.fpsEstimate,
+                connected = ls.helloAckSent,
+                focused = focus === ls,
+            )
+        }
+    }
+
+    /**
+     * 把焦点切到某一路（触摸/按键/文件传输都发给它）。
+     *
+     * @return 是否切成功（那一路不存在就返回 false）。
+     */
+    fun focusSession(sessionId: Int): Boolean {
+        val ls = findLink(sessionId) ?: return false
+        session = ls
+        publishState(phase = currentPhase())
+        return true
+    }
+
+    /**
+     * 界面重新分配 Surface 时调用：**格子序号 → 会话序号**的映射。
+     *
+     * @param mapping 位置 i（第 i 个格子）对应哪个会话（[SessionSummary.id]）。
+     *
+     * ⚠️ 为什么要有这个"映射"：
+     *    服务里的会话序号是**动态分配**的（断了会复用空闲编号），
+     *    而界面上的格子是**固定 4 个**（位置不能动 —— 移动 SurfaceView
+     *    会重建 Surface，画面会黑一下）。
+     *    所以两边要有一张对照表。
+     *
+     * @param singleSurface 单画面模式下用的那块 Surface（可空）。
+     */
+    fun bindGridSurfaces(mapping: List<Int>, singleSurface: Surface?) {
+        synchronized(sessionLock) {
+            // 先把没被映射到的会话摘掉（别让解码器往看不见的 Surface 上画）
+            val used = mapping.toSet()
+            for (ls in links) {
+                if (!used.contains(ls.state.id)) {
+                    sessionSurfaces.remove(ls.state.id)
+                    ls.state.surface = null
+                    ls.state.displayed = false
+                    ls.state.decoder?.setSurface(null)
+                }
+            }
+        }
+        // 逐个绑定：格子序号 → 会话序号
+        mapping.forEachIndexed { index, sessionId ->
+            val surf = gridSurfaceOf(index) ?: return@forEachIndexed
+            bindSessionSurface(sessionId, surf)
+        }
+        // 单画面模式：焦点那一路用大 Surface
+        if (mapping.size <= 1) {
+            val focus = session
+            if (focus != null && singleSurface != null) {
+                bindSessionSurface(focus.state.id, singleSurface)
             }
         }
     }
+
+    /**
+     * 界面提供的第 index 个格子的 Surface（由 Activity 存好后问服务要）。
+     *
+     * 放在服务这边是为了让 [bindGridSurfaces] 能一次拿到全部。
+     */
+    @Volatile
+    private var gridSurfacesProvider: ((Int) -> Surface?)? = null
+
+    /** 登记"第 index 个格子的 Surface 是哪个"的查询方式。 */
+    fun setGridSurfacesProvider(provider: ((Int) -> Surface?)?) {
+        gridSurfacesProvider = provider
+    }
+
+    private fun gridSurfaceOf(index: Int): Surface? = gridSurfacesProvider?.invoke(index)
 
     /**
      * 发送键盘事件到 Windows（协议 0x1A KeyEvent）。
@@ -681,6 +827,20 @@ class ScreenLinkService : Service() {
      */
     fun sendInput(kind: Int, x: Float, y: Float, pressure: Float) {
         val s = session ?: return
+        sendInputTo(s.state.id, kind, x, y, pressure)
+    }
+
+    /**
+     * 把触摸事件发给**指定的那一路**（四宫格用）。
+     *
+     * ⚠️ 四宫格里每格是一台**不同的**电脑：在 A 那格点一下，
+     *    必须打到 A，不能打到"当前焦点那一路"。
+     *    否则用户看着 A 的画面、点下去却操控了 B —— 这种错位非常难察觉。
+     *
+     * @param sessionId 目标会话序号。
+     */
+    fun sendInputTo(sessionId: Int, kind: Int, x: Float, y: Float, pressure: Float) {
+        val s = findLink(sessionId) ?: return
         if (!s.helloAckSent) return  // 协议要求：必须在 HelloAck 之后才发送 Input
         if (!touchReturnEnabled) return // 用户已在平板端关闭触摸回传
         val payload = PayloadWriter(13)
@@ -1071,6 +1231,46 @@ class ScreenLinkService : Service() {
         return true
     }
 
+    // ------------------------------------------------------------------
+    // 连接历史（"连过的电脑"）
+    // ------------------------------------------------------------------
+
+    /**
+     * 「连过的电脑」历史。
+     *
+     * 只记**平板主动拨出去**的连接 —— 反方向（Windows 连进来）
+     * 我们不知道"下次该拨哪个端口"，记下来也没用。
+     */
+    private val history: ConnectionHistory by lazy { ConnectionHistory(this) }
+
+    /** 读出历史连接列表（最近用的在前）。 */
+    fun historyList(): List<HistoryEntry> = history.list()
+
+    /**
+     * 记一条历史（在**握手成功**时调用）。
+     *
+     * ⚠️ 一定要等握手成功再记 —— 连不上的地址记进去，
+     *    用户下次点了又连不上，反而以为程序坏了。
+     */
+    private fun rememberHistory(entry: HistoryEntry) {
+        try {
+            history.remember(entry)
+            Log.i(TAG, "已记入历史: ${entry.display()}")
+        } catch (e: Exception) {
+            Log.w(TAG, "记历史失败: ${e.message}")
+        }
+    }
+
+    /** 删掉一条历史（用户不想再看到这台机器）。 */
+    fun removeHistory(host: String, port: Int) {
+        history.remove(host, port)
+    }
+
+    /** 清空全部历史。 */
+    fun clearHistory() {
+        history.clear()
+    }
+
     /**
      * 断开**显示中的那一路**，并**暂停接受新连接**。
      *
@@ -1320,12 +1520,12 @@ class ScreenLinkService : Service() {
         //    顶上来的那一路就永远不会往界面推状态（画面在动但顶栏全是旧数字）。
         fun shown(): Boolean = session === s
 
-        // ⚠️ 解码器**跟着"显示"走**，不跟着连接走。
+        // ⚠️ 解码器**跟着"有没有 Surface"走**，不跟着连接走。
         //
-        // 静默链路（M2 里的第 2 路起）没有 Surface，建了也只会反复打
-        // 「尚未收到 Surface」并空转 —— 白白占一个 MediaCodec 实例。
-        // 等 M3 四宫格给它接上 Surface 时，[ensureDecoder] 会补建。
-        if (shown()) ensureDecoder(s)
+        // 没有 Surface 的链路建了解码器也渲染不出来，
+        // 只会反复打「尚未收到 Surface」并空转（实测每秒刷几百行日志）。
+        // 四宫格里每一格都有 Surface，所以每一路都会有自己的解码器。
+        ensureDecoder(s)
 
         if (shown()) {
             publishState(phase = LinkState.Phase.CONNECTED,
@@ -1370,6 +1570,17 @@ class ScreenLinkService : Service() {
                             PayloadWriter(4).u32(PROTOCOL_VERSION.toLong()).toByteArray()
                         )
                         s.helloAckSent = true
+                        // 握手成功 → 记进"连过的电脑"（只记平板主动拨出去的那种）
+                        if (st.port != 0) {
+                            rememberHistory(
+                                HistoryEntry(
+                                    host = st.host,
+                                    port = st.port,
+                                    lastUsedAt = System.currentTimeMillis(),
+                                    title = st.sourceTitle,
+                                )
+                            )
+                        }
                         // Windows 端在 Hello.flags bit0 中告知它当前的触摸回传状态，
                         // 平板端据此同步开关（以平板端为准，收到后仅在 Windows
                         // 开启而平板关闭时保持平板的设置）。
@@ -1408,12 +1619,13 @@ class ScreenLinkService : Service() {
                         // Annex-B 访问单元整包送入解码器
                         //
                         // ⚠️ 必须送**这一路自己的**解码器（`st.decoder`），
-                        //    不能走转发属性 `decoder` —— 那个指向"显示中的那一路"。
+                        //    不能走转发属性 `decoder` —— 那个指向"聚焦的那一路"。
                         //    两路画面送进同一个 MediaCodec 就是花屏 + SPS/PPS 互踩。
                         //
-                        // ⚠️ 解码器**按需补建**：静默链路一开始没有解码器（没有 Surface），
-                        //    如果它后来顶上来变成"显示中"，这里的 ensureDecoder 会把它建起来。
-                        if (st.decoder == null && shown()) ensureDecoder(s)
+                        // ⚠️ 这里**不能**在解码器缺失时反复重建：
+                        //    界面还没给这一路分配 Surface 时（或者刚被撤走），
+                        //    每帧都重建一次 = 日志刷屏 + 画面全黑。
+                        //    解码器由 [bindSessionSurface] 在拿到 Surface 时建。
                         st.decoder?.submitFrame(frame.payload)
                         streaming = true
                     }
@@ -1734,8 +1946,10 @@ class ScreenLinkService : Service() {
             // 加锁移除：手动连接线程可能刚好占上了新会话，不能把它误清掉
             val stillShown = synchronized(sessionLock) {
                 links.remove(s)
+                // 这一路占着的格子要释放出来（否则新来的连接会抢到同一个格子）
+                sessionSurfaces.remove(st.id)
                 if (session === s) {
-                    // 显示中的那一路断了 → 有别的路就顶上（界面不至于突然全黑）
+                    // 聚焦的那一路断了 → 有别的路就顶上（界面不至于突然全黑）
                     session = links.firstOrNull()
                     true
                 } else false
@@ -1745,7 +1959,7 @@ class ScreenLinkService : Service() {
             st.decoder?.stop()
             st.decoder = null
             if (stillShown) {
-                // 顶上来的那一路原来可能是静默的（没解码器），现在要显示 → 补建
+                // 顶上来的那一路要拿到 Surface 并开始解码
                 session?.let { ensureDecoder(it) }
                 publishState(phase = currentPhase(), message = waitingMessage())
             }
@@ -1755,50 +1969,82 @@ class ScreenLinkService : Service() {
     /**
      * 确保 [ls] 有一个可用的解码器（没有就建一个）。
      *
-     * ⚠️ 解码器**跟着"显示"走**，不跟着连接走：
-     *    静默链路（没有 Surface）建解码器只会反复打「尚未收到 Surface」并空转。
-     *    M3 四宫格给它们接上各自的 Surface 时，这里会补建。
+     * ⚠️ **没有 Surface 就不建解码器**。
+     *
+     * 原因（2026-12-11 实测踩到）：
+     * 建了没地方渲染的解码器 = 每收到一帧就白跑一次解码，
+     * 而且 `Cmd.SetConfig` 会因为"分辨率从 0 变成 1920"而反复
+     * "重建解码器" —— 日志里每秒刷几百条，画面全黑。
+     *
+     * 所以解码器的生命周期**跟着 Surface 走**：
+     * 界面把 Surface 绑过来（[bindSessionSurface]）时才建，
+     * Surface 被撤走时才停。
      */
     private fun ensureDecoder(ls: LinkSession) {
-        if (ls.state.decoder != null) {
+        val st = ls.state
+        if (st.decoder != null) {
             attachDecoderSurface(ls)
             return
         }
+        // 没有 Surface = 没有地方显示 → 不建解码器
+        val surf = synchronized(sessionLock) { sessionSurfaces[st.id] }
+        if (surf == null || !surf.isValid) return
         try {
-            val d = H264Decoder(DecoderListener(ls), tag = ls.state.tag)
-            ls.state.decoder = d
+            val d = H264Decoder(DecoderListener(ls), tag = st.tag)
+            st.decoder = d
             d.start()
             // 已经有声道参数了（重连/顶上来的情况），补一次配置
-            val st = ls.state
             if (st.streamWidth > 0 && st.streamHeight > 0) {
                 d.updateConfig(st.streamWidth, st.streamHeight, 30)
             }
-            attachDecoderSurface(ls)
+            st.surface = surf
+            st.displayed = true
+            d.setSurface(surf)
             Log.i(TAG, "已为链路${st.tag}创建解码器")
         } catch (e: Exception) {
-            Log.e(TAG, "创建解码器失败${ls.state.tag}", e)
+            Log.e(TAG, "创建解码器失败${st.tag}", e)
+            st.decoder = null
         }
     }
 
     /**
-     * 把界面那块 Surface 挂到 [ls] 的解码器上，并把其他路的 Surface 摘掉。
+     * 把 [ls] 自己那一块 Surface 挂到它的解码器上。
      *
-     * ⚠️ 同一时刻**只有显示中的那一路**持有 Surface —— 多个解码器渲染到同一个
-     *    Surface 会互相覆盖（画面在两台电脑之间乱闪）。
+     * ⚠️ 每路一块 Surface，互不干扰（四宫格的前提）。
+     *    没有 Surface 的那一路就摘掉（`setSurface(null)` 会释放解码器核心，
+     *    等有 Surface 了再重建 —— 反正没地方显示）。
      */
     private fun attachDecoderSurface(ls: LinkSession) {
-        val surf = uiSurface
-        synchronized(sessionLock) {
-            for (other in links) {
-                if (other !== ls) {
-                    other.state.surface = null
-                    other.state.displayed = false
-                    other.state.decoder?.setSurface(null)
-                }
-            }
+        val st = ls.state
+        val surf = synchronized(sessionLock) { sessionSurfaces[st.id] }
+        // ⚠️ Surface 已经失效（SurfaceView 被销毁）就别再挂上去了 ——
+        //    setOutputSurface 会抛 "The surface has been released"。
+        val usable = if (surf != null && surf.isValid) surf else null
+        st.surface = usable
+        st.displayed = usable != null
+        st.decoder?.setSurface(usable)
+    }
+
+    /**
+     * 把某一路绑定到一块 Surface 上（并按需建解码器）。
+     *
+     * 这是**唯一**该建解码器的地方 —— 界面每次重新分配 Surface 都走这里。
+     *
+     * ⚠️ 必须检查 [Surface.isValid]：SurfaceView 被隐藏/销毁后，
+     *    `holder.surface` 仍然返回那个对象，但原生 Surface 已经释放了。
+     *    拿它去 `setOutputSurface` 会抛
+     *    `IllegalArgumentException: The surface has been released`。
+     */
+    private fun bindSessionSurface(sessionId: Int, surf: Surface) {
+        if (!surf.isValid) {
+            Log.w(TAG, "忽略失效的 Surface（会话 $sessionId）")
+            return
         }
+        val ls = findLink(sessionId) ?: return
+        synchronized(sessionLock) { sessionSurfaces[sessionId] = surf }
         ls.state.surface = surf
-        ls.state.displayed = surf != null
+        ls.state.displayed = true
+        ensureDecoder(ls)
         ls.state.decoder?.setSurface(surf)
     }
 
@@ -2413,12 +2659,14 @@ class ScreenLinkService : Service() {
         private const val MULTICAST_LOCK_TAG = "screenlink-discovery"
 
         /**
-         * 同时最多连几台电脑（M2 默认 2，M3 界面做完再放开到 4）。
+         * 同时最多连几台电脑。
          *
-         * 为什么默认只开 2：WiFi 带宽是真瓶颈（每路 6 Mbps，4 路 24 Mbps 在
-         * 拥塞的 2.4G 上会抖），而 UI 上"连了几台"和"能看几台"是两件事。
-         * 先 2 路验证服务层，M3 四宫格做完再让用户调到 4。
+         * 4 = 四宫格的格数（1 台平板同时看 4 台 Windows）。
+         *
+         * ⚠️ WiFi 带宽是真瓶颈：每路 6 Mbps，4 路 24 Mbps 在拥塞的 2.4G 上会抖。
+         *    界面上的四宫格是"每格降码率"（M4 的 Thumbnail 选项）才能真正用起来；
+         *    现在是全速推，USB 模式没问题，WiFi 模式下 4 路可能卡。
          */
-        private const val maxLinks = 2
+        private const val maxLinks = 4
     }
 }

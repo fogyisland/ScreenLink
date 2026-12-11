@@ -52,6 +52,28 @@
                 android:clickable="true"
                 android:focusable="true">
 
+            <!--
+                连接抽屉按钮（☰）：从左边滑出「连接」面板。
+
+                里面是：当前连着的电脑 + 连过的电脑（历史）+ 手动加地址。
+
+                为什么放顶栏最左边：它是"导航"性质的入口，
+                跟右边的功能按钮（键盘/文件/设置）不是一类东西，
+                放最左边符合直觉（跟浏览器/邮件 App 一个习惯）。
+            -->
+            <Button
+                android:id="@+id/btnDrawer"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="6dp"
+                android:background="#333A3D44"
+                android:paddingLeft="12dp"
+                android:paddingRight="12dp"
+                android:text="☰"
+                android:textColor="#FFE4E6EB"
+                android:textSize="16sp"
+                android:contentDescription="@string/cd_drawer" />
+
             <TextView
                 android:id="@+id/txtStatus"
                 android:layout_width="0dp"
@@ -230,6 +252,28 @@
             android:layout_weight="1"
             android:background="#FF000000">
 
+            <!--
+                四宫格（多路同时显示）。
+
+                ⚠️ 与 [videoView] 的关系：两者**互斥**显示 ——
+                    1 路 → 单画面（videoView，全屏 + 触摸回传）
+                    2~4 路 → 四宫格（gridContainer，每个格子一路）
+                界面靠 [MainActivity.applyDisplayMode] 切换两者的可见性。
+
+                为什么不用同一个 SurfaceView 反复搬位置：
+                SurfaceView 在 View 树里移动会**重建 Surface**
+                （surfaceDestroyed → surfaceCreated），画面会黑一下。
+                所以格子是**固定 4 个**、位置不动，
+                连了几台就显示几格（其余隐藏）。
+            -->
+            <GridLayout
+                android:id="@+id/gridContainer"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:columnCount="2"
+                android:rowCount="2"
+                android:visibility="gone" />
+
             <SurfaceView
                 android:id="@+id/videoView"
                 android:layout_width="match_parent"
@@ -371,6 +415,33 @@
                 android:text="@string/detail_initial" />
         </LinearLayout>
     </LinearLayout>
+
+    <!-- ==================== 左侧滑出的「连接」抽屉 ==================== -->
+    <!--
+        点顶栏的 ☰ 按钮滑出。
+
+        两层结构：
+          drawerScrim —— 半透明遮罩（盖住画面，点它关抽屉）
+          drawerPanel —— 抽屉本体（从左边滑进来）
+
+        ⚠️ 抽屉**必须盖在画面之上**（否则滑出来会跑到画面底下看不见），
+            所以放在 rootView 这一层（跟设置浮层平级）。
+    -->
+    <View
+        android:id="@+id/drawerScrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#99000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
+
+    <include
+        android:id="@+id/drawerPanel"
+        layout="@layout/drawer_connections"
+        android:layout_width="340dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="start" />
 
     <!-- ==================== 设置浮层（760dp 两列宽版） ==================== -->
     <!--

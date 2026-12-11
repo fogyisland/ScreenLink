@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    左侧滑出的「连接」抽屉。
+
+    平板竖屏/横屏都用这一份，宽度固定 340dp：
+    平板横屏有 1219dp 宽，340dp 约占 28%，不挡画面。
+
+    内容分三块：
+      1. 当前连着的电脑（点一条 = 切到那一路）
+      2. 连过的电脑（历史，点一条 = 立刻重连）
+      3. 手动加一个地址
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/drawerRoot"
+    android:layout_width="340dp"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#FA22252C">
+
+    <!-- 标题行 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingLeft="16dp"
+        android:paddingRight="8dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="10dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/drawer_title"
+            android:textColor="#FFE4E6EB"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnCloseDrawer"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="#3A3D44"
+            android:paddingLeft="14dp"
+            android:paddingRight="14dp"
+            android:text="@string/action_close"
+            android:textColor="#FFE4E6EB"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#33FFFFFF" />
+
+    <!-- 内容区（可滚） -->
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:scrollbars="vertical">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingLeft="14dp"
+            android:paddingRight="14dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp">
+
+            <!-- 当前连接 -->
+            <TextView
+                style="@style/SettingsGroupTitle"
+                android:text="@string/drawer_section_current" />
+
+            <LinearLayout
+                android:id="@+id/drawerCurrentList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <!-- 空态提示 -->
+            <TextView
+                android:id="@+id/drawerCurrentEmpty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="10dp"
+                android:text="@string/drawer_no_current"
+                android:textColor="#FF7A7F8C"
+                android:textSize="12sp" />
+
+            <!-- 历史连接 -->
+            <TextView
+                style="@style/SettingsGroupTitle"
+                android:text="@string/drawer_section_history" />
+
+            <LinearLayout
+                android:id="@+id/drawerHistoryList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <TextView
+                android:id="@+id/drawerHistoryEmpty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="10dp"
+                android:text="@string/drawer_no_history"
+                android:textColor="#FF7A7F8C"
+                android:textSize="12sp" />
+
+            <!-- 手动添加 -->
+            <TextView
+                style="@style/SettingsGroupTitle"
+                android:text="@string/drawer_section_add" />
+
+            <EditText
+                android:id="@+id/etDrawerAddress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#3A3D44"
+                android:hint="@string/drawer_address_hint"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="8dp"
+                android:textColor="#FFE4E6EB"
+                android:textColorHint="#FF7A7F8C"
+                android:textSize="13sp"
+                android:importantForAutofill="no" />
+
+            <Button
+                android:id="@+id/btnDrawerConnect"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="8dp"
+                android:background="#3344AA88"
+                android:text="@string/action_connect"
+                android:textColor="#FFE4E6EB"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/tvDrawerStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:textColor="#FF8A909E"
+                android:textSize="11sp"
+                android:visibility="gone" />
+
+            <!-- 清空历史 -->
+            <Button
+                android:id="@+id/btnDrawerClearHistory"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="16dp"
+                android:background="#333A3D44"
+                android:text="@string/drawer_clear_history"
+                android:textColor="#FFB8BEC9"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

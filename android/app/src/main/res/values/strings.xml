@@ -268,4 +268,31 @@
     <string name="notif_text">正在等待 Windows 连接（USB 或同一 WiFi）</string>
     <string name="notif_action_exit">退出</string>
 
+    <!-- ================= 左侧滑出的「连接」抽屉 ================= -->
+    <string name="cd_drawer">连接列表</string>
+    <string name="drawer_title">连接</string>
+    <string name="drawer_section_current">当前连接</string>
+    <string name="drawer_section_history">连过的电脑</string>
+    <string name="drawer_section_add">添加电脑</string>
+    <string name="drawer_no_current">还没有连上电脑。</string>
+    <string name="drawer_no_history">还没有连过的记录。连上一次就会记下来。</string>
+    <string name="drawer_address_hint">IP 或主机名（可带 :端口）</string>
+    <string name="drawer_clear_history">清空连接记录</string>
+    <string name="drawer_item_current">%1$s · %2$s</string>
+    <string name="drawer_item_history">%1$s</string>
+    <string name="drawer_history_meta">%1$s · 上次 %2$s</string>
+    <string name="drawer_history_just_now">刚刚</string>
+    <string name="drawer_history_minutes">%1$d 分钟前</string>
+    <string name="drawer_history_hours">%1$d 小时前</string>
+    <string name="drawer_history_days">%1$d 天前</string>
+    <string name="drawer_connect_failed">连不上 %1$s —— 确认 Windows 端在运行、IP 没填错</string>
+    <string name="drawer_connect_ok">正在连接 %1$s …</string>
+    <string name="drawer_max_reached">最多同时连 %1$d 台电脑</string>
+    <string name="drawer_focus_hint">当前操作：%1$s</string>
+
+    <!-- ================= 四宫格 ================= -->
+    <string name="grid_cell_label">%1$s</string>
+    <string name="grid_cell_idle">%1$d 号机位</string>
+
 </resources>
+

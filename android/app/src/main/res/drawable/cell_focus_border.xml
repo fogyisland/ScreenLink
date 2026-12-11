@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    焦点框：聚焦的那一路亮一条青边。
+
+    用 shape drawable 而不是边框 View —— 四条边要独立画
+    （一层 drawable 就能一次画完四条，不用嵌套 4 个 View）。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <stroke
+        android:width="2dp"
+        android:color="#FF7FE9FF" />
+    <solid android:color="@android:color/transparent" />
+</shape>
