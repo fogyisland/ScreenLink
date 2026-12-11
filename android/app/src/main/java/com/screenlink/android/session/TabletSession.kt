@@ -1,9 +1,10 @@
 package com.screenlink.android.session
 
+import android.view.Surface
 import com.screenlink.android.codec.H264Decoder
 import com.screenlink.android.protocol.DisplayEntry
 import com.screenlink.android.protocol.SessionEntry
-import android.view.Surface
+import java.io.FileOutputStream
 
 /**
  * **一条**到 Windows 的链路。
@@ -14,8 +15,7 @@ import android.view.Surface
  * [com.screenlink.android.ScreenLinkService] 上 —— 那个类同时扮演"服务生命周期"
  * 和"一条连接的状态"两个角色，所以**天生只能有一条链路**。
  *
- * 这个类把"一条连接"的那部分状态抽出来。M1 阶段 `sessions` 里仍然只有 1 个，
- * 行为与拆分前完全一致（纯重构）；M2 之后才会真的装下多个。
+ * 这个类把"一条连接"的所有权抽出来：一条 TCP 连接 = 一个 `TabletSession`。
  *
  * ⚠️ 这里**不要**引用 `ScreenLinkService` —— 它是内嵌类的宿主，互相引用会绕成环。
  *    这个类保持纯粹的"状态容器"，才好在单测里造出来。
@@ -24,35 +24,67 @@ class TabletSession(
     /** 会话序号（1..4），只用于界面显示和日志。 */
     val id: Int,
 
-    /** 这条链路连的是哪台 Windows（显示用）。空 = 还在等/由 Windows 连进来。 */
+    /** 这条链路连的是哪台 Windows（显示用）。空 = 由 Windows 连进来（未知）。 */
     val host: String = "",
 
     /** 目标端口（跨网段时可能不是 5000）。 */
     val port: Int = 0,
 ) {
+    /** 日志里用的标签，如 `[#2 192.168.31.193]`。 */
+    val tag: String
+        get() = if (host.isEmpty()) "[#$id]" else "[#$id $host]"
+
     // ---------------- 解码 / 渲染 ----------------
 
     /**
-     * 这一路的解码器。
+     * 这一路的解码器（连接建立时由服务创建并赋值）。
      *
-     * `lateinit` 而不是构造参数：解码器的 Listener 要回调到服务里更新状态，
-     * 在 `TabletSession` 内部 new 会把两者绑死。M1 仍由服务的 `rebuildDecoder()`
-     * 赋值（重连时整块换掉）。
+     * 可空而不是 `lateinit`：界面在**没有连接**时也会读状态（拼通知、发初始状态），
+     * 那时 [com.screenlink.android.ScreenLinkService] 用的是一条全 0 的占位
+     * `TabletSession`，里面没有解码器。用可空 + `?.` 比在十几处调用点各判一次
+     * "有没有连接"更不容易漏。
+     *
+     * ⚠️ 解码器**每路一个**：4 路共用一个是行不通的（MediaCodec 非线程安全，
+     *    而且一路的 SPS/PPS 会把另一路的冲掉 → 画面互串/花屏）。
+     *    实测平板硬解并发上限 16，够用。
      */
-    lateinit var decoder: H264Decoder
+    @Volatile var decoder: H264Decoder? = null
 
-    /** 这路当前的渲染目标。 */
+    /** 这路当前的渲染目标（只有界面正在显示的那一路才有）。 */
     @Volatile var surface: Surface? = null
 
-    // ---------------- 文件传输 ----------------
+    /** 是否正在界面上显示（M2 只有第一路显示，其余静默跑）。 */
+    @Volatile var displayed: Boolean = false
+
+    // ---------------- 文件传输（协议 FileBegin / FileChunk / FileEnd / FileAck） ----------------
 
     /**
      * 这一路是否有文件传输在进行（接收方等数据 / 发起方等确认）。
      *
-     * ⚠️ 协议没有传输 id，两个方向交叉时 Chunk 会串台 → **每路独立**一个标志，
-     *    而不是全局一个（多实例下全局会变成"连 A 时不能给 B 发文件"）。
+     * ⚠️ 协议**没有传输 id**，两个方向交叉时 Chunk 会串台 →
+     *    必须**每路独立**一个标志 + 一套接收缓冲，而不是全局一套。
+     *    全局的话：连 A 时不能给 B 发文件；更糟的是两路同时收文件会把
+     *    彼此的 Chunk 写进同一个 .part（两个坏文件，双方还以为成功）。
      */
     @Volatile var fileTransferActive: Boolean = false
+
+    /** 正在接收的文件名 / 声明的总大小。 */
+    @Volatile var receivingFileName: String? = null
+    @Volatile var receivingFileSize: Long = 0
+    @Volatile var receivingFileBytes: Long = 0
+    @Volatile var receivingFilePath: String? = null
+
+    /** 正在接收的这轮传输的 reqId（PC 端请求下载时非空，用于回 FileAck 配对）。 */
+    @Volatile var receivingReqId: String = ""
+
+    /** 保护上面这几个接收字段 + 输出流。 */
+    val fileTransferLock = Any()
+
+    /** 接收中的临时文件输出流（`.recv-*.part`）。 */
+    var receivingFileOutput: FileOutputStream? = null
+
+    /** 平板 -> PC 方向：正在发送的待确认文件名（收到对端 FileAck 后清零）。 */
+    @Volatile var pendingSentFileName: String? = null
 
     // ---------------- 流参数（来自 StreamConfig） ----------------
 
@@ -128,5 +160,25 @@ class TabletSession(
         secureDesktopState = false
         cadEvent = 0
         cadFailedState = false
+    }
+
+    /**
+     * 链路断开时清理这条链路的残留（尤其是进行中的文件传输）。
+     *
+     * 传到一半断线时那个 `.part` 是残文件 —— 必须删掉，否则它会一直占着
+     * 接收目录，而列表逻辑又主动隐藏 `.recv-*.part`（用户看不到也删不掉）。
+     */
+    fun clearTransferOnDisconnect() {
+        synchronized(fileTransferLock) {
+            try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+            receivingFilePath?.let { p -> try { java.io.File(p).delete() } catch (ignored: Exception) { } }
+            receivingFileOutput = null
+            receivingFileName = null
+            receivingFilePath = null
+            receivingFileBytes = 0
+            receivingReqId = ""
+        }
+        fileTransferActive = false
+        pendingSentFileName = null
     }
 }

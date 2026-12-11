@@ -101,4 +101,79 @@ class TabletSessionTest {
 
         assertTrue("reset 不该中断进行中的文件传输", s.fileTransferActive)
     }
+
+    // ------------------------------------------------------------------
+    // M2：多链路
+    // ------------------------------------------------------------------
+
+    @Test
+    fun eachSessionHasItsOwnState() {
+        // 两路各自的分辨率/标题/显示器列表互不影响 —— 这是多实例成立的底线。
+        // 早先这些都是服务级的字段，两台 Windows 一连上就互相覆盖。
+        val a = TabletSession(id = 1, host = "192.168.31.10", port = 5000)
+        val b = TabletSession(id = 2, host = "192.168.31.20", port = 5000)
+
+        a.streamWidth = 1920
+        a.streamHeight = 1080
+        a.sourceTitle = "书房主机"
+        a.videoBitrate = 6_000_000
+        a.selectedDisplayIndex = 0
+        a.secureDesktopState = true
+
+        b.streamWidth = 1280
+        b.streamHeight = 720
+        b.sourceTitle = "办公机"
+        b.videoBitrate = 3_000_000
+        b.selectedDisplayIndex = -1
+        b.inputUnavailable = true
+
+        assertEquals(1920, a.streamWidth)
+        assertEquals(1280, b.streamWidth)
+        assertEquals("书房主机", a.sourceTitle)
+        assertEquals("办公机", b.sourceTitle)
+        assertEquals(0, a.selectedDisplayIndex)
+        assertEquals(-1, b.selectedDisplayIndex)
+        assertTrue("A 的安全桌面不该污染 B", b.secureDesktopState.not())
+        assertTrue("B 的输入不可用不该污染 A", a.inputUnavailable.not())
+    }
+
+    @Test
+    fun fileTransferIsPerSession() {
+        // 协议没有传输 id，两路共用一个 fileTransferActive 会变成
+        // "给 A 发文件时 B 也发不了"，更糟的是两路同时收会把 Chunk 写进同一个 .part。
+        val a = TabletSession(id = 1)
+        val b = TabletSession(id = 2)
+
+        a.fileTransferActive = true
+
+        assertTrue(a.fileTransferActive)
+        assertFalse("一路在传文件不该挡住另一路", b.fileTransferActive)
+        assertTrue("接收缓冲也要各一份", a.fileTransferLock !== b.fileTransferLock)
+    }
+
+    @Test
+    fun clearTransferOnDisconnectResetsEverything() {
+        val s = TabletSession(id = 1)
+        s.fileTransferActive = true
+        s.pendingSentFileName = "a.bin"
+        s.receivingFileName = "b.bin"
+        s.receivingFileBytes = 123
+        s.receivingReqId = "req"
+
+        s.clearTransferOnDisconnect()
+
+        assertFalse("断线后必须复位传输标志，否则文件面板永远卡在「传输中」", s.fileTransferActive)
+        assertNull(s.pendingSentFileName)
+        assertNull(s.receivingFileName)
+        assertEquals(0L, s.receivingFileBytes)
+        assertEquals("", s.receivingReqId)
+    }
+
+    @Test
+    fun tagShowsIdAndHost() {
+        // 日志里要能一眼分辨是哪一路（有两台机器时，光看地址不够，
+        // 序号是界面和日志之间的锚点）
+        assertEquals("[#1]", TabletSession(id = 1).tag)
+        assertEquals("[#2 192.168.31.20]", TabletSession(id = 2, host = "192.168.31.20").tag)
+    }
 }

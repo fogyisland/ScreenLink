@@ -25,7 +25,11 @@ import java.util.concurrent.atomic.AtomicLong
  *    等待新的 SPS/PPS 到达后再创建（协议保证每个 IDR 前都带 SPS+PPS）。
  * 5. 输出通过 releaseOutputBuffer(index, true) 直接渲染到 Surface。
  */
-class H264Decoder(private val listener: Listener) {
+class H264Decoder(
+    private val listener: Listener,
+    /** 日志标签（哪一路），多实例时用来分辨 [#1] / [#2]。 */
+    private val tag: String = "",
+) {
 
     interface Listener {
         /** 解码器创建成功（已拿到 SPS/PPS 与尺寸） */
@@ -149,6 +153,34 @@ class H264Decoder(private val listener: Listener) {
     /** 解码线程卡死时回调（一次）。 */
     @Volatile private var stallReported = false
 
+    // ------------------------------------------------------------------
+    // 解码器"猝死"的处理
+    // ------------------------------------------------------------------
+
+    /**
+     * 连续失败次数。
+     *
+     * MediaCodec 会因为**码流本身不被支持**（比如 High 4:4:4）或驱动内部错误
+     * 直接进 ERROR → Released 状态：`queueInputBuffer` / `dequeueOutputBuffer`
+     * 从此全部抛 `IllegalStateException`。
+     *
+     * 这种时候 `codec` 字段还是非空的，但如果只管往里喂帧，
+     * 就变成"永久黑屏 + 每秒几百条异常日志"——用户看到的是画面再也不出来。
+     * 所以一旦发现异常就当作"解码器已死"，重建它。
+     */
+    private var consecutiveFailures = 0
+
+    /**
+     * 下次允许创建解码器的最早时刻（nanos）。
+     *
+     * 码流真解不了的时候（4:4:4 / 10bit / 不支持的 profile），重建多少次都不会成功。
+     * 没有退避就是**每秒重建 30 次**（每帧一次），既刷屏又费电。
+     */
+    private var nextCreateAllowedNanos = 0L
+
+    /** 上一次成功创建解码器的时刻（用来判断"刚建好就挂了"）。 */
+    private var codecStartedNanos = 0L
+
     /**
      * 解码器卡死检测线程。
      *
@@ -255,7 +287,7 @@ class H264Decoder(private val listener: Listener) {
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (e: Exception) {
-            Log.e(TAG, "解码线程异常", e)
+            Log.e(TAG, "${tag}解码线程异常", e)
             listener.onDecoderError(e.message ?: e.toString())
         } finally {
             releaseCodec()
@@ -286,7 +318,7 @@ class H264Decoder(private val listener: Listener) {
         // 卡住超过阈值 → 重建解码器
         if (now - lastSubmitNanos < DECODER_STALL_MS * 1_000_000L) return
 
-        Log.w(TAG, "解码器 ${(now - lastOutputNanos) / 1_000_000}ms 没有输出，重建解码器")
+        Log.w(TAG, "${tag}解码器 ${(now - lastOutputNanos) / 1_000_000}ms 没有输出，重建解码器")
         lastOutputNanos = now
         lastSubmitNanos = now
         releaseCodec()
@@ -308,7 +340,7 @@ class H264Decoder(private val listener: Listener) {
                 val idleMs = (System.nanoTime() - lastLoopTickNanos) / 1_000_000L
                 if (idleMs > DECODER_STALL_MS && !stallReported) {
                     stallReported = true
-                    Log.e(TAG, "解码线程已 ${idleMs}ms 没有推进（可能被 releaseOutputBuffer 阻塞）")
+                    Log.e(TAG, "${tag}解码线程已 ${idleMs}ms 没有推进（可能被 releaseOutputBuffer 阻塞）")
                     listener.onDecoderStalled(idleMs)
                 } else if (idleMs <= DECODER_STALL_MS) {
                     stallReported = false
@@ -339,11 +371,11 @@ class H264Decoder(private val listener: Listener) {
                                     // Surface 已被销毁（旋转 / Activity 重建）：
                                     // 继续把 buffer 提交给已失效的 Surface 会让 MediaCodec 进入 ERROR 状态，
                                     // 因此直接释放解码器；CSD 会保留，拿到新 Surface 后自动重建。
-                                    Log.i(TAG, "Surface 已失效，释放解码器，等待新的 Surface")
+                                    Log.i(TAG, "${tag}Surface 已失效，释放解码器，等待新的 Surface")
                                     releaseCodec()
                                 }
                             } catch (e: Exception) {
-                                Log.e(TAG, "setOutputSurface 失败，重建解码器", e)
+                                Log.e(TAG, "${tag}setOutputSurface 失败，重建解码器", e)
                                 releaseCodec()
                             }
                         }
@@ -360,11 +392,27 @@ class H264Decoder(private val listener: Listener) {
                     cfgHeight = cmd.height
                     if (cmd.fps > 0) cfgFps = cmd.fps
                     if (sizeChanged) {
-                        Log.i(TAG, "分辨率变化: ${cmd.width}x${cmd.height}，重建解码器")
-                        // 旧的 SPS 描述的是旧分辨率，必须丢弃，等待新的 SPS/PPS
-                        csd0 = null
-                        csd1 = null
-                        releaseCodec()
+                        // ⚠️ 不能无条件重建。
+                        //
+                        // 时序上 `SetSurface` 通常**早于** `SetConfig` 到达：Surface 一到，
+                        // 解码器就按 SPS 里的尺寸（`cfgWidth` 还是 0 → 用 SPS 兜底）建好了。
+                        // 紧接着 SetConfig 发现"0 → 1920 变了"，就把刚建好的解码器释放掉。
+                        // 而读线程此时可能正在 `feed()` 同一个 MediaCodec → 满屏
+                        // `Invalid to call at Released state`，画面全黑。
+                        //
+                        // 所以只在"新尺寸与现有解码器真的不一致"时才重建。
+                        val c = codec
+                        if (c != null && cmd.width > 0 && cmd.height > 0 &&
+                            outWidth == cmd.width && outHeight == cmd.height
+                        ) {
+                            Log.i(TAG, "${tag}尺寸与现有解码器一致（${cmd.width}x${cmd.height}），保留解码器")
+                        } else {
+                            Log.i(TAG, "${tag}分辨率变化: ${cmd.width}x${cmd.height}，重建解码器")
+                            // 旧的 SPS 描述的是旧分辨率，必须丢弃，等待新的 SPS/PPS
+                            csd0 = null
+                            csd1 = null
+                            releaseCodec()
+                        }
                     }
                 }
 
@@ -374,7 +422,7 @@ class H264Decoder(private val listener: Listener) {
                 }
 
                 Cmd.Reset -> {
-                    Log.i(TAG, "重置解码器状态")
+                    Log.i(TAG, "${tag}重置解码器状态")
                     csd0 = null
                     csd1 = null
                     releaseCodec()
@@ -399,7 +447,7 @@ class H264Decoder(private val listener: Listener) {
         val nals = try {
             AnnexB.split(au)
         } catch (e: Exception) {
-            Log.w(TAG, "解析 Annex-B 失败", e)
+            Log.w(TAG, "${tag}解析 Annex-B 失败", e)
             return
         }
 
@@ -455,9 +503,12 @@ class H264Decoder(private val listener: Listener) {
         val p = csd1 ?: return
         val surf = surface
         if (surf == null) {
-            Log.d(TAG, "尚未收到 Surface，等待中")
+            Log.d(TAG, "${tag}尚未收到 Surface，等待中")
             return
         }
+        // 退避期内不重建（码流解不了时别每秒重建 30 次）
+        val now = System.nanoTime()
+        if (now < nextCreateAllowedNanos) return
 
         var w = cfgWidth
         var h = cfgHeight
@@ -466,7 +517,7 @@ class H264Decoder(private val listener: Listener) {
             val spsNal = AnnexB.split(s).firstOrNull { it.type == 7 }?.payload
             val dims = spsNal?.let { SpsParser.parseWidthHeight(it) }
             if (dims == null) {
-                Log.d(TAG, "尺寸未知，等待 StreamConfig")
+                Log.d(TAG, "${tag}尺寸未知，等待 StreamConfig")
                 return
             }
             w = dims[0]
@@ -476,7 +527,7 @@ class H264Decoder(private val listener: Listener) {
             val spsNal = AnnexB.split(s).firstOrNull { it.type == 7 }?.payload
             val dims = spsNal?.let { SpsParser.parseWidthHeight(it) }
             if (dims != null && (dims[0] != w || dims[1] != h)) {
-                Log.w(TAG, "SPS 尺寸 ${dims[0]}x${dims[1]} 与 StreamConfig ${w}x$h 不一致，以 StreamConfig 为准")
+                Log.w(TAG, "${tag}SPS 尺寸 ${dims[0]}x${dims[1]} 与 StreamConfig ${w}x$h 不一致，以 StreamConfig 为准")
             }
         }
 
@@ -497,16 +548,25 @@ class H264Decoder(private val listener: Listener) {
             activeCsd1 = p
             outWidth = w
             outHeight = h
-            Log.i(TAG, "解码器已启动: ${w}x$h @${cfgFps}fps (${decoderName})")
+            codecStartedNanos = System.nanoTime()
+            consecutiveFailures = 0
+            Log.i(TAG, "${tag}解码器已启动: ${w}x$h @${cfgFps}fps (${decoderName})")
             listener.onDecoderCreated(w, h)
         } catch (e: Exception) {
-            Log.e(TAG, "创建解码器失败", e)
+            Log.e(TAG, "${tag}创建解码器失败", e)
             listener.onDecoderCreateFailed(e.message ?: e.toString())
             try {
                 codec?.release()
             } catch (ignored: Exception) {
             }
             codec = null
+            // 连创建都失败（解码器不支持这个 profile / 分辨率）→ 同样要退避
+            consecutiveFailures++
+            nextCreateAllowedNanos =
+                System.nanoTime() + minOf(8_000L, 1_000L shl minOf(consecutiveFailures - 1, 3)) * 1_000_000L
+            val now2 = System.nanoTime()
+            lastSubmitNanos = now2
+            lastOutputNanos = now2
         }
     }
 
@@ -532,10 +592,10 @@ class H264Decoder(private val listener: Listener) {
             try {
                 val mc = MediaCodec.createByCodecName(name)
                 decoderName = name
-                Log.i(TAG, "选用解码器: $name")
+                Log.i(TAG, "${tag}选用解码器: $name")
                 return mc
             } catch (e: Exception) {
-                Log.w(TAG, "解码器 $name 创建失败: ${e.message}")
+                Log.w(TAG, "${tag}解码器 $name 创建失败: ${e.message}")
             }
         }
         decoderName = "默认(video/avc)"
@@ -553,7 +613,7 @@ class H264Decoder(private val listener: Listener) {
                 all += info.name
             }
         } catch (e: Exception) {
-            Log.w(TAG, "枚举解码器失败: ${e.message}")
+            Log.w(TAG, "${tag}枚举解码器失败: ${e.message}")
         }
         if (all.isEmpty()) return emptyList()
 
@@ -587,13 +647,16 @@ class H264Decoder(private val listener: Listener) {
         var index = -1
         var buffer: ByteBuffer? = null
         var attempt = 0
+        var dead: Exception? = null
         while (attempt < 10) {
             attempt++
             try {
                 index = c.dequeueInputBuffer(10_000)
             } catch (e: Exception) {
-                Log.e(TAG, "dequeueInputBuffer 失败", e)
-                return false
+                // MediaCodec 已死（ERROR / Released）—— 重试没有意义，直接丢弃重建
+                Log.e(TAG, "${tag}dequeueInputBuffer 失败", e)
+                dead = e
+                break
             }
             if (index >= 0) {
                 buffer = c.getInputBuffer(index)
@@ -602,14 +665,18 @@ class H264Decoder(private val listener: Listener) {
             // 没有空闲输入缓冲：先排空输出
             drainOutput(render = true)
         }
+        if (dead != null) {
+            markCodecDead("dequeueInputBuffer", dead)
+            return false
+        }
         if (index < 0 || buffer == null) {
-            Log.w(TAG, "没有可用的输入缓冲，丢弃该帧")
+            Log.w(TAG, "${tag}没有可用的输入缓冲，丢弃该帧")
             return false
         }
         try {
             buffer.clear()
             if (buffer.capacity() < accessUnit.size) {
-                Log.e(TAG, "输入缓冲过小: ${buffer.capacity()} < ${accessUnit.size}")
+                Log.e(TAG, "${tag}输入缓冲过小: ${buffer.capacity()} < ${accessUnit.size}")
                 return false
             }
             buffer.put(accessUnit)
@@ -625,7 +692,9 @@ class H264Decoder(private val listener: Listener) {
             }
             return true
         } catch (e: Exception) {
-            Log.e(TAG, "queueInputBuffer 失败", e)
+            // 典型：`CodecException`（组件内部报错，随后被系统置为 Released）
+            Log.e(TAG, "${tag}queueInputBuffer 失败", e)
+            markCodecDead("queueInputBuffer", e)
             return false
         }
     }
@@ -647,7 +716,7 @@ class H264Decoder(private val listener: Listener) {
                         val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
                         outWidth = w
                         outHeight = h
-                        Log.i(TAG, "输出格式变化: ${w}x$h")
+                        Log.i(TAG, "${tag}输出格式变化: ${w}x$h")
                         listener.onOutputFormatChanged(w, h)
                     }
 
@@ -692,7 +761,7 @@ class H264Decoder(private val listener: Listener) {
                             }
                             c.releaseOutputBuffer(index, render && surface != null && !tooOld)
                         } catch (e: Exception) {
-                            Log.w(TAG, "releaseOutputBuffer 失败", e)
+                            Log.w(TAG, "${tag}releaseOutputBuffer 失败", e)
                         }
                         val total = decodedFrames.incrementAndGet()
                         lastDecodeMs = ageMs
@@ -701,7 +770,16 @@ class H264Decoder(private val listener: Listener) {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "drainOutput 失败", e)
+            // `IllegalStateException: Invalid to call at Released state` 说明
+            // MediaCodec 已经死了（组件内部报错后被系统置为 Released）。
+            // 以前这里只记一条日志就继续用，结果每帧都抛一次、画面永久黑屏。
+            val dead = e is IllegalStateException ||
+                    e is android.media.MediaCodec.CodecException
+            if (dead) {
+                markCodecDead("drainOutput", e)
+            } else {
+                Log.e(TAG, "${tag}drainOutput 失败", e)
+            }
         }
     }
 
@@ -720,13 +798,49 @@ class H264Decoder(private val listener: Listener) {
         try {
             c.stop()
         } catch (e: Exception) {
-            Log.w(TAG, "stop 解码器失败", e)
+            Log.w(TAG, "${tag}stop 解码器失败", e)
         }
         try {
             c.release()
         } catch (e: Exception) {
-            Log.w(TAG, "release 解码器失败", e)
+            Log.w(TAG, "${tag}release 解码器失败", e)
         }
+    }
+
+    /**
+     * 解码器"猝死"后的处理：丢掉它，并按退避策略决定什么时候再建。
+     *
+     * 触发场景（实测）：码流是 High 4:4:4（`yuv444p`）时，
+     * 硬件解码器 `c2.qti.avc.decoder.low_latency` 直接回
+     * `Component returned error: 0xffffffff` → MediaCodec 自己进 ERROR → Released。
+     * 之后 `dequeueInputBuffer` / `queueInputBuffer` 全部抛
+     * `Invalid to call at Released state`。
+     *
+     * 以前遇到这种情况会**一直重试**：画面永久黑屏，日志每秒几百条。
+     * 现在至少做到两点：
+     *   1. 立刻丢掉这个已死的 codec（否则后面每一帧都要抛一次异常）；
+     *   2. 退避：刚建好就挂 → 下一次等 1s，再挂等 2s、4s…最多 8s。
+     *      避免"解不了的码流"把 CPU 和日志吃光。
+     */
+    private fun markCodecDead(reason: String, e: Exception?) {
+        if (codec == null) return
+        consecutiveFailures++
+        // 刚建好不到 2 秒就挂 = 码流/解码器本身不兼容，退避拉长
+        val livedMs = (System.nanoTime() - codecStartedNanos) / 1_000_000L
+        val backoffMs = when {
+            consecutiveFailures <= 1 -> 500L
+            livedMs > 5_000 -> 500L      // 活得够久，当偶发错误，快速重试
+            else -> minOf(8_000L, 1_000L shl minOf(consecutiveFailures - 1, 3))
+        }
+        nextCreateAllowedNanos = System.nanoTime() + backoffMs * 1_000_000L
+        Log.w(TAG, "${tag}解码器已失效（$reason），丢弃并退避 ${backoffMs}ms 后重建")
+        if (e != null) Log.w(TAG, "${tag}触发原因: ${e.message}")
+        releaseCodec()
+        listener.onDecoderError(reason)
+        // 卡死判据的时间戳也一起推平，否则 checkDecoderStall 立刻又会判"没输出"
+        val now = System.nanoTime()
+        lastSubmitNanos = now
+        lastOutputNanos = now
     }
 
     /** 当前实际输出尺寸 */

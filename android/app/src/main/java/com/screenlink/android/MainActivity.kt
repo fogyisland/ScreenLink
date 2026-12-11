@@ -2563,13 +2563,22 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val waiting = state.phase == LinkState.Phase.LISTENING ||
                 state.phase == LinkState.Phase.IDLE ||
                 state.phase == LinkState.Phase.CONNECTING
+        // ⚠️ 已经出过画面（有分辨率）时就不能再隐藏 videoView。
+        //
+        // 隐藏会让 Surface 被销毁 → 正在解码的那一路当场报
+        // `rendering to non-initialized(obsolete) surface` → 画面全黑。
+        // 服务端在多路连接时可能短暂上报 LISTENING（监听器重建），
+        // 这时把正在显示的画面藏掉是**明显错误的**：宁可留一条引导页被盖住的风险。
+        val hasPicture = videoWidth > 0 && videoHeight > 0
+        val hideVideo = waiting && !hasPicture
         val target = if (waiting) View.VISIBLE else View.GONE
         if (waitingHint.visibility != target) {
             waitingHint.visibility = target
             // 等待时隐藏 SurfaceView，否则它会盖住引导页（SurfaceView 层级最高）。
             // 隐藏会导致 Surface 销毁，surfaceDestroyed 里会 detachSurface；
             // 恢复可见时系统重建 Surface，surfaceCreated 里会重新 attachSurface。
-            videoView.visibility = if (waiting) View.INVISIBLE else View.VISIBLE
+            val vis = if (hideVideo) View.INVISIBLE else View.VISIBLE
+            if (videoView.visibility != vis) videoView.visibility = vis
         }
         connected = !waiting
     }

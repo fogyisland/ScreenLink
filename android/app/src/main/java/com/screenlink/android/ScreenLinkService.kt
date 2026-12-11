@@ -178,32 +178,52 @@ class ScreenLinkService : Service() {
         }.getOrNull()
     )
 
+    /**
+     * **显示中的那一路**链路（界面正在看的那条）。
+     *
+     * M2 的语义：第一条连进来的链路占这个位置，界面只显示它；
+     * 之后再连进来的链路在 [links] 里**静默跑**（各自独立解码、独立状态），
+     * 四宫格界面是 M3 的事。
+     */
     @Volatile
     private var session: LinkSession? = null
 
+    /** 所有活跃链路（含显示中的那一路）。读写都要持 [sessionLock]。 */
+    private val links = ArrayList<LinkSession>()
+
     /**
-     * 这条链路的状态容器（M1：始终只有一个）。
+     * 一条连接都没有时，界面读到的状态从这里来（全 0 / 空列表）。
      *
-     * ⚠️ 为什么用"服务里留同名转发属性"而不是把 148 处引用全改掉：
-     *    `ScreenLinkService` 有 2159 行、`session`/`decoder`/`streamWidth` 等
-     *    共 148 处引用。一次性改名极易改漏，而漏一处就是运行时才炸。
-     *    转发属性让**所有现有代码一行不动**，字段却已经搬进 `TabletSession` ——
-     *    M2 把这里换成 `sessions` 列表时，改动面就收敛到这些属性本身。
-     *
-     * 用 lazy 而不是 lateinit：`onCreate` 之前（比如 Application 里）
-     * 万一有代码读 `remoteAddress`，`lateinit` 会抛
-     * `UninitializedPropertyAccessException` 直接崩；lazy 则自动就绪。
+     * 为什么要这个占位：界面在 `onCreate` 之后、第一台 Windows 连进来之前
+     * 就会读 `streamWidth` / `fpsEstimate` / `decoder.lastDecodeMs`（拼通知、
+     * 发状态）。没有占位就得在每处判空，而漏一处就是空指针崩溃。
      */
-    private val link: TabletSession by lazy { TabletSession(id = 1) }
+    private val idleState = TabletSession(id = 0)
 
-    /** 兼容访问器：`decoder` 现在是 `link.decoder`。 */
-    private var decoder: H264Decoder
+    /**
+     * 显示中的那一路的状态容器（没有连接时 = [idleState]）。
+     *
+     * ⚠️ 下面那一堆 `streamWidth` / `fpsEstimate` / `secureDesktopState`… 都是
+     *    **转发到这里的**兼容访问器。M1 把字段搬进 `TabletSession` 时保留它们，
+     *    是为了不动 148 处引用；现在它们自动跟着"显示中的那一路"走 ——
+     *    M3 做四宫格时，界面按 session id 直接读各自的状态，这些访问器只剩
+     *    "当前显示那一路"这一种含义。
+     */
+    private val link: TabletSession
+        get() = session?.state ?: idleState
+
+    /** 兼容访问器：`decoder` 现在是 `link.decoder`（没有连接时为 null）。 */
+    private val decoder: H264Decoder?
         get() = link.decoder
-        set(v) { link.decoder = v }
 
-    private var currentSurface: Surface?
-        get() = link.surface
-        set(v) { link.surface = v }
+    /**
+     * 界面那一块 Surface（Activity 传进来的）。
+     *
+     * ⚠️ 必须和"某一路的 Surface"分开存：链路断开 / 切换显示的那一路时，
+     *    界面这块 Surface 还在，得能把它重新挂到新的那一路解码器上。
+     */
+    @Volatile
+    private var uiSurface: Surface? = null
 
     // ---------------- 状态 ----------------
     private var deviceName: String = "Android"
@@ -311,39 +331,14 @@ class ScreenLinkService : Service() {
         private set(v) { link.secureDesktopState = v }
 
     // ---------------- 文件传输（协议 FileBegin / FileChunk / FileEnd / FileAck） ----------------
-
-    /**
-     * 正在接收的文件（Windows -> 平板方向）。
-     * 收到 FileBegin 时创建写入目标，FileChunk 追加，FileEnd 收尾 + 回 FileAck。
-     */
-    @Volatile
-    private var receivingFileName: String? = null
-
-    @Volatile
-    private var receivingFileSize: Long = 0
-
-    @Volatile
-    private var receivingFileBytes: Long = 0
-
-    @Volatile
-    private var receivingFilePath: String? = null
-
-    /** 正在接收的这轮传输的 reqId（PC 端请求下载时非空，用于回 FileAck 配对）。 */
-    @Volatile
-    private var receivingReqId: String = ""
-
-    private val fileTransferLock = Any()
-
-    private var receivingFileOutput: FileOutputStream? = null
-
-    /** 平板 -> PC 方向：正在发送的待确认文件名（收到 Windows 的 FileAck 后清零）。 */
-    @Volatile
-    private var pendingSentFileName: String? = null
+    //
+    // ⚠️ 每一条链路的接收字段/临时文件/锁都在 [TabletSession] 里 ——
+    //    协议没有传输 id，两路共用一个 .part 会把彼此的 Chunk 写进同一个文件
+    //    （两个坏文件，双方还都以为成功）。这里只保留"显示中那一路"的转发访问器。
 
     /** 文件传输是否在进行（接收方等数据 / 发起方等确认）。 */
-    var fileTransferActive: Boolean
+    val fileTransferActive: Boolean
         get() = link.fileTransferActive
-        private set(v) { link.fileTransferActive = v }
 
     /**
      * 请求切换到某一个 Windows 会话。
@@ -418,8 +413,9 @@ class ScreenLinkService : Service() {
         }
         Log.i(TAG, "连接方式: ${if (networkMode) "网络（WiFi）" else "USB 线"}")
 
-        decoder = H264Decoder(DecoderListener())
-        decoder.start()
+        // ⚠️ 这里**不再预先创建全局解码器**：解码器是"一路一个"，
+        //    在 handleSession 里随连接建立（M2）。M1 之前这里是全局一个，
+        //    多实例下会变成两路画面喂进同一个 MediaCodec（花屏/互踩）。
         startServer()
 
         // 局域网自动发现只在网络模式下开；
@@ -460,12 +456,7 @@ class ScreenLinkService : Service() {
             serverSocket?.close()
         } catch (ignored: Exception) {
         }
-        session?.close()
-        try {
-            decoder.stop()
-        } catch (e: Exception) {
-            Log.w(TAG, "停止解码器异常", e)
-        }
+        closeAllLinks("服务销毁")
         super.onDestroy()
     }
 
@@ -488,7 +479,7 @@ class ScreenLinkService : Service() {
             serverSocket?.close()
         } catch (ignored: Exception) {
         }
-        session?.close()
+        closeAllLinks("退出程序")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -500,6 +491,27 @@ class ScreenLinkService : Service() {
             Log.w(TAG, "撤下前台通知失败", e)
         }
         stopSelf()
+    }
+
+    /** 关掉所有链路（解码器 / socket / 进行中的文件传输一并清掉）。 */
+    private fun closeAllLinks(reason: String) {
+        val snapshot = synchronized(sessionLock) {
+            val copy = links.toList()
+            links.clear()
+            session = null
+            copy
+        }
+        for (ls in snapshot) {
+            Log.i(TAG, "关闭链路${ls.state.tag}（$reason）")
+            ls.state.clearTransferOnDisconnect()
+            try {
+                ls.state.decoder?.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "停止解码器异常${ls.state.tag}", e)
+            }
+            ls.state.decoder = null
+            ls.close()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -524,15 +536,25 @@ class ScreenLinkService : Service() {
 
     /** Activity 的 Surface 创建后调用。 */
     fun attachSurface(surface: Surface) {
-        currentSurface = surface
-        decoder.setSurface(surface)
+        uiSurface = surface
+        val shown = synchronized(sessionLock) { session }
+        if (shown != null) {
+            // 挂到"显示中"的那一路；其他路不拿 Surface（M2 只有一路显示）
+            attachDecoderSurface(shown)
+        }
     }
 
     /** Activity 的 Surface 销毁后调用（等待新的 Surface）。 */
     fun detachSurface(surface: Surface) {
-        if (currentSurface === surface) {
-            currentSurface = null
-            decoder.setSurface(null)
+        if (uiSurface === surface) {
+            uiSurface = null
+            // 所有路都摘掉（Surface 已经销毁了，再渲染会进 MediaCodec ERROR 状态）
+            val snapshot = synchronized(sessionLock) { links.toList() }
+            for (ls in snapshot) {
+                ls.state.surface = null
+                ls.state.displayed = false
+                ls.state.decoder?.setSurface(null)
+            }
         }
     }
 
@@ -813,22 +835,26 @@ class ScreenLinkService : Service() {
         totalBytes: Long,
         reqId: String = ""
     ): Boolean {
-        // ⚠️ 同一时刻只允许一个文件传输。
+        val st = s.state
+        // ⚠️ 同一时刻每路只允许一个文件传输。
         //
-        // 协议没有"传输 id"，两个方向的传输一旦交叉，两边的 Chunk 会互相串到
-        // 对方的文件里 —— 结果就是两个坏文件，而且双方都以为成功了。
+        // 协议没有"传输 id"，两个方向的传输一旦**在同一路上**交叉，两边的 Chunk
+        // 会互相串到对方的文件里 —— 结果就是两个坏文件，而且双方都以为成功了。
         // 所以这里直接拒绝并发（用户可以等一下再发）。
-        synchronized(fileTransferLock) {
-            if (fileTransferActive) {
-                Log.w(TAG, "已有文件传输在进行中，拒绝并发发送: $name")
+        //
+        // ⚠️ 但判断必须**按路**：全局一个标志会变成"连 A 时不能给 B 发文件"，
+        //    而两路之间本来就各有各的 socket，根本不会串。
+        synchronized(st.fileTransferLock) {
+            if (st.fileTransferActive) {
+                Log.w(TAG, "已有文件传输在进行中${st.tag}，拒绝并发发送: $name")
                 try { input.close() } catch (ignored: Exception) { }
                 return false
             }
-            fileTransferActive = true
+            st.fileTransferActive = true
         }
         // 只有「用户自己点的发送」才在这里登记名字（收到 Ack 时界面要提示"已发送"）。
         // PC 端请求的下载不用提示，也不该顶掉用户正在发的那个名字。
-        if (reqId.isEmpty()) pendingSentFileName = name
+        if (reqId.isEmpty()) st.pendingSentFileName = name
         try {
             // totalBytes < 0 表示未知；协议里 0 = 未知（对端只按 FileEnd 收尾）
             s.sendFrameBlocking(
@@ -844,8 +870,8 @@ class ScreenLinkService : Service() {
                     if (n > 0) {
                         val chunk = if (n == buffer.size) buffer else buffer.copyOf(n)
                         if (!s.sendFrameBlocking(MsgType.FILE_CHUNK, chunk)) {
-                            Log.w(TAG, "发送队列长时间阻塞，放弃发送: $name")
-                            fileTransferActive = false
+                            Log.w(TAG, "发送队列长时间阻塞${st.tag}，放弃发送: $name")
+                            st.fileTransferActive = false
                             return false
                         }
                         sent += n
@@ -855,21 +881,21 @@ class ScreenLinkService : Service() {
             }
 
             s.sendFrameBlocking(MsgType.FILE_END, PayloadWriter(0).toByteArray())
-            Log.i(TAG, "已向 Windows 发送文件: $name（$sent 字节）")
+            Log.i(TAG, "已向 Windows 发送文件${st.tag}: $name（$sent 字节）")
 
             // 等 Windows 的 FileAck。对方一直不回（链路断了 / 旧版本不认这条消息）
             // 就别把 fileTransferActive 永远卡在 true —— 那样文件面板再也发不出东西。
             mainHandler.postDelayed({
-                if (reqId.isEmpty() && fileTransferActive && pendingSentFileName == name) {
-                    Log.w(TAG, "等 FileAck 超时，复位传输状态: $name")
-                    fileTransferActive = false
-                    pendingSentFileName = null
+                if (reqId.isEmpty() && st.fileTransferActive && st.pendingSentFileName == name) {
+                    Log.w(TAG, "等 FileAck 超时${st.tag}，复位传输状态: $name")
+                    st.fileTransferActive = false
+                    st.pendingSentFileName = null
                 }
             }, FILE_ACK_TIMEOUT_MS)
             return true
         } catch (e: Exception) {
-            Log.w(TAG, "发送文件失败: ${e.message}")
-            fileTransferActive = false
+            Log.w(TAG, "发送文件失败${st.tag}: ${e.message}")
+            st.fileTransferActive = false
             return false
         }
     }
@@ -945,17 +971,16 @@ class ScreenLinkService : Service() {
         // ⚠️ 只 close(serverSocket) 不够：accept() 早就返回了，
         //    线程正卡在 handleSession 里读码流，close 的是**监听 socket**，
         //    对已建立的连接没有任何影响。
-        //    所以必须把当前会话也掐掉 —— handleSession 返回后
+        //    所以必须把**所有**链路也掐掉 —— handleSession 返回后
         //    while 循环才会走到下一轮，按新模式重新 bind。
+        //    （USB 模式的监听只绑 127.0.0.1，切过去以后原来从 WiFi 连进来的
+        //     那几路其实已经不通了，留着只会让界面显示"已连接"却收不到帧。）
         rebindRequested = true
         try {
             serverSocket?.close()
         } catch (ignored: Exception) {
         }
-        try {
-            session?.close()
-        } catch (ignored: Exception) {
-        }
+        closeAllLinks("切换连接方式")
 
         // 自动发现只在网络模式下有意义（USB 模式下局域网里根本连不进来，
         // 开着只会白白耗电 —— MulticastLock 会让 WiFi 保持高功耗收广播）。
@@ -990,7 +1015,10 @@ class ScreenLinkService : Service() {
      * 所以这里提供反向通道：Windows 在同端口 listen，
      * 平板填 Windows 的 IP 后直接连过去。协议完全一样。
      *
-     * @return true = 已开始连接；false = 当前已有连接（先断开再连）
+     * 多实例（M2 起）：已经连着别的电脑时**不再拒绝**，直接再开一路
+     * （上限 [maxLinks]）。界面暂时只显示第一路，其余静默跑。
+     *
+     * @return true = 已开始连接；false = 已达连接上限 / 地址不合法
      */
     fun connectToWindows(host: String, port: Int = PORT): Boolean {
         val h = host.trim()
@@ -1004,7 +1032,19 @@ class ScreenLinkService : Service() {
         val portOnly = parsed.second
 
         synchronized(sessionLock) {
-            if (session != null) return false
+            if (links.size >= maxLinks) {
+                Log.w(TAG, "已达连接上限（$maxLinks 路），不再发起新连接: $hostOnly:$portOnly")
+                return false
+            }
+            // 同一个 host:port **已经手动连过**就别重复连。
+            //
+            // ⚠️ 只比"手动连接"的条目（`port != 0`）：由 Windows 主动连进来的那一路
+            //    `host` 是对端 IP，但 `port` 未知（记 0）—— 拿它做比较会导致
+            //    "对方连进来之后，用户再手动连它同一个端口"被误判成重复。
+            if (links.any { it.state.port != 0 && it.state.host == hostOnly && it.state.port == portOnly }) {
+                Log.i(TAG, "已经连着 $hostOnly:$portOnly，跳过")
+                return false
+            }
         }
 
         Log.i(TAG, "手动连接 Windows: $hostOnly:$portOnly")
@@ -1016,7 +1056,8 @@ class ScreenLinkService : Service() {
                 socket = Socket()
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(hostOnly, portOnly), CONNECT_TIMEOUT_MS)
-                handleSession(socket)
+                // 把目标地址/端口带进会话（日志和界面要用）
+                handleSession(socket, hostOnly, portOnly)
             } catch (e: Exception) {
                 Log.e(TAG, "手动连接失败: ${e.message}")
                 publishState(
@@ -1031,7 +1072,7 @@ class ScreenLinkService : Service() {
     }
 
     /**
-     * 断开当前连接，并**暂停接受新连接**。
+     * 断开**显示中的那一路**，并**暂停接受新连接**。
      *
      * 为什么要暂停：Windows 端发现连不上会自动重连（比 1~5 秒一次）。
      * 只关 socket 的话，一两秒后画面又回来了 —— 用户点「断开」等于没点。
@@ -1063,7 +1104,7 @@ class ScreenLinkService : Service() {
 
         // 立刻清掉显示用的来源地址，别让界面停在旧值上
         // （handleSession 的 finally 稍后才会跑到）
-        remoteAddress = ""
+        link.remoteAddress = ""
 
         publishState(phase = LinkState.Phase.IDLE, message = str(R.string.svc_paused))
         return s != null
@@ -1077,7 +1118,11 @@ class ScreenLinkService : Service() {
         //    startServer() 靠这个标志判断"要不要起线程"，先置了它就直接 return，
         //    结果监听根本没起来（2026-12-04 实测：点「恢复等待」后连不上）。
         startServer()
-        publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+        // 已经有链路时不报"等待连接"（会让界面把 videoView 隐藏 → Surface 销毁 → 画面黑）
+        val hasLinks = synchronized(sessionLock) { links.isNotEmpty() }
+        if (!hasLinks) {
+            publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+        }
     }
 
     /** 是否已暂停接受连接。 */
@@ -1138,10 +1183,32 @@ class ScreenLinkService : Service() {
                 serverSocket = server
                 rebindRequested = false
                 Log.i(TAG, "TCP 服务端已就绪: $bindHost:$PORT")
-                publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+                // ⚠️ 只有**没有任何链路**时才报告"等待连接"。
+                //
+                // 每 accept 一条新连接都会回到这里重新 bind，如果无条件发 LISTENING，
+                // 界面（MainActivity.applyWaitingHint）会认为"在等待连接" →
+                // 把 videoView 设成 INVISIBLE → **Surface 被销毁** →
+                // 正在解码的那一路当场报
+                // `rendering to non-initialized(obsolete) surface`，画面全黑。
+                // 实测：第二路连上的瞬间第一路的画面就没了。
+                val hasLinks = synchronized(sessionLock) { links.isNotEmpty() }
+                if (!hasLinks) {
+                    publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+                }
 
                 val socket = server.accept()
-                handleSession(socket)
+                // ⚠️ 必须**给每条连接起独立线程**，不能在这里直接 handleSession()。
+                //
+                // handleSession 里是阻塞读循环（一直跑到连接断开才返回）。内联调用的话
+                // accept 循环就被这一条连接占住了 → 第二台 Windows 连进来时，
+                // 它的三次握手由内核完成（所以对端看起来"连上了"），
+                // 但我们的 accept 永远不会返回、也永远不会读它的数据 ——
+                // 对端只能干等到超时。多实例（M2）全靠这一点才成立。
+                val conn = socket
+                Thread({ handleSession(conn) }, "screenlink-session").apply {
+                    isDaemon = true
+                    start()
+                }
             } catch (e: Throwable) {
                 // ⚠️ 必须是 **Throwable** 而不是 Exception！
                 //
@@ -1188,27 +1255,53 @@ class ScreenLinkService : Service() {
      * 处理一条 TCP 连接：发送 Ready -> 读协议帧 -> 分发。
      * 连接断开后回到 accept 状态，等待 Windows 重连。
      *
-     * ⚠️ 这个方法会被**两个线程**调用：accept 线程（Windows 主动连进来）
-     * 和手动连接线程（平板主动连出去）。所以会话占位必须加锁，
-     * 否则两条连接会互相覆盖 `session`，一条断开时把另一条也清掉。
+     * ⚠️ 这个方法会被**两个线程**调用：accept 线程（派生的连接线程，见 acceptLoop）
+     * 和手动连接线程（平板主动连出去）。所以占位必须加锁。
+     *
+     * 多实例（M2 起）：每条连接**各有一份 [TabletSession] 状态 + 自己的解码器**，
+     * 互不覆盖。界面只显示其中一路（[session]），其余静默跑 —— 四宫格是 M3。
      */
-    private fun handleSession(socket: Socket) {
-        val s = LinkSession(socket)
+    private fun handleSession(socket: Socket, host: String = "", port: Int = 0) {
+        val remote = try {
+            socket.remoteSocketAddress?.toString() ?: "-"
+        } catch (e: Exception) {
+            "-"
+        }
 
-        // 占位：已经有连接了就拒绝这一条（同一时间只投一路画面）
+        // 占位：最多 [maxLinks] 路，满了就明确拒绝（回 Bye 让对端知道是被拒，
+        // 不是网络故障 —— 否则 Windows 会当成断线一直重连）。
         val claimed = synchronized(sessionLock) {
-            if (session != null) {
-                false
-            } else {
-                session = s
-                true
+            if (links.size >= maxLinks) null else {
+                val st = TabletSession(
+                    id = nextSessionId(),
+                    host = host.ifEmpty {
+                        try {
+                            (socket.inetAddress?.hostAddress ?: "").removePrefix("/")
+                        } catch (e: Exception) { "" }
+                    },
+                    port = port
+                )
+                st.remoteAddress = remote
+                val ls = LinkSession(socket, st)
+                links.add(ls)
+                if (session == null) session = ls
+                ls
             }
         }
-        if (!claimed) {
-            Log.w(TAG, "已有活动连接，忽略新连接: ${socket.remoteSocketAddress}")
-            try { socket.close() } catch (ignored: Exception) {}
+        if (claimed == null) {
+            Log.w(TAG, "已达连接上限（$maxLinks 路），拒绝新连接: $remote")
+            try {
+                val s = LinkSession(socket, TabletSession(id = 0))
+                s.sendFrame(MsgType.BYE, ByteArray(0))
+                Thread.sleep(50)   // 给写线程一点时间把 Bye 发出去
+                s.close()
+            } catch (ignored: Exception) {
+            }
             return
         }
+
+        val s = claimed
+        val st = s.state
 
         try {
             socket.tcpNoDelay = true
@@ -1217,22 +1310,27 @@ class ScreenLinkService : Service() {
         } catch (ignored: Exception) {
         }
 
-        val remote = try {
-            socket.remoteSocketAddress?.toString() ?: "-"
-        } catch (e: Exception) {
-            "-"
+        val isShown = synchronized(sessionLock) { session === s }
+        Log.i(TAG, "Windows 端已连接${st.tag}: $remote（${links.size}/$maxLinks 路" +
+                (if (isShown) "，显示中）" else "，静默）"))
+
+        // ⚠️ "是不是显示中"要**每次都重新问**，不能把上面那个 isShown 当常量：
+        //    显示中的那一路断开时，另一路会**顶上来**（见 finally），
+        //    而它所在的读循环还在跑 —— 如果这里捕获的是旧值，
+        //    顶上来的那一路就永远不会往界面推状态（画面在动但顶栏全是旧数字）。
+        fun shown(): Boolean = session === s
+
+        // ⚠️ 解码器**跟着"显示"走**，不跟着连接走。
+        //
+        // 静默链路（M2 里的第 2 路起）没有 Surface，建了也只会反复打
+        // 「尚未收到 Surface」并空转 —— 白白占一个 MediaCodec 实例。
+        // 等 M3 四宫格给它接上 Surface 时，[ensureDecoder] 会补建。
+        if (shown()) ensureDecoder(s)
+
+        if (shown()) {
+            publishState(phase = LinkState.Phase.CONNECTED,
+                message = str(R.string.svc_connected_wait_hello))
         }
-        remoteAddress = remote
-        Log.i(TAG, "Windows 端已连接: $remote")
-
-        // ⚠️ 新连接要先清掉上一条链路的残留（尤其是 selectedDisplayIndex）。
-        //    它是**进程级**的，上一条链路选的 "主屏" 对这台新连进来的 Windows
-        //    未必存在 —— 残留值会让 requestDisplay(0) 被幂等判断吃掉，
-        //    用户勾了「主屏」却没反应（要再点一次别的屏才生效）。
-        //    之后由 Windows 端的 StreamConfig 纠偏（见 handleStreamConfig）。
-        link.resetForNewConnection()
-
-        publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_connected_wait_hello))
 
         // 服务端连接建立后主动发送 Ready
         s.sendReady(deviceName)
@@ -1265,7 +1363,7 @@ class ScreenLinkService : Service() {
                         val version = r.u32()
                         val flags = r.u32()
                         helloReceived = true
-                        Log.i(TAG, "收到 Hello: version=$version flags=$flags")
+                        Log.i(TAG, "收到 Hello${st.tag}: version=$version flags=$flags")
                         // 回 HelloAck（version = 1）
                         s.sendFrame(
                             MsgType.HELLO_ACK,
@@ -1285,27 +1383,38 @@ class ScreenLinkService : Service() {
                                     .toByteArray()
                             )
                         }
-                        publishState(phase = LinkState.Phase.CONNECTED, message = str(R.string.svc_handshake_done))
+                        if (shown()) {
+                            publishState(phase = LinkState.Phase.CONNECTED,
+                                message = str(R.string.svc_handshake_done))
+                        }
                     }
 
                     MsgType.STREAM_CONFIG -> {
-                        handleStreamConfig(frame.payload)
+                        handleStreamConfig(st, frame.payload, shown())
                         streaming = false
                     }
 
                     MsgType.VIDEO_PARAMS -> {
                         val r = PayloadReader(frame.payload)
-                        videoBitrate = r.u32().toInt()
+                        st.videoBitrate = r.u32().toInt()
                         val cfgFps = r.u32().toInt()
                         val gop = r.u32().toInt()
-                        videoGop = gop
-                        Log.i(TAG, "VideoParams: bitrate=$videoBitrate fps=$cfgFps gop=$gop")
-                        publishState(phase = currentPhase())
+                        st.videoGop = gop
+                        Log.i(TAG, "VideoParams${st.tag}: bitrate=${st.videoBitrate} fps=$cfgFps gop=$gop")
+                        if (shown()) publishState(phase = currentPhase())
                     }
 
                     MsgType.VIDEO_FRAME -> {
                         // Annex-B 访问单元整包送入解码器
-                        decoder.submitFrame(frame.payload)
+                        //
+                        // ⚠️ 必须送**这一路自己的**解码器（`st.decoder`），
+                        //    不能走转发属性 `decoder` —— 那个指向"显示中的那一路"。
+                        //    两路画面送进同一个 MediaCodec 就是花屏 + SPS/PPS 互踩。
+                        //
+                        // ⚠️ 解码器**按需补建**：静默链路一开始没有解码器（没有 Surface），
+                        //    如果它后来顶上来变成"显示中"，这里的 ensureDecoder 会把它建起来。
+                        if (st.decoder == null && shown()) ensureDecoder(s)
+                        st.decoder?.submitFrame(frame.payload)
                         streaming = true
                     }
 
@@ -1334,19 +1443,23 @@ class ScreenLinkService : Service() {
 
                     MsgType.SESSION_LIST -> {
                         val (current, list) = parseSessionList(frame.payload)
-                        Log.i(TAG, "收到会话列表: current=$current ${list.joinToString { it.display() }}")
-                        availableSessions = list
-                        currentSessionId = current
-                        mainHandler.post { listener?.onSessionsChanged(list) }
+                        Log.i(TAG, "收到会话列表${st.tag}: current=$current ${list.joinToString { it.display() }}")
+                        st.availableSessions = list
+                        st.currentSessionId = current
+                        if (shown()) {
+                            mainHandler.post { listener?.onSessionsChanged(list) }
+                        }
                     }
 
                     MsgType.DISPLAY_LIST -> {
                         // Windows 的显示器列表（主屏 / 副屏）——
                         // 平板端据此显示"投主屏还是副屏"的选择器
                         val list = parseDisplayList(frame.payload)
-                        Log.i(TAG, "收到显示器列表: ${list.joinToString { it.display() }}")
-                        availableDisplays = list
-                        mainHandler.post { listener?.onDisplaysChanged(list) }
+                        Log.i(TAG, "收到显示器列表${st.tag}: ${list.joinToString { it.display() }}")
+                        st.availableDisplays = list
+                        if (shown()) {
+                            mainHandler.post { listener?.onDisplaysChanged(list) }
+                        }
                     }
 
                     MsgType.STATUS -> {
@@ -1361,26 +1474,27 @@ class ScreenLinkService : Service() {
                         val cadFailed = (flags and MsgType.STATUS_CTRL_ALT_DEL_FAILED) != 0
                         val secure = (flags and MsgType.STATUS_SECURE_DESKTOP) != 0
 
-                        if (unavailable != inputUnavailable) {
-                            inputUnavailable = unavailable
-                            Log.i(TAG, "Windows 端状态: 触摸回传${if (unavailable) "不可用" else "可用"}")
+                        if (unavailable != st.inputUnavailable) {
+                            st.inputUnavailable = unavailable
+                            Log.i(TAG, "Windows 端状态${st.tag}: 触摸回传${if (unavailable) "不可用" else "可用"}")
                         }
-                        if (noPicture != noPictureState) {
-                            noPictureState = noPicture
-                            Log.i(TAG, "Windows 端状态: ${if (noPicture) "采集不到画面" else "采集正常"}")
-                            publishState(phase = currentPhase())
+                        if (noPicture != st.noPictureState) {
+                            st.noPictureState = noPicture
+                            Log.i(TAG, "Windows 端状态${st.tag}: ${if (noPicture) "采集不到画面" else "采集正常"}")
+                            if (shown()) publishState(phase = currentPhase())
                         }
                         if (cadSent || cadFailed) {
-                            Log.i(TAG, if (cadFailed) "Windows 端发送 Ctrl+Alt+Del 失败" else "Windows 端已发送 Ctrl+Alt+Del")
-                            cadEvent = System.currentTimeMillis()
-                            cadFailedState = cadFailed
-                            publishState(phase = currentPhase())
+                            Log.i(TAG, "Windows 端${st.tag} " +
+                                    if (cadFailed) "发送 Ctrl+Alt+Del 失败" else "已发送 Ctrl+Alt+Del")
+                            st.cadEvent = System.currentTimeMillis()
+                            st.cadFailedState = cadFailed
+                            if (shown()) publishState(phase = currentPhase())
                         }
-                        if (secure != secureDesktopState) {
-                            secureDesktopState = secure
-                            Log.i(TAG, "Windows 端状态: " +
+                        if (secure != st.secureDesktopState) {
+                            st.secureDesktopState = secure
+                            Log.i(TAG, "Windows 端状态${st.tag}: " +
                                     if (secure) "停在登录界面（安全桌面，输入注入会被系统拒绝）" else "正常桌面")
-                            publishState(phase = currentPhase())
+                            if (shown()) publishState(phase = currentPhase())
                         }
                     }
 
@@ -1389,13 +1503,16 @@ class ScreenLinkService : Service() {
                         //
                         // ⚠️ 不直接写最终文件名：中途断线会在接收目录里留下半截文件，
                         //    用户看到的是一个打不开的坏文件。收完再 rename，原子且干净。
+                        //
+                        // ⚠️ 每路一套接收状态（在 [st] 里）—— 两路共用一个 .part 的话，
+                        //    两台 Windows 同时发文件时 Chunk 会写进同一个文件。
                         val begin = parseFileBegin(frame.payload)
                         val fileName = begin?.name ?: ""
                         val totalSize = begin?.totalSize ?: 0L
                         val reqId = begin?.reqId ?: ""
-                        synchronized(fileTransferLock) {
+                        synchronized(st.fileTransferLock) {
                             // 上一条没收完的（异常断开）先关掉
-                            try { receivingFileOutput?.close() } catch (ignored: Exception) { }
+                            try { st.receivingFileOutput?.close() } catch (ignored: Exception) { }
                             // ⚠️ **还要把上一轮的 .part 删掉**。
                             //
                             // 以前只 close 了流、没删文件，`receivingFilePath` 随后
@@ -1408,26 +1525,26 @@ class ScreenLinkService : Service() {
                             //  · 磁盘垃圾：这些 .recv-*.part 被列表逻辑**主动隐藏**
                             //    （FileBrowser / MainActivity 都过滤了它们），
                             //    用户在 App 里看不到也删不掉 → 反复触发即可无感占满存储。
-                            receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
+                            st.receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
 
-                            receivingFileName = fileName
-                            receivingFileSize = totalSize
-                            receivingFileBytes = 0
-                            receivingReqId = reqId
+                            st.receivingFileName = fileName
+                            st.receivingFileSize = totalSize
+                            st.receivingFileBytes = 0
+                            st.receivingReqId = reqId
                             val dir = getExternalFilesDir(null)
                             if (dir == null) {
                                 Log.w(TAG, "没有可用接收目录，拒绝接收文件")
-                                receivingFileOutput = null
-                                receivingFilePath = null
+                                st.receivingFileOutput = null
+                                st.receivingFilePath = null
                             } else {
                                 val part = File(dir, ".recv-${System.nanoTime()}.part")
                                 val out = FileOutputStream(part)
-                                receivingFileOutput = out
-                                receivingFilePath = part.absolutePath
+                                st.receivingFileOutput = out
+                                st.receivingFilePath = part.absolutePath
                             }
                         }
-                        Log.i(TAG, "收到文件传输: $fileName（${totalSize} 字节）")
-                        fileTransferActive = true
+                        Log.i(TAG, "收到文件传输${st.tag}: $fileName（${totalSize} 字节）")
+                        st.fileTransferActive = true
                     }
 
                     MsgType.FILE_CHUNK -> {
@@ -1438,10 +1555,10 @@ class ScreenLinkService : Service() {
                         //   落盘时既不校验累计字节、也不看剩余空间 ——
                         //   对端声明 1 字节然后发 100GB，就能把平板存储写满
                         //   （此时平板正在投屏，属于不可用状态）。
-                        val out = synchronized(fileTransferLock) { receivingFileOutput }
+                        val out = synchronized(st.fileTransferLock) { st.receivingFileOutput }
                         if (out != null) {
-                            val declared = synchronized(fileTransferLock) { receivingFileSize }
-                            val received = synchronized(fileTransferLock) { receivingFileBytes }
+                            val declared = synchronized(st.fileTransferLock) { st.receivingFileSize }
+                            val received = synchronized(st.fileTransferLock) { st.receivingFileBytes }
 
                             val overDeclared = declared > 0 && received + frame.payload.size > declared
                             val overLimit = received + frame.payload.size > MAX_RECEIVE_BYTES
@@ -1456,27 +1573,27 @@ class ScreenLinkService : Service() {
                                     overLimit -> "超出单次传输上限（$MAX_RECEIVE_BYTES 字节）"
                                     else -> "接收目录剩余空间不足"
                                 }
-                                Log.w(TAG, "中止接收：$why")
-                                synchronized(fileTransferLock) {
-                                    try { receivingFileOutput?.close() } catch (ignored: Exception) { }
-                                    receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
-                                    receivingFileOutput = null
-                                    receivingFilePath = null
-                                    receivingFileBytes = 0
+                                Log.w(TAG, "中止接收${st.tag}：$why")
+                                synchronized(st.fileTransferLock) {
+                                    try { st.receivingFileOutput?.close() } catch (ignored: Exception) { }
+                                    st.receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
+                                    st.receivingFileOutput = null
+                                    st.receivingFilePath = null
+                                    st.receivingFileBytes = 0
                                 }
-                                fileTransferActive = false
+                                st.fileTransferActive = false
                             } else {
                                 try {
                                     out.write(frame.payload)
-                                    synchronized(fileTransferLock) { receivingFileBytes += frame.payload.size }
+                                    synchronized(st.fileTransferLock) { st.receivingFileBytes += frame.payload.size }
                                 } catch (e: Exception) {
                                     // 磁盘满等 —— 别让后面拿残文件回 Ack
-                                    Log.w(TAG, "写接收文件失败: ${e.message}")
-                                    synchronized(fileTransferLock) {
-                                        try { receivingFileOutput?.close() } catch (ignored: Exception) { }
-                                        receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
-                                        receivingFileOutput = null
-                                        receivingFilePath = null
+                                    Log.w(TAG, "写接收文件失败${st.tag}: ${e.message}")
+                                    synchronized(st.fileTransferLock) {
+                                        try { st.receivingFileOutput?.close() } catch (ignored: Exception) { }
+                                        st.receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
+                                        st.receivingFileOutput = null
+                                        st.receivingFilePath = null
                                     }
                                 }
                             }
@@ -1485,17 +1602,17 @@ class ScreenLinkService : Service() {
 
                     MsgType.FILE_END -> {
                         // 接收方收尾：关流 -> 把 .part 改成最终名（重名加 (1)）-> 回 FileAck
-                        val out = synchronized(fileTransferLock) { receivingFileOutput }
-                        val partPath = synchronized(fileTransferLock) { receivingFilePath }
-                        val name = synchronized(fileTransferLock) { receivingFileName }
-                        val size = synchronized(fileTransferLock) { receivingFileBytes }
-                        val reqId = synchronized(fileTransferLock) { receivingReqId }
-                        synchronized(fileTransferLock) {
-                            receivingFileOutput = null
-                            receivingFileName = null
-                            receivingFilePath = null
-                            receivingFileBytes = 0
-                            receivingReqId = ""
+                        val out = synchronized(st.fileTransferLock) { st.receivingFileOutput }
+                        val partPath = synchronized(st.fileTransferLock) { st.receivingFilePath }
+                        val name = synchronized(st.fileTransferLock) { st.receivingFileName }
+                        val size = synchronized(st.fileTransferLock) { st.receivingFileBytes }
+                        val reqId = synchronized(st.fileTransferLock) { st.receivingReqId }
+                        synchronized(st.fileTransferLock) {
+                            st.receivingFileOutput = null
+                            st.receivingFileName = null
+                            st.receivingFilePath = null
+                            st.receivingFileBytes = 0
+                            st.receivingReqId = ""
                         }
                         if (out != null && partPath != null && name != null) {
                             try { out.flush(); out.close() } catch (e: Exception) { Log.w(TAG, "关接收文件输出流失败", e) }
@@ -1523,8 +1640,8 @@ class ScreenLinkService : Service() {
                             // 回 FileAck：告诉 Windows 端「我已经把文件写到这个路径了」
                             // reqId 原样带回去（PC 端靠它配对「这个文件是我请求的」）
                             s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath, reqId))
-                            fileTransferActive = false
-                            Log.i(TAG, "文件已保存到本地: $savedPath（${size} 字节）")
+                            st.fileTransferActive = false
+                            Log.i(TAG, "文件已保存到本地${st.tag}: $savedPath（${size} 字节）")
                             mainHandler.post { listener?.onFileReceived(name, size, savedPath) }
                         }
                     }
@@ -1533,12 +1650,12 @@ class ScreenLinkService : Service() {
                         // 我们是发起方（平板 -> PC）：Windows 确认收到并保存了
                         val ack = parseFileAck(frame.payload)
                         val savedPath = ack?.savedPath ?: ""
-                        Log.i(TAG, "Windows 已保存文件: $savedPath")
+                        Log.i(TAG, "Windows 已保存文件${st.tag}: $savedPath")
                         mainHandler.post {
-                            pendingSentFileName?.let { n -> listener?.onFileSent(n, savedPath) }
-                            pendingSentFileName = null
+                            st.pendingSentFileName?.let { n -> listener?.onFileSent(n, savedPath) }
+                            st.pendingSentFileName = null
                         }
-                        fileTransferActive = false
+                        st.fileTransferActive = false
                     }
 
                     MsgType.FILE_LIST_REQ -> {
@@ -1602,34 +1719,94 @@ class ScreenLinkService : Service() {
                 }
             }
         } catch (e: SocketTimeoutException) {
-            Log.w(TAG, "接收超时，断开连接")
-            publishState(phase = currentPhase(), message = str(R.string.svc_timeout))
+            Log.w(TAG, "接收超时${st.tag}，断开连接")
+            if (shown()) publishState(phase = currentPhase(), message = str(R.string.svc_timeout))
         } catch (e: IOException) {
-            Log.i(TAG, "连接断开: ${e.message}")
+            Log.i(TAG, "连接断开${st.tag}: ${e.message}")
         } catch (e: Exception) {
-            Log.e(TAG, "会话异常", e)
+            Log.e(TAG, "会话异常${st.tag}", e)
         } finally {
-            // 会话不管走哪种结束（正常 break / catch / 异常）都清掉文件传输状态。
-            // 传到一半断线时，那个 .part 是残文件 —— 一并删掉，别让它留在接收目录里。
-            synchronized(fileTransferLock) {
-                try { receivingFileOutput?.close() } catch (ignored: Exception) { }
-                receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
-                receivingFileOutput = null
-                receivingFileName = null
-                receivingFilePath = null
-                receivingFileBytes = 0
-            }
+            // 会话不管走哪种结束（正常 break / catch / 异常）都清掉这一路的
+            // 文件传输状态。传到一半断线时，那个 .part 是残文件 —— 一并删掉，
+            // 别让它留在接收目录里（列表逻辑会隐藏它，用户看不到也删不掉）。
+            st.clearTransferOnDisconnect()
             s.close()
-            // 加锁清位：手动连接线程可能刚好占上了新会话，
-            // 不能把它误清掉
-            synchronized(sessionLock) {
-                if (session === s) session = null
+            // 加锁移除：手动连接线程可能刚好占上了新会话，不能把它误清掉
+            val stillShown = synchronized(sessionLock) {
+                links.remove(s)
+                if (session === s) {
+                    // 显示中的那一路断了 → 有别的路就顶上（界面不至于突然全黑）
+                    session = links.firstOrNull()
+                    true
+                } else false
             }
             // 断开后解码器重置，等待下一次握手带来的 SPS/PPS
-            decoder.reset()
-            remoteAddress = ""
-            publishState(phase = LinkState.Phase.LISTENING, message = waitingMessage())
+            st.decoder?.reset()
+            st.decoder?.stop()
+            st.decoder = null
+            if (stillShown) {
+                // 顶上来的那一路原来可能是静默的（没解码器），现在要显示 → 补建
+                session?.let { ensureDecoder(it) }
+                publishState(phase = currentPhase(), message = waitingMessage())
+            }
         }
+    }
+
+    /**
+     * 确保 [ls] 有一个可用的解码器（没有就建一个）。
+     *
+     * ⚠️ 解码器**跟着"显示"走**，不跟着连接走：
+     *    静默链路（没有 Surface）建解码器只会反复打「尚未收到 Surface」并空转。
+     *    M3 四宫格给它们接上各自的 Surface 时，这里会补建。
+     */
+    private fun ensureDecoder(ls: LinkSession) {
+        if (ls.state.decoder != null) {
+            attachDecoderSurface(ls)
+            return
+        }
+        try {
+            val d = H264Decoder(DecoderListener(ls), tag = ls.state.tag)
+            ls.state.decoder = d
+            d.start()
+            // 已经有声道参数了（重连/顶上来的情况），补一次配置
+            val st = ls.state
+            if (st.streamWidth > 0 && st.streamHeight > 0) {
+                d.updateConfig(st.streamWidth, st.streamHeight, 30)
+            }
+            attachDecoderSurface(ls)
+            Log.i(TAG, "已为链路${st.tag}创建解码器")
+        } catch (e: Exception) {
+            Log.e(TAG, "创建解码器失败${ls.state.tag}", e)
+        }
+    }
+
+    /**
+     * 把界面那块 Surface 挂到 [ls] 的解码器上，并把其他路的 Surface 摘掉。
+     *
+     * ⚠️ 同一时刻**只有显示中的那一路**持有 Surface —— 多个解码器渲染到同一个
+     *    Surface 会互相覆盖（画面在两台电脑之间乱闪）。
+     */
+    private fun attachDecoderSurface(ls: LinkSession) {
+        val surf = uiSurface
+        synchronized(sessionLock) {
+            for (other in links) {
+                if (other !== ls) {
+                    other.state.surface = null
+                    other.state.displayed = false
+                    other.state.decoder?.setSurface(null)
+                }
+            }
+        }
+        ls.state.surface = surf
+        ls.state.displayed = surf != null
+        ls.state.decoder?.setSurface(surf)
+    }
+
+    /** 分配一个会话序号（1..[maxLinks]，复用已断开的编号）。 */
+    private fun nextSessionId(): Int {
+        val used = links.map { it.state.id }.toSet()
+        for (i in 1..maxLinks) if (i !in used) return i
+        return links.size + 1
     }
 
     /**
@@ -1652,7 +1829,7 @@ class ScreenLinkService : Service() {
         return File(dir, picked)
     }
 
-    private fun handleStreamConfig(payload: ByteArray) {
+    private fun handleStreamConfig(st: TabletSession, payload: ByteArray, isShown: Boolean) {
         try {
             val r = PayloadReader(payload)
             val width = r.u32().toInt()
@@ -1661,36 +1838,36 @@ class ScreenLinkService : Service() {
             val sourceKind = r.u8()
             val originX = r.i32()
             val originY = r.i32()
-            regionW = r.u32().toInt()
-            regionH = r.u32().toInt()
+            st.regionW = r.u32().toInt()
+            st.regionH = r.u32().toInt()
             val titleLen = r.u16()
             val title = r.utf8(titleLen)
 
             Log.i(
                 TAG,
-                "StreamConfig: ${width}x$height@$fps sourceKind=$sourceKind " +
-                        "origin=($originX,$originY) region=${regionW}x$regionH title=$title"
+                "StreamConfig${st.tag}: ${width}x$height@$fps sourceKind=$sourceKind " +
+                        "origin=($originX,$originY) region=${st.regionW}x${st.regionH} title=$title"
             )
 
-            streamWidth = width
-            streamHeight = height
-            sourceTitle = title
+            st.streamWidth = width
+            st.streamHeight = height
+            st.sourceTitle = title
 
             // displayIndex 在 payload **末尾**（title 之后）。
             // 老版本 Windows 没这段 → remaining 不足，保持原值即可。
             if (r.remaining >= 4) {
                 val reported = r.i32()
-                if (reported != selectedDisplayIndex) {
-                    Log.i(TAG, "StreamConfig 纠正当前显示器: $selectedDisplayIndex -> $reported")
-                    selectedDisplayIndex = reported
+                if (reported != st.selectedDisplayIndex) {
+                    Log.i(TAG, "StreamConfig 纠正当前显示器${st.tag}: ${st.selectedDisplayIndex} -> $reported")
+                    st.selectedDisplayIndex = reported
                     // 界面上的勾选也要跟着变（不然显示的和实际投的对不上）
-                    mainHandler.post { listener?.onDisplaySelectionChanged(reported) }
+                    if (isShown) mainHandler.post { listener?.onDisplaySelectionChanged(reported) }
                 }
             }
 
             // 通知解码器：分辨率变化时重建 MediaCodec
-            decoder.updateConfig(width, height, if (fps > 0) fps else 30)
-            publishState(phase = currentPhase())
+            st.decoder?.updateConfig(width, height, if (fps > 0) fps else 30)
+            if (isShown) publishState(phase = currentPhase())
         } catch (e: Exception) {
             Log.e(TAG, "解析 StreamConfig 失败", e)
         }
@@ -1714,24 +1891,31 @@ class ScreenLinkService : Service() {
                     break
                 }
                 try {
-                    val total = decoder.decodedFrames.get()
-                    fpsEstimate = (total - lastStatFrames).toInt().coerceAtLeast(0)
-                    lastStatFrames = total
+                    // ⚠️ 每一路**各自算 fps / 各自上报 Stats** ——
+                    //    Windows 端靠 Stats 里的 pendingFrames 判断"平板是不是吃不下"，
+                    //    用别的路的数字会让它误判（一路卡 → 另一路被降码率）。
+                    val snapshot = synchronized(sessionLock) { links.toList() }
+                    for (ls in snapshot) {
+                        val d = ls.state.decoder ?: continue
+                        val st = ls.state
+                        val total = d.decodedFrames.get()
+                        st.fpsEstimate = (total - st.lastStatFrames).toInt().coerceAtLeast(0)
+                        st.lastStatFrames = total
 
-                    val s = session
-                    if (s != null && s.helloAckSent) {
-                        // fps, decodeMs, pendingFrames
-                        //
-                        // pendingFrames = 已经喂给解码器但还没输出的帧数（= 在途帧数）。
-                        // Windows 端靠它判断我们是不是发太快了，
-                        // 用它比用"延迟毫秒数"可靠得多 —— 后者在解码器空闲时是陈旧值，
-                        // 会让两端互相等待。
-                        val payload = PayloadWriter(12)
-                            .u32(fpsEstimate.toLong())
-                            .f32(decoder.lastDecodeMs)
-                            .u32(decoder.pendingFrames.toLong())
-                            .toByteArray()
-                        s.sendFrame(MsgType.STATS, payload)
+                        if (ls.helloAckSent) {
+                            // fps, decodeMs, pendingFrames
+                            //
+                            // pendingFrames = 已经喂给解码器但还没输出的帧数（= 在途帧数）。
+                            // Windows 端靠它判断我们是不是发太快了，
+                            // 用它比用"延迟毫秒数"可靠得多 —— 后者在解码器空闲时是陈旧值，
+                            // 会让两端互相等待。
+                            val payload = PayloadWriter(12)
+                                .u32(st.fpsEstimate.toLong())
+                                .f32(d.lastDecodeMs)
+                                .u32(d.pendingFrames.toLong())
+                                .toByteArray()
+                            ls.sendFrame(MsgType.STATS, payload)
+                        }
                     }
                     publishState(phase = currentPhase())
                 } catch (e: Exception) {
@@ -1785,6 +1969,7 @@ class ScreenLinkService : Service() {
         height: Int? = null
     ) {
         lastMessageExplicit = message != null
+        val d = decoder
         val state = LinkState(
             phase = phase,
             deviceName = deviceName,
@@ -1792,8 +1977,8 @@ class ScreenLinkService : Service() {
             width = width ?: streamWidth,
             height = height ?: streamHeight,
             fps = fpsEstimate,
-            latencyMs = decoder.lastDecodeMs,
-            decodeMs = decoder.lastDecodeMs,
+            latencyMs = d?.lastDecodeMs ?: 0f,
+            decodeMs = d?.lastDecodeMs ?: 0f,
             bitrate = videoBitrate,
             gopSeconds = videoGop,
             title = sourceTitle,
@@ -1965,9 +2150,17 @@ class ScreenLinkService : Service() {
     // ------------------------------------------------------------------
 
     /**
-     * 一条 TCP 连接：负责写线程与发送队列。
+     * 一条 TCP 连接：负责写线程与发送队列，外加**这条链路自己的状态**
+     * （[state]）。
+     *
+     * 状态挂在连接对象上而不是单独存一份映射，好处是"连接没了状态也一起没了"
+     * —— 不会有孤儿状态留在列表里被界面读到。
      */
-    private inner class LinkSession(val socket: Socket) {
+    private inner class LinkSession(
+        val socket: Socket,
+        /** 这一路的状态容器（解码器、分辨率、显示器列表、文件传输…都在里面）。 */
+        val state: TabletSession,
+    ) {
         private val outQ = LinkedBlockingQueue<ByteArray>(256)
 
         /** 是否已经回过 HelloAck（协议：之后才允许发送 Input）。 */
@@ -2050,39 +2243,49 @@ class ScreenLinkService : Service() {
     // 解码器回调
     // ------------------------------------------------------------------
 
-    private inner class DecoderListener : H264Decoder.Listener {
+    private inner class DecoderListener(private val ls: LinkSession) : H264Decoder.Listener {
+        private val st: TabletSession get() = ls.state
+
+        /** 这条链路是不是界面正在显示的那一路。 */
+        private fun shown(): Boolean = session === ls
+
         override fun onDecoderCreated(width: Int, height: Int) {
-            Log.i(TAG, "解码器就绪 ${width}x$height")
-            if (streamWidth == 0) {
-                streamWidth = width
-                streamHeight = height
+            Log.i(TAG, "解码器就绪${st.tag} ${width}x$height")
+            if (st.streamWidth == 0) {
+                st.streamWidth = width
+                st.streamHeight = height
             }
-            publishState(phase = currentPhase())
+            if (shown()) publishState(phase = currentPhase())
         }
 
         override fun onOutputFormatChanged(width: Int, height: Int) {
             // 以解码器实际输出尺寸为准（画面就是这样显示的）
             if (width > 0 && height > 0) {
-                streamWidth = width
-                streamHeight = height
+                st.streamWidth = width
+                st.streamHeight = height
             }
-            publishState(phase = currentPhase())
+            if (shown()) publishState(phase = currentPhase())
         }
 
         override fun onDecodedFrame(totalFrames: Long, latencyMs: Float) {
             // 实时刷新延迟显示（每秒最多更新若干次，由 publishState 节流）
-            lastState = lastState?.copy(latencyMs = latencyMs, decodeMs = latencyMs)
+            if (shown()) lastState = lastState?.copy(latencyMs = latencyMs, decodeMs = latencyMs)
         }
 
         override fun onDecoderError(detail: String) {
-            Log.e(TAG, "解码器错误: $detail")
-            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_error, detail))
+            Log.e(TAG, "解码器错误${st.tag}: $detail")
+            if (shown()) {
+                publishState(phase = currentPhase(), message = str(R.string.svc_decoder_error, detail))
+            }
         }
 
         /** 创建解码器失败（[detail] 是原始异常文本，语言无关）。 */
         override fun onDecoderCreateFailed(detail: String) {
-            Log.e(TAG, "创建解码器失败: $detail")
-            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_create_failed, detail))
+            Log.e(TAG, "创建解码器失败${st.tag}: $detail")
+            if (shown()) {
+                publishState(phase = currentPhase(),
+                    message = str(R.string.svc_decoder_create_failed, detail))
+            }
         }
 
         /**
@@ -2095,36 +2298,49 @@ class ScreenLinkService : Service() {
          * 把 Surface 交给它，等 Windows 端下一个 IDR 到来就能恢复画面。
          */
         override fun onDecoderStalled(idleMs: Long) {
-            Log.e(TAG, "解码器卡死: ${idleMs}ms 无进展，开始重建")
-            publishState(phase = currentPhase(), message = str(R.string.svc_decoder_stalled, idleMs))
-            rebuildDecoder()
+            Log.e(TAG, "解码器卡死${st.tag}: ${idleMs}ms 无进展，开始重建")
+            if (shown()) {
+                publishState(phase = currentPhase(), message = str(R.string.svc_decoder_stalled, idleMs))
+            }
+            rebuildDecoder(ls)
         }
     }
 
     /**
-     * 重建解码器（解码线程卡死时的兜底）。
+     * 重建某一链路的解码器（解码线程卡死时的兜底）。
+     *
+     * ⚠️ 必须**只**重建 [ls] 自己的解码器。以前是全局一个解码器，
+     *    多实例后重建错了对象会把别的路的画面搞黑。
      *
      * 旧解码器如果正阻塞在 `releaseOutputBuffer` 里，`stop()` 是等不出来的
      * （join 超时），但它是个守护线程，泄漏掉也比整个 App 卡死强。
      */
-    private fun rebuildDecoder() {
-        val old = decoder
-        val surf = currentSurface
+    private fun rebuildDecoder(ls: LinkSession) {
+        val st = ls.state
+        val old = st.decoder
+        val surf = st.surface
         try {
-            old.stop()
+            old?.stop()
         } catch (e: Exception) {
-            Log.w(TAG, "停止旧解码器异常", e)
+            Log.w(TAG, "停止旧解码器异常${st.tag}", e)
         }
         try {
-            decoder = H264Decoder(DecoderListener())
-            decoder.start()
-            decoder.setSurface(surf)
+            val fresh = H264Decoder(DecoderListener(ls), tag = st.tag)
+            st.decoder = fresh
+            fresh.start()
+            // 已有的码流参数补一次，否则新解码器要等下一个 StreamConfig 才知道尺寸
+            if (st.streamWidth > 0 && st.streamHeight > 0) {
+                fresh.updateConfig(st.streamWidth, st.streamHeight, 30)
+            }
+            fresh.setSurface(surf)
         } catch (e: Exception) {
-            Log.e(TAG, "重建解码器失败", e)
-            publishState(
-                phase = currentPhase(),
-                message = str(R.string.svc_decoder_rebuild_failed, e.message ?: "")
-            )
+            Log.e(TAG, "重建解码器失败${st.tag}", e)
+            if (session === ls) {
+                publishState(
+                    phase = currentPhase(),
+                    message = str(R.string.svc_decoder_rebuild_failed, e.message ?: "")
+                )
+            }
         }
     }
 
@@ -2195,5 +2411,14 @@ class ScreenLinkService : Service() {
 
         /** 网络模式下手持锁时的 MulticastLock 标签。 */
         private const val MULTICAST_LOCK_TAG = "screenlink-discovery"
+
+        /**
+         * 同时最多连几台电脑（M2 默认 2，M3 界面做完再放开到 4）。
+         *
+         * 为什么默认只开 2：WiFi 带宽是真瓶颈（每路 6 Mbps，4 路 24 Mbps 在
+         * 拥塞的 2.4G 上会抖），而 UI 上"连了几台"和"能看几台"是两件事。
+         * 先 2 路验证服务层，M3 四宫格做完再让用户调到 4。
+         */
+        private const val maxLinks = 2
     }
 }
