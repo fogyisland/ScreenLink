@@ -43,7 +43,10 @@ Windows 服务跑在 **Session 0**（服务会话），与用户的交互式桌�
 
 ```
 docs/
-  PROTOCOL.md            两端通信协议（唯一契约）
+  PROTOCOL.md            两端通信协议（唯一契约，v2）
+  PAIRING-PLAN.md        WiFi 配对认证：威胁模型 / 密钥 / 限速 / 验收
+  MULTI-INSTANCE-PLAN.md 平板同时接多台 Windows（四宫格）
+  GENERALIZATION-PLAN.md 通用化路线（去机器依赖 / 安装器 / 驱动签名）
   MF-ENCODER-NOTES.md    Media Foundation 编码器踩坑记录（重要）
   SERVICE-ARCHITECTURE.md 服务化架构：Session 0 限制、跨会话拉起代理的坑
   PERFORMANCE.md         性能与延迟实测数据（各环节耗时、采集方式对比）
@@ -51,15 +54,19 @@ windows/
   ScreenLink.Windows.Core/     核心库：协议、采集、编码、传输、配置
   ScreenLink.Service/          Windows 服务宿主（Session 0）
   ScreenLink.Agent/            会话代理（交互式会话，干活的那个）
-  ScreenLink.Windows/          WPF 主程序（带界面的版本，可选）
-  MfTest/                      编码器/采集/端到端自测程序
+  ScreenLink.Windows/          WPF 主程序（带界面 + 托盘，可选）
+  MfTest/                      编码器/采集/协议/文件/认证自测程序
   publish/                     发布产物（含 adb.exe）
 android/                       Android 端（Kotlin）
+installer/                     Inno Setup 安装包（ScreenLink.iss + build-installer.ps1）
 tools/
   install-service.ps1    安装为 Windows 服务（管理员）
   uninstall-service.ps1  卸载服务
+  build-up.ps1           一键出绿色版（UP\Windows + UP\android）
+  install-virtual-display.ps1  装虚拟显示器
   gen-mf-interop.ps1     从 mingw 头文件生成 COM interop
   mock-android.js        模拟安卓端，用于联调
+  fake-windows.py        假 Windows（验证平板多路）
 ```
 
 ## 快速开始（推荐：装成服务，无需交互）
@@ -86,6 +93,16 @@ powershell -ExecutionPolicy Bypass -File tools\uninstall-service.ps1          # 
 powershell -ExecutionPolicy Bypass -File tools\uninstall-service.ps1 -RemoveFiles
 ```
 
+**另外两种装法**（按需选）：
+
+| 方式 | 命令 | 产物 |
+|---|---|---|
+| 绿色版（解压即用） | `powershell -File tools\build-up.ps1` | `UP\Windows\`（三件套 + adb）+ `UP\android\ScreenLink.apk` |
+| 安装包（Inno Setup） | `powershell -File installer\build-installer.ps1` | `installer\output\ScreenLink-Setup-1.0.0.exe` |
+
+绿色版是共享目录结构（三个 exe 共用一份 `ScreenLink.Windows.Core.dll`），
+比三个单文件 exe **省一半体积**、启动速度一样；装包额外做服务注册 / 快捷方式 / 卸载。
+
 ### 2. 平板端准备
 
 1. 平板「设置 → 关于平板电脑 → 连续点击版本号」开启开发者选项
@@ -107,6 +124,8 @@ adb shell pm install -r -g /data/local/tmp/screenlink.apk
 - 用户登录桌面 → 服务自动在交互式会话拉起代理
 - 插上 USB → 自动建立隧道、拉起平板应用、完成握手、开始推流
 - 拔掉 USB → 自动断开；重新插上 → 自动恢复
+- **走 WiFi 时**平板第一次会要配对码：在 Windows「连接方式」页看到 6 位数字，
+  在平板上输一次即可（之后静默重连）。详见下面「配对码」一节
 
 常用命令：
 
@@ -142,11 +161,19 @@ Get-Content C:\ProgramData\ScreenLink\logs\agent-20261201.log -Tail 50        # 
   "MaxWidth": 2048,         // 推流宽度上限（0 = 不限）
   "MaxHeight": 2048,        // 推流高度上限（0 = 不限）
   "TouchReturn": true,      // 是否把平板触摸注入 Windows
+  "LinkMode": "auto",       // auto | usb | wifi —— 见下面「三种连接模式」
+  "WifiHost": "",           // 平板的局域网 IP；留空 = 靠 UDP 广播自动发现
+  "WifiPort": 5000,
+  "BroadcastMode": false,   // true = 同一画面同时发给局域网里所有平板
+  "BroadcastMaxPeers": 8,
+  "SharedFolders": [],      // 平板能浏览的目录（PC 端绝对路径，拒绝整盘根）
   "AutoLaunchAgent": true,  // 是否由服务自动拉起代理
   "AgentPath": "",          // 留空 = 同目录下的 ScreenLink.Agent.exe
   "LogDirectory": "",       // 留空 = %ProgramData%\ScreenLink\logs
   "AndroidPackage": "com.screenlink.android",
-  "AndroidActivity": "com.screenlink.android.MainActivity"
+  "AndroidActivity": "com.screenlink.android.MainActivity",
+  "PairingCode": "123456",  // WiFi 连接的配对码，首次运行自动生成（6 位数字）
+  "DeviceId": "…"           // 本机 16 字节标识（32 位十六进制），首次运行自动生成
 }
 ```
 
@@ -177,6 +204,54 @@ powershell -File tools\install-virtual-display.ps1 -Installer D:\dl\spacedeskDRI
 
 装好之后把 `Source` 改成 `"display"`、`DisplayName` 填那块屏的名字即可
 （代理启动时会把所有显示设备打印到日志里）。
+
+## 三种连接模式
+
+`LinkMode` 决定 Windows 端怎么找平板：
+
+| 模式 | 行为 |
+|---|---|
+| `auto`（默认） | 先走 USB；没插线就找 WiFi。拔掉线会自动切换到 WiFi，不用改设置 |
+| `usb` | 只认 USB（adb forward 隧道），不接 WiFi |
+| `wifi` | 只走 WiFi，平板不用开 USB 调试。`WifiHost` 留空就靠 UDP 广播（端口 5001）自动发现 |
+
+平板端也有一个「网络模式」开关（默认关）。两边是**双向**的：平板要切 WiFi 得先在
+Windows 端把模式改成 `auto` / `wifi`，否则平板那个开关是灰的。
+
+## 配对码（WiFi 认证）
+
+USB 线走的是 `adb forward` 隧道 —— 只有本机回环能进，不出来也不进去，
+所以**不需要任何认证**。WiFi 不一样：5000 端口对整个局域网开放，
+所以 v2 协议要求每条网络链路都过配对认证。
+
+做法：
+
+1. Windows 首次运行生成一个 **6 位配对码**，显示在「连接方式」页的「配对码」卡片里
+   （也能在 `screenlink.json` 的 `PairingCode` 里看到）。
+2. 平板第一次用 WiFi 连这台电脑时弹框，输入那 6 位数字。
+3. 两端各自用 `PBKDF2-HMAC-SHA256(码, deviceId + "ScreenLink-Pair-v1", 600000 轮)`
+   派生出同一把密钥 `K`，之后每次连接只做一次 HMAC 校验（微秒级，不重复跑 PBKDF2）。
+4. 平板把 `K` 存进自己的 prefs —— **存的是派生密钥，不是明文配对码**。
+5. 以后重连静默通过，不再问。
+
+点「重新生成」会换一个新码，**所有用 WiFi 连过的平板都要重新输一次**
+（USB 不受影响）。这是设计上的取舍：换了码就等于作废了所有旧密钥。
+
+⚠️ **安全边界**：
+
+- 「是不是 USB」判的是**对端地址**（回环 + 电脑连进来的），不是配置里的 `LinkMode`。
+  `auto` 时插线走 USB、拔线走 WiFi，按配置判会误放行网络链路。
+- 认证通过之前，除握手消息外的**一切业务消息都被丢弃** ——
+  否则对端不发 `Hello` 直接推视频帧就能出画面，认证等于没有。
+- **6 位数字挡不住离线穷举**：抓到一次握手就能离线跑 `1e6 × PBKDF2` 算出配对码。
+  这是 6 位数方案的固有上限。要根治得用 TLS / PAKE，属于后续工作。
+  在那之前，网络模式的安全边界仍然是「同一个局域网」。
+
+细节见 `docs/PAIRING-PLAN.md`（威胁模型 / 验收矩阵）和 `docs/PROTOCOL.md`
+的「配对认证」一节（payload 布局 / 握手时序）。
+
+> ⚠️ v2 是**强制升级**：v1 没有认证，所以 `Hello.version != 2` 会被直接拒掉，
+> 没有能力协商、也没有降级。两端必须一起更新。
 
 ## 界面语言
 
@@ -271,6 +346,48 @@ Windows 上可能同时存在多个交互式会话（物理控制台 + RDP）。
 实测（小米平板 6S Pro，2032×3048）：视频 1968×1088，平板端缩放系数 1.03，
 基本没有拉伸，画质清晰。
 
+### 左侧「连接」抽屉
+
+顶栏最左的 **☰** 滑出 340dp 抽屉：
+
+| 区块 | 作用 |
+|---|---|
+| 当前连接 | 列出正在投的电脑，点一下切换 |
+| 连过的电脑 | 连接历史（**只记握手成功过的**，免得点了一直连不上）；点一下直接重连 |
+| 添加电脑 | 手填地址，支持 `host` 和 `host:port`（跨网段端口转发时用得上） |
+| 清空历史 | 干掉整份历史 |
+
+历史存在**独立的 prefs 文件** `screenlink_history` 里，不和服务的 `screenlink` 混
+（服务重启 / 切语言会重写那份，容易丢）。编解码是纯 Kotlin（`HistoryCodec`），能直接单测。
+
+### 一条平板同时接多台 Windows（四宫格）
+
+平板可以**并行**连多台电脑，每格一路：
+
+- 顶栏 **▦** 在四宫格 / 单画面之间切（只有 ≥2 路时可点）
+- 每格标题条右侧的 **⛶** 把这一路放大（其它几路缩成 1px，**不是隐藏** ——
+  SurfaceView 一不可见 Surface 就销毁，切回来要等一个关键帧）
+- **每格独立触摸**：在 A 那格点一下只打到 A。看着 A 的画面却操控了 B，这种错位最难察觉
+- 2 路左右各半 / 3 路上排两格 + 下排整格 / 4 路 2×2，断一路立刻重排
+
+底数实测（同一台平板）：硬解并发上限 16、8 核、7.6 GB → **4 路没问题**，
+瓶颈是 WiFi 带宽（4 × 6 Mbps = 24 Mbps）。
+
+### 文件传递
+
+顶栏「文件」按钮打开面板，三个页签：
+
+| 页签 | 内容 |
+|---|---|
+| 电脑发来的 | 落在 `getExternalFilesDir(null)` |
+| 手机上的 | 本地文件 + SAF 选的目录；开了「所有文件访问」还能看整个存储 |
+| 电脑上的 | **反向浏览**：看 Windows 端设置里配的共享目录，点文件就下载到平板 |
+
+Windows 端托盘右键 →「文件传递…」是另一个方向（电脑 → 平板），支持拖拽。
+两边都复用同一套 `FileBegin/Chunk/End/Ack` 消息，靠"谁先发 `FileBegin`"决定方向。
+
+⚠️ 同一时刻**只允许一个传输** —— 协议没有传输 id，两个方向交叉时 Chunk 会串到对方的文件里。
+
 ## 已知限制
 
 - **远程桌面 / RDP 会话下抓整个桌面比抓窗口慢**：
@@ -309,6 +426,12 @@ dotnet run -- reconnect             # 拔线重连（拔→插→恢复）
 dotnet run -- opts                  # SetOptions 双向同步
 dotnet run -- adb                   # ADB 隧道测试
 dotnet run -- capdiag               # 采集能力诊断
+dotnet run -- auth                  # 配对认证：跨语言向量 + 端到端（错码/未配对/对码/认证前丢包）
+dotnet run -- ftloop 8              # 文件传输回环（含"PC 发过之后平板再发"回归用例）
+dotnet run -- shloop                # 反向浏览（平板读电脑共享目录）回环
+dotnet run -- fnamefix              # 文件名净化（22 个用例）
+dotnet run -- hostport              # host:port 解析（19 个用例）
+dotnet run -- faketablet 5001 5000 60   # 假平板：验证广播/多台平板同时收流
 ```
 
 验证产出的码流是否合法（需要 ffprobe）：

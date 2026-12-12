@@ -219,6 +219,14 @@
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Conn_Wifi_Body2}"/>
 
+                        <TextBlock Text="{loc:Loc Key=Help_Conn_Pairing_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Pairing_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Pairing_Body2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Conn_Pairing_Body3}"/>
+
                         <TextBlock Text="{loc:Loc Key=Help_Conn_Wifi_Security_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Conn_Wifi_Security_Body}"/>
@@ -378,6 +386,24 @@
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Tablet_Lang_Body}"/>
 
+                        <TextBlock Text="{loc:Loc Key=Help_Tablet_NetMode_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_NetMode_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_NetMode_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Tablet_Drawer_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Drawer_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Drawer_Body2}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Tablet_Grid_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Grid_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Tablet_Grid_Body2}"/>
+
                         <TextBlock Text="{loc:Loc Key=Help_Tablet_Other_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Tablet_Other_Body}"/>
@@ -396,6 +422,12 @@
                                    Text="{loc:Loc Key=Help_Faq_NoConnect_Body2}"/>
                         <TextBlock Style="{StaticResource Body}"
                                    Text="{loc:Loc Key=Help_Faq_NoConnect_Body3}"/>
+
+                        <TextBlock Text="{loc:Loc Key=Help_Faq_Pair_Title}" Style="{StaticResource H2}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Faq_Pair_Body}"/>
+                        <TextBlock Style="{StaticResource Body}"
+                                   Text="{loc:Loc Key=Help_Faq_Pair_Body2}"/>
 
                         <TextBlock Text="{loc:Loc Key=Help_Faq_NoClick_Title}" Style="{StaticResource H2}"/>
                         <TextBlock Style="{StaticResource Body}"

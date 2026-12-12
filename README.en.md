@@ -48,7 +48,10 @@ So the architecture is split in two layers:
 
 ```
 docs/
-  PROTOCOL.md            wire protocol between the two ends (the only contract)
+  PROTOCOL.md            wire protocol between the two ends (the only contract, v2)
+  PAIRING-PLAN.md        WiFi pairing auth: threat model / keys / throttling / acceptance
+  MULTI-INSTANCE-PLAN.md one tablet mirroring several Windows PCs (2x2 grid)
+  GENERALIZATION-PLAN.md making it work on any machine (no machine-specific deps, installer, driver signing)
   MF-ENCODER-NOTES.md    Media Foundation encoder pitfalls (important)
   SERVICE-ARCHITECTURE.md service architecture: Session 0 limits, cross-session launch
   PERFORMANCE.md         measured performance/latency (per-stage cost, capture comparison)
@@ -56,15 +59,19 @@ windows/
   ScreenLink.Windows.Core/     core library: protocol, capture, encoding, transport, config
   ScreenLink.Service/          Windows service host (Session 0)
   ScreenLink.Agent/            session agent (interactive session, does the work)
-  ScreenLink.Windows/          WPF main program (the GUI version, optional)
-  MfTest/                      encoder / capture / end-to-end self-test tool
+  ScreenLink.Windows/          WPF main program (GUI + tray, optional)
+  MfTest/                      encoder / capture / protocol / file / auth self-test tool
   publish/                     publish output (includes adb.exe)
 android/                       Android side (Kotlin)
+installer/                     Inno Setup installer (ScreenLink.iss + build-installer.ps1)
 tools/
   install-service.ps1    install as a Windows service (administrator)
   uninstall-service.ps1  uninstall the service
+  build-up.ps1           one-shot portable build (UP\Windows + UP\android)
+  install-virtual-display.ps1  install a virtual display
   gen-mf-interop.ps1     generate COM interop from mingw headers
   mock-android.js        mock Android side, for integration testing
+  fake-windows.py        fake Windows PC (verify multi-link on one tablet)
 ```
 
 ## Quick start (recommended: install as a service, zero interaction)
@@ -91,6 +98,18 @@ powershell -ExecutionPolicy Bypass -File tools\uninstall-service.ps1          # 
 powershell -ExecutionPolicy Bypass -File tools\uninstall-service.ps1 -RemoveFiles
 ```
 
+**Two other ways to install** (pick as needed):
+
+| Way | Command | Output |
+|---|---|---|
+| Portable | `powershell -File tools\build-up.ps1` | `UP\Windows\` (three exes + adb) and `UP\android\ScreenLink.apk` |
+| Installer (Inno Setup) | `powershell -File installer\build-installer.ps1` | `installer\output\ScreenLink-Setup-1.0.0.exe` |
+
+The portable build is a shared-directory layout (three exes share one
+`ScreenLink.Windows.Core.dll`), so it is **half the size** of three single-file exes with
+the same startup speed; the installer additionally registers the service, creates
+shortcuts and uninstalls cleanly.
+
 ### 2. Prepare the tablet
 
 1. On the tablet: Settings → About tablet → tap the build number repeatedly to enable
@@ -115,6 +134,9 @@ Once the service is running everything happens automatically — **no button to 
 - User logs in → the service launches the agent in the interactive session
 - USB plugged in → tunnel established, tablet app launched, handshake done, streaming starts
 - USB unplugged → disconnects; plug it back in → recovers automatically
+- **Over WiFi** the tablet asks for a pairing code the first time: read the 6 digits on the
+  Windows "Connection" page and type them once on the tablet (silent reconnects after
+  that). See "Pairing code" below
 
 Common commands:
 
@@ -155,11 +177,19 @@ Edit `%ProgramData%\ScreenLink\screenlink.json` (restart the service to apply):
   "MaxWidth": 2048,         // max streamed width (0 = unlimited)
   "MaxHeight": 2048,        // max streamed height (0 = unlimited)
   "TouchReturn": true,      // inject the tablet's touches into Windows
+  "LinkMode": "auto",       // auto | usb | wifi — see "Three connection modes" below
+  "WifiHost": "",           // the tablet's LAN IP; empty = discover via UDP broadcast
+  "WifiPort": 5000,
+  "BroadcastMode": false,   // true = send the same picture to every tablet on the LAN
+  "BroadcastMaxPeers": 8,
+  "SharedFolders": [],      // folders the tablet may browse (absolute paths, no drive roots)
   "AutoLaunchAgent": true,  // let the service launch the agent automatically
   "AgentPath": "",          // empty = ScreenLink.Agent.exe next to the service
   "LogDirectory": "",       // empty = %ProgramData%\ScreenLink\logs
   "AndroidPackage": "com.screenlink.android",
-  "AndroidActivity": "com.screenlink.android.MainActivity"
+  "AndroidActivity": "com.screenlink.android.MainActivity",
+  "PairingCode": "123456",  // pairing code for WiFi links, generated on first run (6 digits)
+  "DeviceId": "…"           // this PC's 16-byte identity (32 hex chars), generated on first run
 }
 ```
 
@@ -192,6 +222,63 @@ powershell -File tools\install-virtual-display.ps1 -Installer D:\dl\spacedeskDRI
 
 After installing, set `Source` to `"display"` and put that display's name in
 `DisplayName` (the agent prints all display devices to the log at startup).
+
+## Three connection modes
+
+`LinkMode` decides how the Windows side finds the tablet:
+
+| Mode | Behaviour |
+|---|---|
+| `auto` (default) | USB first; no cable → look for WiFi. Unplugging the cable switches to WiFi without touching settings |
+| `usb` | USB only (adb forward tunnel), never WiFi |
+| `wifi` | WiFi only, no USB debugging needed on the tablet. Leave `WifiHost` empty to discover via UDP broadcast (port 5001) |
+
+The tablet has its own "Network mode" switch (off by default). The two ends are
+**mutually constrained**: switching the tablet to WiFi requires the Windows side to be
+`auto` / `wifi` first, otherwise that switch is greyed out.
+
+## Pairing code (WiFi authentication)
+
+USB goes through an `adb forward` tunnel — only reachable over the loopback, nothing in or
+out from elsewhere — so it needs **no authentication at all**. WiFi is different: port 5000
+is open to the whole local network, so protocol v2 requires every network link to pass
+pairing authentication.
+
+How it works:
+
+1. On first run Windows generates a **6-digit pairing code** and shows it in the "Pairing
+   code" card of the Connection page (also visible as `PairingCode` in `screenlink.json`).
+2. The first time a tablet connects to this PC over WiFi it shows a dialog and asks for
+   those 6 digits.
+3. Both ends derive the same key `K` from
+   `PBKDF2-HMAC-SHA256(code, deviceId + "ScreenLink-Pair-v1", 600000 rounds)` — done once.
+   Every later connection only checks one HMAC (microseconds, PBKDF2 is not re-run).
+4. The tablet stores `K` in its prefs — **the derived key, never the plaintext code**.
+5. Reconnects are silent from then on.
+
+Pressing "Regenerate" produces a new code, and **every tablet that connected over WiFi has
+to enter it again** (USB is unaffected). That is the intended trade-off: a new code
+invalidates all old keys.
+
+⚠️ **Security boundaries**:
+
+- "Is this USB?" is decided by the **peer address** (loopback + the PC dialling in), not by
+  the `LinkMode` setting. In `auto` mode with the cable plugged in you are on USB and with
+  it unplugged on WiFi; deciding by setting would let real network links through.
+- Before authentication succeeds, **every business message except the handshake is
+  dropped** — otherwise a peer could skip `Hello`, push video frames, and get a picture
+  with authentication effectively bypassed.
+- **Six digits cannot resist offline brute force**: one captured handshake is enough to run
+  `1e6 × PBKDF2` offline and recover the code. This is an inherent limit of any 6-digit
+  scheme. Fixing it properly needs TLS / PAKE, which is future work. Until then the WiFi
+  security boundary is still "the same LAN".
+
+Details: `docs/PAIRING-PLAN.md` (threat model / acceptance matrix) and the "Pairing
+authentication" section of `docs/PROTOCOL.md` (payload layouts / handshake sequence).
+
+> ⚠️ v2 is a **mandatory upgrade**: v1 has no authentication, so `Hello.version != 2` is
+> rejected outright — no capability negotiation, no downgrade. Both ends must be updated
+> together.
 
 ## Interface language
 
@@ -296,6 +383,53 @@ mismatch would stretch and blur the picture).
 Measured (Xiaomi Pad 6S Pro, 2032×3048): video 1968×1088, tablet scale factor 1.03 —
 practically no stretching, sharp picture.
 
+### The "Connections" drawer on the left
+
+The **☰** button at the far left of the top bar slides out a 340dp drawer:
+
+| Section | What it does |
+|---|---|
+| Current connection | Lists the PCs being mirrored; tap one to switch |
+| Previous PCs | Connection history (**only successful handshakes are recorded**, so a tap actually reconnects); tap to reconnect |
+| Add PC | Type an address by hand; supports `host` and `host:port` (useful behind port forwarding across subnets) |
+| Clear history | Drops the whole history |
+
+History lives in its **own prefs file** `screenlink_history`, separate from the service's
+`screenlink` (the service rewrites that one on restart / language change and would lose
+entries). Encoding is pure Kotlin (`HistoryCodec`), so it is directly unit-testable.
+
+### One tablet, several Windows PCs (2×2 grid)
+
+The tablet can connect to **several PCs in parallel**, one per cell:
+
+- **▦** in the top bar toggles 2×2 / single view (only enabled with ≥2 links)
+- **⛶** on a cell's title bar enlarges that link (the others shrink to 1px, **not hidden** —
+  an invisible SurfaceView destroys its Surface and coming back would wait for a keyframe)
+- **Each cell has its own touch routing**: tapping in cell A only reaches A. Looking at A
+  while controlling B is the hardest mismatch to notice
+- 2 links side by side / 3 links with two on top and one full-width below / 4 links 2×2;
+  dropping a link reflows immediately
+
+Measured headroom on one tablet: hardware decoder concurrency 16, 8 cores, 7.6 GB →
+**4 links are fine**; the bottleneck is WiFi bandwidth (4 × 6 Mbps = 24 Mbps).
+
+### File transfer
+
+The "Files" button in the top bar opens a panel with three tabs:
+
+| Tab | Contents |
+|---|---|
+| From the PC | Lands in `getExternalFilesDir(null)` |
+| On the tablet | Local files plus SAF-picked folders; with "All files access" the whole storage is browsable |
+| On the PC | **Reverse browsing**: the shared folders configured on the Windows side; tapping a file downloads it to the tablet |
+
+The Windows tray menu → "File transfer…" is the other direction (PC → tablet) and accepts
+drag and drop. Both directions reuse the same `FileBegin/Chunk/End/Ack` messages; the
+initiator is whoever sends `FileBegin` first.
+
+⚠️ Only **one transfer at a time** — the protocol carries no transfer id, so two crossing
+transfers would interleave chunks into the wrong files.
+
 ## Known limitations
 
 - **Capturing the whole desktop over RDP is slower than capturing a window**:
@@ -339,6 +473,12 @@ dotnet run -- reconnect             # unplug/replug recovery
 dotnet run -- opts                  # SetOptions two-way sync
 dotnet run -- adb                   # ADB tunnel test
 dotnet run -- capdiag               # capture capability diagnostics
+dotnet run -- auth                  # pairing auth: cross-language vectors + end-to-end (wrong/not-paired/ok/pre-auth drop)
+dotnet run -- ftloop 8              # file transfer loopback (includes the "tablet sends after PC sent" regression)
+dotnet run -- shloop                # reverse browsing (tablet reads PC shared folders) loopback
+dotnet run -- fnamefix              # file-name sanitising (22 cases)
+dotnet run -- hostport              # host:port parsing (19 cases)
+dotnet run -- faketablet 5001 5000 60   # fake tablet: verify broadcast / several tablets at once
 ```
 
 Validate the produced stream (needs ffprobe):
