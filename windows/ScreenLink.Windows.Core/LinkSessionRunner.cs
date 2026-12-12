@@ -2353,6 +2353,18 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         }
 
         await link.SendFileEndAsync(ct);
+
+        // ⚠️ 必须等对端的 FileAck。
+        //
+        // 以前发完 End 就返回了，于是：
+        //   * "发送成功"只是"字节写出去了"——平板可能磁盘满 / 改不了名 / 根本没收到；
+        //   * 平板不回 Ack 时 `_fileTransferActive` 永远是 true，
+        //     代理那边 `if (runner.FileTransferActive) 放弃本次发送` 就再也发不出任何文件
+        //     （只能重启代理）。
+        // 现在超时 / 断开都会抛 IOException，状态也已经复位 —— 上层能如实报失败。
+        string savedPath = await link.WaitFileAckAsync(ct);
+        if (savedPath.Length == 0)
+            throw new IOException("对端没有保存文件（磁盘空间不足或存储不可用）");
     }
 
     /// <summary>
@@ -2376,6 +2388,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             await link.SendFileChunkAsync(buffer.AsMemory(0, n).ToArray(), ct);
 
         await link.SendFileEndAsync(ct);
+
+        // 等对端确认（理由同 SendFileChunkedAsync）—— 下载失败要让平板的
+        // 「下载到平板」按钮知道结果，而不是干等 120 秒超时。
+        string savedPath = await link.WaitFileAckAsync(ct);
+        if (savedPath.Length == 0)
+            throw new IOException("平板没有保存文件（磁盘空间不足或存储不可用）");
     }
 
     /// <summary>对端确认收到文件已保存（回复 FileEnd 的回执）。</summary>

@@ -166,6 +166,12 @@
     <string name="toast_file_send_failed">文件发送失败</string>
     <string name="toast_file_pick_failed">未选择文件</string>
     <string name="toast_file_transfer_busy">文件传输中，请稍候</string>
+    <string name="toast_file_receive_failed">接收文件失败：%1$s</string>
+    <string name="file_err_no_storage">存储不可用（接收目录无法访问）</string>
+    <string name="file_err_no_space">剩余空间不足</string>
+    <string name="file_err_too_big">超出单次传输上限</string>
+    <string name="file_err_write">写入失败</string>
+    <string name="file_err_save">保存失败（临时文件保留为 %1$s）</string>
 
     <!-- ================= 文件面板（顶栏「文件」按钮） ================= -->
     <string name="btn_files">文件</string>

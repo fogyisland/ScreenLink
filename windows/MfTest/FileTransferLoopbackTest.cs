@@ -143,6 +143,156 @@ internal static class FileTransferLoopbackTest
         }
         try { File.Delete(back.TempPath); } catch { }
 
+        // ================================================================
+        // 失败回执：接收方收下了数据但**存不下来**（磁盘满 / 改名失败），
+        // 回一条空路径的 FileAck。发起方必须把这次传输判为失败并抛出，
+        // 而且 `FileTransferActive` 必须复位（否则后续发送全被拒）。
+        //
+        // ⚠️ 以前这条路径是"发起方永远等不到 Ack → 状态永久卡在传输中"。
+        // ================================================================
+        Console.WriteLine("\n=== 失败回执：对端没保存成功 ===");
+        var failReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnFailReceived(string name, long size, string tempPath, string reqId)
+        {
+            try { File.Delete(tempPath); } catch { }
+            _ = receiver.SendFileAckAsync("", reqId);   // 空路径 = 没保存成功
+            failReceived.TrySetResult(true);
+        }
+        receiver.FileTransferReceived += OnFailReceived;
+
+        bool detected = false;
+        try
+        {
+            await sender.SendFileBeginAsync("fail-test.bin", 4);
+            await sender.SendFileChunkAsync(new byte[] { 1, 2, 3, 4 });
+            await sender.SendFileEndAsync();
+            await failReceived.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            string failAckPath = await sender.WaitFileAckAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            // 空路径 = 对端明确说「没保存成功」（LinkSessionRunner 会据此抛 IOException）
+            detected = failAckPath.Length == 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[FAIL] 未预期的异常 {ex.GetType().Name}: {ex.Message}");
+            rc = 1;
+        }
+        finally
+        {
+            receiver.FileTransferReceived -= OnFailReceived;
+        }
+
+        if (!detected)
+        {
+            Console.WriteLine("[FAIL] 对端回了空路径，发起方却没有识别成失败");
+            rc = 1;
+        }
+        else if (sender.FileTransferActive)
+        {
+            Console.WriteLine("[FAIL] 失败之后 FileTransferActive 还是 true（后续发送会全被拒）");
+            rc = 1;
+        }
+        else
+        {
+            Console.WriteLine("[OK] 空路径回执 → 判为失败，且传输状态已复位");
+        }
+
+        // ================================================================
+        // 接收方自己的失败路径：对端声明 2 字节却发了 8 字节 → 接收中止。
+        // 这时**仍然必须**在 FileEnd 时回一条空路径的 Ack ——
+        // 以前中止就直接 `_fileTransferActive = false`，FileEnd 被整个跳过，
+        // 发起方要干等到 120 秒超时。
+        // ================================================================
+        Console.WriteLine("\n=== 接收方中止后仍要回失败确认 ===");
+        {
+            await sender.SendFileBeginAsync("over-declared.bin", 2);
+            await sender.SendFileChunkAsync(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+            await sender.SendFileEndAsync();
+            try
+            {
+                string overAck = await sender.WaitFileAckAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                if (overAck.Length != 0)
+                {
+                    Console.WriteLine($"[FAIL] 接收方中止了，却回了成功路径: {overAck}");
+                    rc = 1;
+                }
+                else if (sender.FileTransferActive)
+                {
+                    Console.WriteLine("[FAIL] 中止之后 FileTransferActive 还是 true");
+                    rc = 1;
+                }
+                else
+                {
+                    Console.WriteLine("[OK] 接收方中止 → 回空路径确认，发起方状态已复位");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[FAIL] 没收到中止后的失败确认: {ex.GetType().Name}: {ex.Message}");
+                rc = 1;
+            }
+        }
+
+        // ================================================================
+        // 并发传输交叉：我们正在发，对端也开始发。
+        // 两端都以**收到的 FileBegin** 为准 —— 本机那一轮作废，发起方必须
+        // 拿到"被打断"的失败（不是"存储空间不足"），而不是静默混进去。
+        // ================================================================
+        Console.WriteLine("\n=== 两个方向同时开始发：以对端的 Begin 为准 ===");
+        {
+            var theirsDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // 对端发来的文件也走一次落盘 + Ack，否则临时文件会留在 %TEMP%
+            void OnTheirFile(string n, long s, string tempPath, string rid)
+            {
+                try { File.Delete(tempPath); } catch { }
+                _ = sender.SendFileAckAsync("C:\\tmp\\theirs.bin", rid);
+                theirsDone.TrySetResult(true);
+            }
+            sender.FileTransferReceived += OnTheirFile;
+
+            await sender.SendFileBeginAsync("mine.bin", 1024);
+
+            // 对端（这里扮演平板）也开始发一个文件 —— 它会淘汰我们那一轮
+            await receiver.SendFileBeginAsync("theirs.bin", 4);
+            await receiver.SendFileChunkAsync(new byte[] { 9, 9, 9, 9 });
+            await receiver.SendFileEndAsync();
+
+            bool aborted = false;
+            try
+            {
+                await sender.WaitFileAckAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            catch (IOException ex)
+            {
+                aborted = ex.Message.Contains("作废") || ex.Message.Contains("打断");
+                if (!aborted)
+                    Console.WriteLine($"[FAIL] 异常原因不对（应为\"被打断/作废\"）: {ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[FAIL] 期待 IOException，实际 {ex.GetType().Name}: {ex.Message}");
+            }
+
+            if (!aborted)
+            {
+                Console.WriteLine("[FAIL] 对端开始发文件，本机那一轮却没有被判为失败");
+                rc = 1;
+            }
+            else if (sender.FileTransferActive)
+            {
+                Console.WriteLine("[FAIL] 被打断之后 FileTransferActive 还是 true");
+                rc = 1;
+            }
+            else
+            {
+                Console.WriteLine("[OK] 交叉传输 → 本机那一轮作废并抛 IOException");
+            }
+
+            // 等对端那个文件也收完（证明作废之后接收路径仍然正常）
+            await theirsDone.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            sender.FileTransferReceived -= OnTheirFile;
+        }
+
         try { File.Delete(srcPath); } catch { }
         try { File.Delete(finalPath); } catch { }
 

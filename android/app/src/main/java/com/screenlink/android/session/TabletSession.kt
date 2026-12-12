@@ -77,6 +77,17 @@ class TabletSession(
     /** 正在接收的这轮传输的 reqId（PC 端请求下载时非空，用于回 FileAck 配对）。 */
     @Volatile var receivingReqId: String = ""
 
+    /**
+     * 这一轮接收**为什么失败**（0 = 没失败，值是 `R.string.file_err_*`）。
+     *
+     * 为什么要有这个字段：以前写盘失败 / 存储不可用时只是把 [receivingFileOutput]
+     * 置空，`FILE_END` 走到 `if (out != null)` 为假就什么都不做 ——
+     * 既不给对端回执、也不复位 [fileTransferActive]，于是文件面板永久卡在
+     * 「传输中」，只能断线重连才恢复。现在把原因记下来，`FILE_END` 据此
+     * 回一条**失败回执**（`FileAck` 带空路径）并提示用户。
+     */
+    @Volatile var receivingFailed: Int = 0
+
     /** 保护上面这几个接收字段 + 输出流。 */
     val fileTransferLock = Any()
 
@@ -85,6 +96,17 @@ class TabletSession(
 
     /** 平板 -> PC 方向：正在发送的待确认文件名（收到对端 FileAck 后清零）。 */
     @Volatile var pendingSentFileName: String? = null
+
+    /**
+     * 发送序号：每次 [ScreenLinkService.streamToWindows] 开始时自增，用来做**归属校验**。
+     *
+     * 为什么需要：等 `FileAck` 的超时是 `postDelayed` 挂上去的，120 秒后才会跑。
+     * 如果这中间用户又发了一个文件、或者正在**接收**电脑发来的文件
+     * （同一时刻只允许一个传输，`fileTransferActive` 是共用的），
+     * 旧定时器一到就会把**新**传输的状态清掉。
+     * 带上序号就只清自己那一轮。
+     */
+    @Volatile var pendingSendSeq: Long = 0
 
     // ---------------- 流参数（来自 StreamConfig） ----------------
 
@@ -201,8 +223,12 @@ class TabletSession(
             receivingFilePath = null
             receivingFileBytes = 0
             receivingReqId = ""
+            receivingFailed = 0
+            // 发送侧也在这把锁里复位：接收循环的 finally 调这里时，
+            // `streamToWindows` 所在的发送线程可能正好在检查 / 写这些字段。
+            fileTransferActive = false
+            pendingSentFileName = null
+            pendingSendSeq = 0
         }
-        fileTransferActive = false
-        pendingSentFileName = null
     }
 }

@@ -156,17 +156,30 @@ class TabletSessionTest {
         val s = TabletSession(id = 1)
         s.fileTransferActive = true
         s.pendingSentFileName = "a.bin"
+        s.pendingSendSeq = 7
         s.receivingFileName = "b.bin"
         s.receivingFileBytes = 123
         s.receivingReqId = "req"
+        s.receivingFailed = 999   // 随便一个非 0 值（真实值是 R.string.file_err_*）
 
         s.clearTransferOnDisconnect()
 
         assertFalse("断线后必须复位传输标志，否则文件面板永远卡在「传输中」", s.fileTransferActive)
         assertNull(s.pendingSentFileName)
+        assertEquals("发送序号也要清零（否则旧超时定时器会命中新传输）", 0L, s.pendingSendSeq)
         assertNull(s.receivingFileName)
         assertEquals(0L, s.receivingFileBytes)
         assertEquals("", s.receivingReqId)
+        assertEquals(
+            "失败原因也要清 —— 否则下一条 FAIL_END 会拿上一轮的旧原因上屏",
+            0, s.receivingFailed
+        )
+    }
+
+    @Test
+    fun receivingFailedDefaultsToZero() {
+        // 0 = 没失败。FILE_END 靠它区分「按失败回执」和「按成功落盘」。
+        assertEquals(0, TabletSession(id = 1).receivingFailed)
     }
 
     @Test

@@ -296,6 +296,37 @@ public sealed class LinkSession : IAsyncDisposable
     private string _fileTransferReqId = "";
 
     /// <summary>
+    /// 发起方等对端 FileAck 的等待点。
+    ///
+    /// 结果：<c>(Path, Error)</c>。Path 非空 = 对端落盘路径；Path 为空且 Error 为空
+    /// = 对端明确回「没保存成功」；Error 非空 = 传输被中断（原因在 Error 里）。
+    ///
+    /// ⚠️ 收到 Ack 时**不**把它置 null —— 发起方是"边发边收"的，
+    ///    Ack 完全可能在我们调 <see cref="WaitFileAckAsync"/> 之前就到了
+    ///    （End 刚写出去，平板那边立刻回）。置空的话发起方会读不到结果、
+    ///    把成功的传输误判成失败。由等待方（或下一轮 Begin / Disconnect）负责清。
+    ///
+    /// ⚠️ 错误串**挂在每个等待点自己身上**，不放在字段里 ——
+    ///    否则上一轮被作废时写的原因会被下一轮读到（说错原因）。
+    /// </summary>
+    private TaskCompletionSource<(string Path, string Error)>? _ackTcs;
+
+    /// <summary>创建一个新的等待点（调用方持锁）。</summary>
+    private static TaskCompletionSource<(string Path, string Error)> NewAckWait()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// 发起方等 FileAck 的上限。
+    ///
+    /// ⚠️ 以前**完全没有**这个超时：平板不回 Ack（存储满 / 老版本 / 收到 End 但
+    ///    落盘失败）时 `_fileTransferActive` 永远是 true，
+    ///    Agent 那边 `if (runner.FileTransferActive) → 放弃本次发送`
+    ///    就再也发不出任何文件，只能重启代理。这和 Android 侧那个
+    ///    「文件面板永久卡在传输中」是同一个 bug 的两端。
+    /// </summary>
+    private static readonly TimeSpan FileAckTimeout = TimeSpan.FromSeconds(120);
+
+    /// <summary>
     /// 接收文件时的临时落盘文件（流式写入，不在内存里攒）。
     ///
     /// 用临时文件而不是 MemoryStream：平板发个 1GB 视频，攒进内存就是 1GB 常驻。
@@ -305,20 +336,138 @@ public sealed class LinkSession : IAsyncDisposable
     private string _fileTransferTempPath = "";
     private long _fileTransferBytesReceived;
 
+    /// <summary>
+    /// 文件传输状态（发送方的 Ack 等待点 / 接收方的临时文件 / 失败标记）的互斥。
+    ///
+    /// 接收侧的改动全在接收循环线程上，但**发送侧**在任意线程
+    /// （代理的发送任务、界面触发的下载），两边会同时读写这几个字段 ——
+    /// 以前没有锁，靠"恰好不会同时发生"过日子。
+    /// </summary>
+    private readonly object _fileTransferLock = new();
+
+    /// <summary>
+    /// 这一轮接收**已经失败**（临时文件已丢弃，但还没收到 FileEnd）。
+    ///
+    /// 为什么要单独记：早先失败路径直接 `_fileTransferActive = false`，
+    /// 于是随后到达的 FileEnd 因为 `if (_fileTransferActive …)` 为假被整个跳过 ——
+    /// 既不给对端回执、也不复位任何状态，发起方只能等到 120 秒超时。
+    /// </summary>
+    private bool _receiveFailed;
+
+    /// <summary>失败那一轮的 reqId（回执要带回去，对端靠它配对）。</summary>
+    private string _receiveFailReqId = "";
+
     /// <summary>关掉并删掉接收用的临时文件（异常路径 / 断线 / 对端发新的 Begin 时都要调）。</summary>
     private void DiscardReceiveTemp()
     {
-        var fs = _fileTransferTemp;
-        _fileTransferTemp = null;
-        if (fs is not null)
+        // Monitor 可重入 —— 从 HandleMessage 里持锁调用也安全。
+        lock (_fileTransferLock)
         {
-            try { fs.Dispose(); } catch { }
+            var fs = _fileTransferTemp;
+            _fileTransferTemp = null;
+            if (fs is not null)
+            {
+                try { fs.Dispose(); } catch { }
+            }
+            string path = _fileTransferTempPath;
+            _fileTransferTempPath = "";
+            if (path.Length > 0)
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+            }
         }
-        string path = _fileTransferTempPath;
-        _fileTransferTempPath = "";
-        if (path.Length > 0)
+    }
+
+    /// <summary>
+    /// 复位整条传输的状态（调用方必须已持 <see cref="_fileTransferLock"/>）。
+    /// </summary>
+    private void ResetTransferStateLocked()
+    {
+        _fileTransferActive = false;
+        _fileTransferLocalInitiated = false;
+        _fileTransferReqId = "";
+        _fileTransferName = "";
+        _fileTransferSize = 0;
+        _fileTransferBytesReceived = 0;
+        _receiveFailed = false;
+        _receiveFailReqId = "";
+    }
+
+    /// <summary>
+    /// 接收失败时给对方回一条**空路径**的 FileAck。
+    ///
+    /// 协议里没有专门的 NACK —— `savedPath` 为空就是"我没收下"
+    /// （磁盘满 / 存储不可用 / 超限中止 / 改名失败）。
+    /// 不回的话发起方要等满 120 秒超时才知道失败（期间它发不了别的文件）。
+    /// </summary>
+    private void SendReceiveFailureAck(string reqId)
+    {
+        _ = Task.Run(async () =>
         {
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
+            try
+            {
+                Trace($"[链路] 回失败确认（空路径）: reqId={reqId}");
+                await SendFileAckAsync("", reqId, _cts.Token);
+            }
+            catch (Exception ex)
+            {
+                Trace($"[链路] 回失败确认失败: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// 发起方的收尾：等对端的 FileAck（最多 <see cref="FileAckTimeout"/>）。
+    ///
+    /// 返回值：非空 = 对端落盘的路径；空串 = 对端明确回「没保存成功」。
+    /// **超时 / 链路断开抛 IOException** —— 这样调用方（代理）能把这次发送
+    /// 记成失败并在界面上说出来，而且传输状态已经被复位（不会卡住后续发送）。
+    /// </summary>
+    public async Task<string> WaitFileAckAsync(CancellationToken ct = default)
+    {
+        TaskCompletionSource<(string Path, string Error)>? tcs;
+        lock (_fileTransferLock)
+        {
+            tcs = _ackTcs;
+            // 已经收到过结果（Ack 在 End 之后立刻到达，早于这里）→ 直接取
+            if (tcs is not null && tcs.Task.IsCompleted)
+            {
+                (string Path, string Error) done = tcs.Task.Result;
+                _ackTcs = null;
+                if (done.Error.Length > 0) throw new IOException(done.Error);
+                return done.Path;
+            }
+        }
+        if (tcs is null)
+        {
+            // 没有等待点 = 这一轮已经被作废：对端开始了新的传输（收到 FileBegin 时
+            // 我们会把 _ackTcs 让给对面并在这里置 null），或者链路已经断开。
+            // ⚠️ 不能返回 ""，那会被上层误认为"对端明确回了没保存成功"——
+            //    真实原因完全不同（用户该看到的是"传输被打断"，不是"存储空间不足"）。
+            throw new IOException("文件传输已作废（对端开始了新的传输，或链路已断开）");
+        }
+
+        try
+        {
+            (string Path, string Error) result = await tcs.Task.WaitAsync(FileAckTimeout, ct);
+            lock (_fileTransferLock)
+            {
+                if (_ackTcs == tcs) _ackTcs = null;
+            }
+            if (result.Error.Length > 0) throw new IOException(result.Error);
+            return result.Path;
+        }
+        catch (TimeoutException)
+        {
+            lock (_fileTransferLock)
+            {
+                if (_ackTcs == tcs)
+                {
+                    _ackTcs = null;
+                    ResetTransferStateLocked();
+                }
+            }
+            throw new IOException($"等待对端确认超时（{FileAckTimeout.TotalSeconds:0} 秒）");
         }
     }
 
@@ -1054,39 +1203,51 @@ public sealed class LinkSession : IAsyncDisposable
                     // 文件就这么没了，日志里也看不出异常（2026-12-09 发现）。
                     //
                     // 协议上"谁先发 Begin 谁是发起方"是确定的，没有歧义。
-                    if (_fileTransferLocalInitiated)
+                    TaskCompletionSource<(string Path, string Error)>? abandonedAck;
+                    lock (_fileTransferLock)
                     {
-                        // 我们正在发一个文件，对端同时也开始发了 —— 协议不支持并发传输，
-                        // 以对端这次为准（我们的发送状态作废），至少别把对面的文件弄丢。
-                        Trace("[链路] 对端开始传文件（与我们正在发的文件重叠，以对端为准）");
-                        _fileTransferLocalInitiated = false;
-                    }
-                    _fileTransferActive = false;   // 上一轮（如果有）作废
+                        if (_fileTransferLocalInitiated)
+                        {
+                            // 我们正在发一个文件，对端同时也开始发了 —— 协议不支持并发传输，
+                            // 以对端这次为准（我们的发送状态作废），至少别把对面的文件弄丢。
+                            Trace("[链路] 对端开始传文件（与我们正在发的文件重叠，以对端为准）");
+                        }
+                        // 上一轮的 Ack 等待点（如果有）一并作废，别让发送方一直等下去
+                        abandonedAck = _ackTcs;
+                        ResetTransferStateLocked();
+                        _ackTcs = null;
 
-                    _fileTransferName = fileName;
-                    _fileTransferSize = totalSize;
-                    _fileTransferBytesReceived = 0;
-                    _fileTransferReqId = incomingReqId;
+                        _fileTransferName = fileName;
+                        _fileTransferSize = totalSize;
+                        _fileTransferBytesReceived = 0;
+                        _fileTransferReqId = incomingReqId;
 
-                    // 接收方：开一个临时文件流式写（不在内存里攒）
-                    DiscardReceiveTemp();
-                    try
-                    {
-                        _fileTransferTempPath = Path.Combine(
-                            Path.GetTempPath(),
-                            $"screenlink-recv-{Guid.NewGuid():N}.part");
-                        _fileTransferTemp = new FileStream(
-                            _fileTransferTempPath, FileMode.CreateNew, FileAccess.Write,
-                            FileShare.None, 4096, FileOptions.SequentialScan);
-                    }
-                    catch (Exception ex)
-                    {
-                        Trace($"[链路] 创建接收临时文件失败: {ex.Message}");
-                        _fileTransferTemp = null;
-                        _fileTransferTempPath = "";
-                    }
+                        // 接收方：开一个临时文件流式写（不在内存里攒）
+                        DiscardReceiveTemp();
+                        try
+                        {
+                            _fileTransferTempPath = Path.Combine(
+                                Path.GetTempPath(),
+                                $"screenlink-recv-{Guid.NewGuid():N}.part");
+                            _fileTransferTemp = new FileStream(
+                                _fileTransferTempPath, FileMode.CreateNew, FileAccess.Write,
+                                FileShare.None, 4096, FileOptions.SequentialScan);
+                        }
+                        catch (Exception ex)
+                        {
+                            // ⚠️ 建不了临时文件**不能**当作"正常接收"往下走：
+                            //    Chunk 会被静默丢弃，FileEnd 时又没有临时文件回执 —— 对方白等。
+                            //    这里直接标记失败，等 FileEnd 时回一条空路径的 Ack。
+                            Trace($"[链路] 创建接收临时文件失败: {ex.Message}");
+                            _fileTransferTemp = null;
+                            _fileTransferTempPath = "";
+                            _receiveFailed = true;
+                            _receiveFailReqId = incomingReqId;
+                        }
 
-                    _fileTransferActive = true;
+                        _fileTransferActive = true;
+                    }
+                    abandonedAck?.TrySetResult(("", "文件传输被对端的新传输打断"));
                     FileTransferStarted?.Invoke(fileName, totalSize);
                     Trace($"[链路] 对端开始传文件: {fileName} ({totalSize})");
                 }
@@ -1113,7 +1274,14 @@ public sealed class LinkSession : IAsyncDisposable
                         {
                             Trace($"[链路] 接收中止：{(overDeclared ? $"超出对端声明的大小（{total} 字节）" : $"超出单次上限（{MaxReceiveBytes} 字节）")}");
                             DiscardReceiveTemp();
-                            _fileTransferActive = false;
+                            lock (_fileTransferLock)
+                            {
+                                // ⚠️ 不能只把 _fileTransferActive 置 false：
+                                //    那样随后到达的 FileEnd 会被整个跳过，对端永远收不到回执。
+                                _receiveFailed = true;
+                                _receiveFailReqId = _fileTransferReqId;
+                                _fileTransferBytesReceived = 0;
+                            }
                             break;
                         }
 
@@ -1128,58 +1296,106 @@ public sealed class LinkSession : IAsyncDisposable
                             // 别让后面的 FileEnd 拿一个残文件去回 Ack
                             Trace($"[链路] 写接收临时文件失败: {ex.Message}");
                             DiscardReceiveTemp();
-                            _fileTransferActive = false;
+                            lock (_fileTransferLock)
+                            {
+                                _receiveFailed = true;
+                                _receiveFailReqId = _fileTransferReqId;
+                            }
                         }
                     }
                 }
                 break;
 
             case MessageType.FileEnd:
-                if (_fileTransferActive && !_fileTransferLocalInitiated)
+                if (_fileTransferLocalInitiated)
                 {
-                    // 接收方收尾：关流 → 把临时文件路径交给调用方，由它移动 + 回 Ack
-                    string name = _fileTransferName;
-                    long size = _fileTransferSize;
-                    long received = _fileTransferBytesReceived;
-                    string tempPath = _fileTransferTempPath;
-                    string reqId = _fileTransferReqId;
+                    // 我们自己正在发文件，却收到对端的 FileEnd —— 状态串了（并发传输）。
+                    // 只管记一笔：真正的收尾由我们发出去的那条 FileEnd 的 Ack 负责。
+                    Trace("[链路] 收到 FileEnd，但我们是发起方（忽略）");
+                    break;
+                }
 
-                    var fs = _fileTransferTemp;
-                    _fileTransferTemp = null;
-                    _fileTransferTempPath = "";
-                    _fileTransferBytesReceived = 0;
-                    _fileTransferActive = false;
-                    _fileTransferReqId = "";
+                {
+                    FileStream? fs;
+                    string name, reqId, tempPath;
+                    long size, received;
+                    bool endFailed, hadTransfer;
+                    lock (_fileTransferLock)
+                    {
+                        // ⚠️ 失败路径也必须走到这里：`_receiveFailed` 时不再看
+                        //    `_fileTransferActive`（它在失败时已被清掉），
+                        //    否则随后到达的 FileEnd 会被整个跳过，对端永远收不到回执。
+                        endFailed = _receiveFailed;
+                        hadTransfer = _fileTransferActive || _receiveFailed;
+                        fs = _fileTransferTemp;
+                        name = _fileTransferName;
+                        size = _fileTransferSize;
+                        received = _fileTransferBytesReceived;
+                        tempPath = _fileTransferTempPath;
+                        reqId = _receiveFailed ? _receiveFailReqId : _fileTransferReqId;
+
+                        _fileTransferTemp = null;
+                        _fileTransferTempPath = "";
+                        _fileTransferBytesReceived = 0;
+                        ResetTransferStateLocked();
+                    }
+
+                    if (!hadTransfer)
+                    {
+                        Trace("[链路] 收到 FileEnd 但没有进行中的接收（忽略）");
+                        break;
+                    }
 
                     if (fs is not null)
                     {
                         try { fs.Dispose(); } catch { }
                     }
 
-                    if (tempPath.Length > 0)
+                    if (endFailed || tempPath.Length == 0 || !File.Exists(tempPath))
                     {
-                        Trace($"[链路] 文件接收完成: {name}（{received} 字节）");
-                        FileTransferReceived?.Invoke(name, received > 0 ? received : size, tempPath, reqId);
+                        Trace($"[链路] 文件接收失败: {name}");
+                        SendReceiveFailureAck(reqId);
+                        break;
                     }
-                    else
-                    {
-                        Trace($"[链路] 文件接收失败（没有可用的临时文件）: {name}");
-                    }
+
+                    Trace($"[链路] 文件接收完成: {name}（{received} 字节）");
+                    FileTransferReceived?.Invoke(name, received > 0 ? received : size, tempPath, reqId);
                 }
                 break;
 
             case MessageType.FileAck:
-                if (_fileTransferLocalInitiated && _fileTransferActive)
+                if (ProtocolCodec.TryParseFileAck(payload, out string savedPath, out string ackReqId))
                 {
-                    // 发起方收到了对端的 FileAck -> 传输完成
-                    if (ProtocolCodec.TryParseFileAck(payload, out string savedPath, out string ackReqId))
+                    TaskCompletionSource<(string Path, string Error)>? ackTcs = null;
+                    bool ours = false;
+                    lock (_fileTransferLock)
                     {
-                        _fileTransferActive = false;
-                        // 复位发起方标志 —— 不复位的话，下一次收到对端的 FileBegin
-                        // 会被误判成"我们还在发"，对面的文件就被静默丢掉了。
-                        _fileTransferLocalInitiated = false;
-                        FileTransferAcked?.Invoke(savedPath, ackReqId);
+                        // ⚠️ 只认「本端正在发文件」时的 Ack。
+                        //    没有这个闸门的话，一条过期 / 乱序的 Ack 会把**正在接收**的
+                        //    状态一并清掉（ResetTransferStateLocked），对端的文件就被静默丢了。
+                        if (_fileTransferLocalInitiated)
+                        {
+                            ours = true;
+                            // ⚠️ 这里**不**把 _ackTcs 置 null：
+                            //    Ack 常在发起方调 WaitFileAckAsync **之前**就到
+                            //    （End 刚写出去，对端立刻回）。置空的话等待方读不到结果，
+                            //    会把成功的传输误判成失败。由等待方（或下一轮 Begin / Disconnect）清。
+                            ackTcs = _ackTcs;
+                            // 复位发起方标志 —— 不复位的话，下一次收到对端的 FileBegin
+                            // 会被误判成"我们还在发"，对面的文件就被静默丢掉了。
+                            ResetTransferStateLocked();
+                        }
                     }
+
+                    if (!ours)
+                    {
+                        Trace("[链路] 收到 FileAck，但本端没有在发文件（忽略）");
+                        break;
+                    }
+
+                    // 空路径 = 对端明确表示"没收下"（磁盘满 / 写失败 / 名字被拒）
+                    ackTcs?.TrySetResult((savedPath ?? "", ""));
+                    FileTransferAcked?.Invoke(savedPath ?? "", ackReqId);
                 }
                 break;
 
@@ -1308,12 +1524,28 @@ public sealed class LinkSession : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(fileSize),
                 $"文件超过协议上限（4GB）: {fileSize} 字节");
 
-        _fileTransferLocalInitiated = true;
-        _fileTransferActive = true;
-        _fileTransferName = fileName;
-        _fileTransferSize = fileSize;
-        _fileTransferReqId = reqId ?? "";
-        _fileTransferBytesReceived = 0;
+        TaskCompletionSource<(string Path, string Error)>? abandonedAck;
+        lock (_fileTransferLock)
+        {
+            // 上一轮如果还在等 Ack，先让它失败（同一时刻只允许一个传输，
+            // 旧的那轮永远等不到正确的 Ack —— 不能让调用方挂 120 秒）
+            abandonedAck = _ackTcs;
+
+            _fileTransferLocalInitiated = true;
+            _fileTransferActive = true;
+            _fileTransferName = fileName;
+            _fileTransferSize = fileSize;
+            _fileTransferReqId = reqId ?? "";
+            _fileTransferBytesReceived = 0;
+            _receiveFailed = false;
+            _receiveFailReqId = "";
+
+            // 这一轮的 Ack 等待点：由 SendFileChunkedAsync / SendFileFromStreamAsync
+            // 在 SendFileEndAsync 之后 await（见 WaitFileAckAsync）。
+            _ackTcs = NewAckWait();
+        }
+        abandonedAck?.TrySetResult(("", "文件传输被对端的新传输打断"));
+
         // 我们变成发起方了，之前残留的接收临时文件作废
         DiscardReceiveTemp();
         return SendMessageAsync(MessageType.FileBegin,
@@ -1442,10 +1674,17 @@ public sealed class LinkSession : IAsyncDisposable
         // 传到一半断线：临时文件作废（否则 %TEMP% 里会积一堆 .part）
         DiscardReceiveTemp();
 
-        // 传输状态也一并复位（重连后不能还留着上一条连接的"我在发起"标志）
-        _fileTransferActive = false;
-        _fileTransferLocalInitiated = false;
-        _fileTransferReqId = "";
+        // 传输状态也一并复位（重连后不能还留着上一条连接的"我在发起"标志），
+        // 并把在等 Ack 的调用方唤醒（否则它在 120 秒超时之前一直挂着）
+        TaskCompletionSource<(string Path, string Error)>? ackTcs;
+        lock (_fileTransferLock)
+        {
+            ackTcs = _ackTcs;
+            _ackTcs = null;
+            ResetTransferStateLocked();
+        }
+        // 唤醒在等 Ack 的调用方（否则它要干等满 120 秒超时）
+        ackTcs?.TrySetResult(("", "链路已断开"));
 
         // 认证状态随连接失效：重连要重新握手 + 重新认证
         IsAuthenticated = false;

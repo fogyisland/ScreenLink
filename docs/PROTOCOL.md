@@ -283,6 +283,18 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
 * `FileAck` payload：`savedPathLen:u16` + `savedPath:utf8`（无填充），
   末尾可选再跟 `reqIdLen:u16` + `reqId:utf8`。
 
+⚠️ **`savedPath` 为空串 = 接收方明确回了「没保存成功」**（磁盘满 / 写盘失败 /
+名字被拒 / 空目录不可用）。协议里没有单独的 NACK 消息，用空路径表示失败 ——
+老版本对端收到空路径只会多记一行日志，不会崩，所以不需要新的消息类型。
+
+发起方**必须**把空路径判为失败并复位移传输状态：
+* C#：`LinkSession.WaitFileAckAsync` 返回空串，`LinkSessionRunner` 据此抛 `IOException`
+  （Agent 的 `FileTransferActive` 才会复位，否则后续发送全被 "正在进行中" 拒掉）；
+  Ack 等待上限 120 秒，超时 / 断开同样抛 `IOException`。
+* 平板：`Listener.onFileSendFailed`，复位移 `fileTransferActive`。
+接收方**无论成败都必须回一条 `FileAck`**（失败回空路径）——
+以前失败路径直接跳过收尾，发起方要干等 120 秒，两边状态都会永久卡死。
+
 ⚠️ **`reqId` 必须放在 payload 的尾部**，不能插在前面：
 老版本平板按 `savedPathLen:u16 + savedPath:utf8` 解析，
 `reqId` 一旦放前面，它会把 reqId 的长度当成路径长度 —— 解析出乱码路径。
@@ -322,6 +334,10 @@ Windows 会认为有第二块屏，分辨率由欺骗器决定）。
 * ⚠️ **同一时刻只允许一个文件传输**。协议没有传输 id，两个方向的传输一旦交叉，
   两边的 `FileChunk` 会互相串到对方的文件里 —— 两个坏文件，而且双方都以为成功了。
   两端都在发起前检查「有没有传输在进行」。
+  万一真的交叉了（一边点击发送的同时对端也开始发），两端都以**收到的
+  `FileBegin` 为准**：本机那一轮作废，发起方那边会收到「传输已被作废」的失败
+  （C# `WaitFileAckAsync` 抛 `IOException`；平板停止继续发 Chunk），
+  不会静默把两个方向的数据混在一起。
 
 ### 浏览文件（两个方向通用）
 

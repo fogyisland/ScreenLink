@@ -420,6 +420,10 @@ internal static class Program
                     Log($"落盘从平板收到的文件失败: {ex.Message}");
                     // 落盘失败也要清掉临时文件，别在 %TEMP% 里积 .part
                     try { if (File.Exists(dataPath)) File.Delete(dataPath); } catch { }
+                    // ⚠️ 还必须回一条**空路径**的 FileAck。
+                    //    协议里 savedPath 为空 = 没保存成功。不回的话平板那边要等到
+                    //    120 秒超时才复位传输状态（期间它发不了任何文件）。
+                    try { await runner.SendFileAckAsync("", "", sourceId); } catch { }
                 }
             });
         };
@@ -427,7 +431,11 @@ internal static class Program
         runner.FileTransferAcked += (savedPath, reqId, targetId) =>
         {
             // reqId 非空 = 我们请求的下载（平板回 Ack），那边自己记日志
-            if (reqId.Length == 0)
+            if (reqId.Length > 0) return;
+            // 空路径 = 平板明确回了「没保存成功」（磁盘满 / 存储不可用 / 超限）
+            if (savedPath.Length == 0)
+                Log("平板未能保存文件（对端回了空路径的确认）");
+            else
                 Log($"平板已把文件保存: {savedPath}");
         };
 

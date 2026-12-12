@@ -122,6 +122,21 @@ class ScreenLinkService : Service() {
         fun onFileSent(fileName: String, savedPath: String) {}
 
         /**
+         * 接收电脑发来的文件**失败**（存储不可用 / 写盘失败 / 超限中止）。
+         *
+         * 以前这条路径完全静默：文件没了、对端一直等到超时，用户什么提示都没有；
+         * 更糟的是 `fileTransferActive` 还留在 true，文件面板永久卡在「传输中」。
+         *
+         * @param reason 已本地化的原因，可以直接上屏。
+         */
+        fun onFileReceiveFailed(fileName: String, reason: String) {}
+
+        /**
+         * 平板发到电脑的文件**没被收下**（对端回了空路径的 FileAck）。
+         */
+        fun onFileSendFailed(fileName: String, reason: String) {}
+
+        /**
          * 电脑回了目录列表（平板浏览电脑文件，回复 [ScreenLinkService.requestPcList]）。
          *
          * 参数：reqId、列的是哪个相对路径（空 = 根）、可浏览的根（只有列根时非空）、条目。
@@ -1019,6 +1034,16 @@ class ScreenLinkService : Service() {
         //
         // ⚠️ 但判断必须**按路**：全局一个标志会变成"连 A 时不能给 B 发文件"，
         //    而两路之间本来就各有各的 socket，根本不会串。
+        // 开一轮发送：置位 + 登记名字 + 领序号，**必须在同一个锁里**。
+        // 分开写的话存在窗口期：`fileTransferActive` 已经是 true 但 `pendingSendSeq`
+        // 还是 0 —— 此时若对端也发来 FileBegin（或在收 Ack），两条路径都会
+        // 「以为本机没在发文件」→ 状态被对端的收尾提前清掉。
+        //
+        // 序号的作用：等 Ack 的超时是 `postDelayed`，120 秒后才跑。这中间可能又发了
+        // 一个文件、或正在接收电脑发来的文件（同一时刻只允许一个传输，
+        // `fileTransferActive` 是共用的）—— 旧定时器到点会把**新**传输的状态清掉。
+        // 带上序号就只清自己那一轮。
+        var seq: Long
         synchronized(st.fileTransferLock) {
             if (st.fileTransferActive) {
                 Log.w(TAG, "已有文件传输在进行中${st.tag}，拒绝并发发送: $name")
@@ -1026,10 +1051,11 @@ class ScreenLinkService : Service() {
                 return false
             }
             st.fileTransferActive = true
+            // 只有「用户自己点的发送」才在这里登记名字（收到 Ack 时界面要提示"已发送"）。
+            // PC 端请求的下载不用提示，也不该顶掉用户正在发的那个名字。
+            if (reqId.isEmpty()) st.pendingSentFileName = name
+            seq = ++st.pendingSendSeq
         }
-        // 只有「用户自己点的发送」才在这里登记名字（收到 Ack 时界面要提示"已发送"）。
-        // PC 端请求的下载不用提示，也不该顶掉用户正在发的那个名字。
-        if (reqId.isEmpty()) st.pendingSentFileName = name
         try {
             // totalBytes < 0 表示未知；协议里 0 = 未知（对端只按 FileEnd 收尾）
             s.sendFrameBlocking(
@@ -1042,11 +1068,17 @@ class ScreenLinkService : Service() {
                 val buffer = ByteArray(FILE_TRANSFER_CHUNK_SIZE)
                 var n = stream.read(buffer)
                 while (n != -1) {
+                    // 这一轮已被作废（对端也开始发 / 已收尾）→ 立刻停手。
+                    // 继续灌 Chunk 的话，两边的数据会串进对方的文件里。
+                    if (synchronized(st.fileTransferLock) { st.pendingSendSeq } != seq) {
+                        Log.w(TAG, "本轮发送已被作废${st.tag}，停止发送: $name")
+                        return false
+                    }
                     if (n > 0) {
                         val chunk = if (n == buffer.size) buffer else buffer.copyOf(n)
                         if (!s.sendFrameBlocking(MsgType.FILE_CHUNK, chunk)) {
                             Log.w(TAG, "发送队列长时间阻塞${st.tag}，放弃发送: $name")
-                            st.fileTransferActive = false
+                            abortThisSend(st, seq)
                             return false
                         }
                         sent += n
@@ -1060,18 +1092,42 @@ class ScreenLinkService : Service() {
 
             // 等 Windows 的 FileAck。对方一直不回（链路断了 / 旧版本不认这条消息）
             // 就别把 fileTransferActive 永远卡在 true —— 那样文件面板再也发不出东西。
+            //
+            // ⚠️ 条件**不能**写成 `reqId.isEmpty()`：
+            //    PC 请求的下载（reqId 非空）不回 Ack 时同样会把标志卡死，
+            //    之后本机所有发送都被 `if (st.fileTransferActive) return false` 拒绝。
+            //    改用序号做归属校验，两个方向共用同一套兜底。
             mainHandler.postDelayed({
-                if (reqId.isEmpty() && st.fileTransferActive && st.pendingSentFileName == name) {
-                    Log.w(TAG, "等 FileAck 超时${st.tag}，复位传输状态: $name")
-                    st.fileTransferActive = false
-                    st.pendingSentFileName = null
+                synchronized(st.fileTransferLock) {
+                    if (st.pendingSendSeq == seq && st.fileTransferActive) {
+                        Log.w(TAG, "等 FileAck 超时${st.tag}，复位传输状态: $name")
+                        st.fileTransferActive = false
+                        st.pendingSentFileName = null
+                        st.pendingSendSeq = 0
+                    }
                 }
             }, FILE_ACK_TIMEOUT_MS)
             return true
         } catch (e: Exception) {
             Log.w(TAG, "发送文件失败${st.tag}: ${e.message}")
-            st.fileTransferActive = false
+            abortThisSend(st, seq)
             return false
+        }
+    }
+
+    /**
+     * 放弃**这一轮**发送（队列阻塞 / 读文件抛异常）。
+     *
+     * ⚠️ 必须带序号：`fileTransferActive` 与 `pendingSendSeq` 是同一路共用的，
+     *    上一轮的收尾（120 秒超时定时器、或迟到的 Ack）可能已经在别的线程上复位过，
+     *    甚至用户已经发起了新的一轮 —— 无脑置 false 会把**新一轮**的状态抹掉。
+     */
+    private fun abortThisSend(st: TabletSession, seq: Long) {
+        synchronized(st.fileTransferLock) {
+            if (st.pendingSendSeq != seq) return   // 这一轮已经被收尾 / 被新的顶掉了
+            st.fileTransferActive = false
+            st.pendingSentFileName = null
+            st.pendingSendSeq = 0
         }
     }
 
@@ -2090,7 +2146,18 @@ class ScreenLinkService : Service() {
                         val fileName = begin?.name ?: ""
                         val totalSize = begin?.totalSize ?: 0L
                         val reqId = begin?.reqId ?: ""
+                        // ⚠️ 协议不支持并发传输：对端在**我们正发文件**的时候也开始了发 ——
+                        //    以对端这次为准（和 Windows 端 LinkSession 的处理一致）。
+                        //    不作废我们那一轮的话，两边共用的 `fileTransferActive` 会被
+                        //    对端的 FILE_END 提前清掉，用户立刻又能发起一次发送，
+                        //    两个方向的 Chunk 就会串进对方的文件里（两个坏文件）。
                         synchronized(st.fileTransferLock) {
+                            if (st.pendingSendSeq != 0L) {
+                                Log.w(TAG, "对端开始发文件，作废本机正在发的那一轮${st.tag}")
+                                st.pendingSendSeq = 0
+                                st.pendingSentFileName = null
+                                st.fileTransferActive = false
+                            }
                             // 上一条没收完的（异常断开）先关掉
                             try { st.receivingFileOutput?.close() } catch (ignored: Exception) { }
                             // ⚠️ **还要把上一轮的 .part 删掉**。
@@ -2111,20 +2178,36 @@ class ScreenLinkService : Service() {
                             st.receivingFileSize = totalSize
                             st.receivingFileBytes = 0
                             st.receivingReqId = reqId
+                            // 先当作"还没失败" —— 下面任何一步出问题都会写回具体原因，
+                            // FILE_END 据此回**失败回执**（不再静默吞掉整次传输）。
+                            st.receivingFailed = 0
                             val dir = getExternalFilesDir(null)
                             if (dir == null) {
                                 Log.w(TAG, "没有可用接收目录，拒绝接收文件")
                                 st.receivingFileOutput = null
                                 st.receivingFilePath = null
+                                st.receivingFailed = R.string.file_err_no_storage
                             } else {
                                 val part = File(dir, ".recv-${System.nanoTime()}.part")
-                                val out = FileOutputStream(part)
-                                st.receivingFileOutput = out
-                                st.receivingFilePath = part.absolutePath
+                                // ⚠️ 开文件也可能失败（目录被删 / SELinux / 无写权限）。
+                                //   以前这里没 try：异常会穿透到接收循环的 catch(Exception)
+                                //   → 整条会话断开，而且对端还在往里灌数据。
+                                try {
+                                    val out = FileOutputStream(part)
+                                    st.receivingFileOutput = out
+                                    st.receivingFilePath = part.absolutePath
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "创建接收临时文件失败${st.tag}: ${e.message}")
+                                    st.receivingFileOutput = null
+                                    st.receivingFilePath = null
+                                    st.receivingFailed = R.string.file_err_no_storage
+                                }
                             }
+                            // 接收这一轮开始（和上面那些字段在同一个锁里，避免别的线程
+                            // 看到"文件字段已就绪但 fileTransferActive 还是 false"的中间态）
+                            st.fileTransferActive = true
                         }
                         Log.i(TAG, "收到文件传输${st.tag}: $fileName（${totalSize} 字节）")
-                        st.fileTransferActive = true
                     }
 
                     MsgType.FILE_CHUNK -> {
@@ -2160,8 +2243,12 @@ class ScreenLinkService : Service() {
                                     st.receivingFileOutput = null
                                     st.receivingFilePath = null
                                     st.receivingFileBytes = 0
+                                    // 记下原因：FILE_END 要回失败回执并提示用户
+                                    st.receivingFailed = when {
+                                        overLimit || overDeclared -> R.string.file_err_too_big
+                                        else -> R.string.file_err_no_space
+                                    }
                                 }
-                                st.fileTransferActive = false
                             } else {
                                 try {
                                     out.write(frame.payload)
@@ -2174,6 +2261,7 @@ class ScreenLinkService : Service() {
                                         st.receivingFilePath?.let { p -> try { File(p).delete() } catch (ignored: Exception) { } }
                                         st.receivingFileOutput = null
                                         st.receivingFilePath = null
+                                        st.receivingFailed = R.string.file_err_write
                                     }
                                 }
                             }
@@ -2182,6 +2270,13 @@ class ScreenLinkService : Service() {
 
                     MsgType.FILE_END -> {
                         // 接收方收尾：关流 -> 把 .part 改成最终名（重名加 (1)）-> 回 FileAck
+                        //
+                        // ⚠️ 这里**无论成败都必须回一条 FileAck 并复位 fileTransferActive**。
+                        //    早先失败路径（存储不可用 / 写盘异常 / 超限中止）只把输出流置空，
+                        //    走到 `if (out != null …)` 为假就什么都不做 ——
+                        //    对端等 120 秒超时，平板这边 `fileTransferActive` 永远是 true
+                        //    → 文件面板永久卡在「传输中」，只能断线重连才恢复（实测踩过）。
+                        val failedRes = synchronized(st.fileTransferLock) { st.receivingFailed }
                         val out = synchronized(st.fileTransferLock) { st.receivingFileOutput }
                         val partPath = synchronized(st.fileTransferLock) { st.receivingFilePath }
                         val name = synchronized(st.fileTransferLock) { st.receivingFileName }
@@ -2193,49 +2288,141 @@ class ScreenLinkService : Service() {
                             st.receivingFilePath = null
                             st.receivingFileBytes = 0
                             st.receivingReqId = ""
+                            st.receivingFailed = 0
                         }
-                        if (out != null && partPath != null && name != null) {
-                            try { out.flush(); out.close() } catch (e: Exception) { Log.w(TAG, "关接收文件输出流失败", e) }
 
-                            val dir = getExternalFilesDir(null)
-                            val finalFile = uniqueReceiveTarget(dir, name)
-                            var savedPath: String? = null
-                            if (finalFile != null) {
-                                try {
-                                    if (!File(partPath).renameTo(finalFile)) {
-                                        // 极少数情况 rename 失败（跨卷/被占用）→ 退回复制
-                                        File(partPath).copyTo(finalFile, overwrite = true)
-                                        try { File(partPath).delete() } catch (ignored: Exception) { }
-                                    }
-                                    savedPath = finalFile.absolutePath
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "接收文件改名失败: ${e.message}")
+                        // 这一轮压根没开始收（对端没发 FileBegin 就发 End）——
+                        // 别回一条无从解释的空 Ack，记一笔就够了。
+                        val hadTransfer = out != null || name != null || failedRes != 0
+                        if (!hadTransfer) {
+                            Log.w(TAG, "收到 FILE_END 但没有进行中的接收${st.tag}，忽略")
+                        } else {
+                            out?.let { o ->
+                                try { o.flush(); o.close() } catch (e: Exception) {
+                                    Log.w(TAG, "关接收文件输出流失败", e)
                                 }
                             }
-                            if (savedPath == null) {
-                                // 改名失败就退回「就在 .part 位置」—— 至少数据还在
-                                savedPath = partPath
+
+                            var savedPath: String? = null
+                            // 名字没能落到正常文件名时的兜底路径（`.partial`），只用于提示用户
+                            var fallbackPath: String? = null
+                            if (failedRes == 0 && partPath != null && name != null) {
+                                val dir = getExternalFilesDir(null)
+                                val finalFile = uniqueReceiveTarget(dir, name)
+                                if (finalFile != null) {
+                                    try {
+                                        if (!File(partPath).renameTo(finalFile)) {
+                                            // 极少数情况 rename 失败（跨卷/被占用）→ 退回复制
+                                            File(partPath).copyTo(finalFile, overwrite = true)
+                                            try { File(partPath).delete() } catch (ignored: Exception) { }
+                                        }
+                                        savedPath = finalFile.absolutePath
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "接收文件改名失败${st.tag}: ${e.message}")
+                                    }
+                                }
+                                if (savedPath == null) {
+                                    // ⚠️ 改名失败**不能**把 `.recv-*.part` 当成功路径交出去：
+                                    //    那个名字被列表逻辑主动隐藏（FileBrowser / MainActivity
+                                    //    都过滤 `.recv-*` 和 `*.part`），对端以为文件落在正常路径，
+                                    //    用户却在 App 里怎么都找不到 = 静默丢文件。
+                                    //    改成一个**看得见**的名字（`.partial` 不会被过滤），
+                                    //    但**回执仍按失败**（空的 savedPath）—— 文件没到最终位置，
+                                    //    不能跟对端说"保存成功"。这里只把路径交给界面提示用。
+                                    fallbackPath = try {
+                                        val dir2 = getExternalFilesDir(null)
+                                        val visible = dir2?.let {
+                                            uniqueReceiveTarget(
+                                                it, SafeFileName.sanitize(name) + ".partial")
+                                        }
+                                        if (visible != null && File(partPath).renameTo(visible)) {
+                                            visible.absolutePath
+                                        } else {
+                                            partPath
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.w(TAG, "接收文件改名到 .partial 也失败${st.tag}: ${e.message}")
+                                        partPath
+                                    }
+                                    Log.w(TAG, "接收文件未能落到正常名字${st.tag}，保留在: $fallbackPath")
+                                }
                             }
 
-                            // 回 FileAck：告诉 Windows 端「我已经把文件写到这个路径了」
-                            // reqId 原样带回去（PC 端靠它配对「这个文件是我请求的」）
-                            s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath, reqId))
-                            st.fileTransferActive = false
-                            Log.i(TAG, "文件已保存到本地${st.tag}: $savedPath（${size} 字节）")
-                            mainHandler.post { listener?.onFileReceived(name, size, savedPath) }
+                            // 失败时回一条**空路径**的 Ack —— 协议里 savedPath 为空 = 没保存成功。
+                            // 不新增消息类型：老版本对端收到空路径只多记一行日志，不会崩。
+                            s.sendFrame(MsgType.FILE_ACK, buildFileAck(savedPath ?: "", reqId))
+                            synchronized(st.fileTransferLock) {
+                                // 只清"接收"这半边：万一同时有一轮发送在飞（理论上被
+                                // fileTransferActive 挡住了，但别依赖这一点），别把它的状态抹掉。
+                                if (st.pendingSendSeq == 0L) st.fileTransferActive = false
+                            }
+
+                            if (savedPath != null) {
+                                Log.i(TAG, "文件已保存到本地${st.tag}: $savedPath（${size} 字节）")
+                                mainHandler.post {
+                                    listener?.onFileReceived(name ?: "", size, savedPath)
+                                }
+                            } else {
+                                val why = when {
+                                    failedRes != 0 -> str(failedRes)
+                                    fallbackPath != null -> str(R.string.file_err_save, fallbackPath)
+                                    else -> str(R.string.file_err_write)
+                                }
+                                Log.w(TAG, "接收文件失败${st.tag}: ${name ?: "?"} — $why")
+                                mainHandler.post {
+                                    listener?.onFileReceiveFailed(name ?: "", why)
+                                }
+                            }
                         }
                     }
 
                     MsgType.FILE_ACK -> {
                         // 我们是发起方（平板 -> PC）：Windows 确认收到并保存了
+                        //
+                        // ⚠️ 只认「本机确实在发文件」时的 Ack（pendingSendSeq != 0）。
+                        //    没有这道闸门的话，一条过期 / 乱序的 Ack 会把**正在接收**
+                        //    那一轮的 `fileTransferActive` 一并清掉 —— 之后就能再发起
+                        //    一次发送，两个方向的 Chunk 会串进对方的文件里。
+                        //    Windows 端 LinkSession 的 FileAck 分支有同样的判断。
                         val ack = parseFileAck(frame.payload)
                         val savedPath = ack?.savedPath ?: ""
-                        Log.i(TAG, "Windows 已保存文件${st.tag}: $savedPath")
-                        mainHandler.post {
-                            st.pendingSentFileName?.let { n -> listener?.onFileSent(n, savedPath) }
-                            st.pendingSentFileName = null
+                        // 空路径 = 对端明确表示「没收下」（磁盘满 / 写失败 / 名字被拒）。
+                        // 协议里没有专门的 NACK，用空 savedPath 表示失败。
+                        val ok = savedPath.isNotEmpty()
+                        // 读名字 + 复位状态放在同一个锁里：不然「判断有没有在发」和
+                        // 「复位」之间可能插进一轮新的发送（接收循环 vs 发送线程）。
+                        var sentName: String? = null
+                        val wasSending = synchronized(st.fileTransferLock) {
+                            if (st.pendingSendSeq == 0L) {
+                                false
+                            } else {
+                                sentName = st.pendingSentFileName
+                                st.pendingSentFileName = null
+                                st.pendingSendSeq = 0
+                                st.fileTransferActive = false
+                                true
+                            }
                         }
-                        st.fileTransferActive = false
+                        if (!wasSending) {
+                            // ⚠️ 这里**不能** `break` —— 这个 case 在一个 `while` 接收循环里，
+                            //    break 会把整条会话结束掉（一条乱序 Ack 就能断链）。
+                            Log.w(TAG, "收到 FILE_ACK 但本机没有在发文件${st.tag}，忽略")
+                        } else {
+                            if (ok) {
+                                Log.i(TAG, "Windows 已保存文件${st.tag}: $savedPath")
+                            } else {
+                                Log.w(TAG, "Windows 未能保存文件${st.tag}: ${sentName ?: "?"}")
+                            }
+                            mainHandler.post {
+                                if (ok) {
+                                    sentName?.let { n -> listener?.onFileSent(n, savedPath) }
+                                } else {
+                                    listener?.onFileSendFailed(
+                                        sentName ?: "", str(R.string.toast_file_send_failed)
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     MsgType.FILE_LIST_REQ -> {
@@ -2303,8 +2490,23 @@ class ScreenLinkService : Service() {
             if (shown()) publishState(phase = currentPhase(), message = str(R.string.svc_timeout))
         } catch (e: IOException) {
             Log.i(TAG, "连接断开${st.tag}: ${e.message}")
-        } catch (e: Exception) {
-            Log.e(TAG, "会话异常${st.tag}", e)
+        } catch (e: Throwable) {
+            // ⚠️ 必须是 Throwable，不能只 catch Exception。
+            //
+            // 列表解析用了 `ArrayList(count)` 预分配（虽然协议层已限幅，但别的
+            // Error 照样会从这里冒出来）—— OutOfMemoryError / StackOverflowError
+            // 属于 **Error 不是 Exception**，`catch (Exception)` 抓不到 →
+            // 异常穿透接收循环 → `screenlink-session` 线程永久终止，
+            // 而 `serverRunning` 还是 true（`startServer()` / `resumeListening()`
+            // 都以为一切正常，不会重启）→ 一条畸形帧就能让这一路永久失效。
+            // acceptLoop 早就用的是 Throwable（见它那边的 catch），这里漏了同样的兜底。
+            Log.e(TAG, "会话严重异常${st.tag}", e)
+            if (shown()) {
+                publishState(
+                    phase = LinkState.Phase.ERROR,
+                    message = str(R.string.svc_error, e.javaClass.simpleName)
+                )
+            }
         } finally {
             // 会话不管走哪种结束（正常 break / catch / 异常）都清掉这一路的
             // 文件传输状态。传到一半断线时，那个 .part 是残文件 —— 一并删掉，

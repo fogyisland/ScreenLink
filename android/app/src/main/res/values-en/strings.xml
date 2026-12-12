@@ -151,6 +151,12 @@
     <string name="toast_file_send_failed">Failed to send file</string>
     <string name="toast_file_pick_failed">No file selected</string>
     <string name="toast_file_transfer_busy">File transfer in progress, please wait</string>
+    <string name="toast_file_receive_failed">Failed to receive file: %1$s</string>
+    <string name="file_err_no_storage">Storage unavailable (receive directory not accessible)</string>
+    <string name="file_err_no_space">Not enough free space</string>
+    <string name="file_err_too_big">Exceeds the single-transfer limit</string>
+    <string name="file_err_write">Write failed</string>
+    <string name="file_err_save">Could not save (temporary file kept as %1$s)</string>
 
     <!-- ================= Files panel (top-bar "Files" button) ================= -->
     <string name="btn_files">Files</string>

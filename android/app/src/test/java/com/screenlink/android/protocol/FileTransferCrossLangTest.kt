@@ -28,8 +28,32 @@ class FileTransferCrossLangTest {
         "746573742e747874" + // "test.txt" 的 UTF-8
         "09000000" // totalSize = 9（u32 LE）
 
+    /** C# ProtocolCodec.BuildFileAck("") 的真实输出 —— 也用来表示「没保存成功」。 */
+    private val csharpFileAckEmpty = "0000" // savedPathLen = 0（u16 LE）
+
     /** C# ProtocolCodec.BuildFileAck("t.txt") 的真实输出。 */
     private val csharpFileAck = "0500" + "742e747874" // savedPathLen=5（u16 LE）+ "t.txt"
+
+    @Test
+    fun `空路径的 FileAck 两端字节一致（失败语义）`() {
+        // 协议里没有专门的 NACK —— 「savedPath 为空」就是"没收下"（磁盘满 /
+        // 写失败 / 名字被拒）。两端都必须能构造 + 解析出这个空串，否则
+        // 失败态根本传不回去（平板会一直等到 120 秒超时）。
+        assertArrayEquals(hexToBytes(csharpFileAckEmpty), buildFileAck(""))
+
+        val parsed = parseFileAck(hexToBytes(csharpFileAckEmpty))
+        assertEquals("空路径必须解析成空串（而不是 null / 崩掉）", "", parsed?.savedPath)
+        assertEquals("", parsed?.reqId)
+    }
+
+    @Test
+    fun `带 reqId 的空路径 Ack 也能解析`() {
+        // PC 请求下载失败时：savedPath="" + reqId 非空 —— 平板要靠 reqId 配对
+        val payload = buildFileAck("", "pcf123")
+        val parsed = parseFileAck(payload)
+        assertEquals("", parsed?.savedPath)
+        assertEquals("pcf123", parsed?.reqId)
+    }
 
     @Test
     fun `C# BuildFileBegin 的字节能被 Kotlin buildFileBegin 一致产出`() {

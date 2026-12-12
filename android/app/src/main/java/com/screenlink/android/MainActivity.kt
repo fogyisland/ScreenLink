@@ -3804,6 +3804,35 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     }
 
     /**
+     * 接收电脑发来的文件失败（存储不可用 / 写盘失败 / 超限中止）。
+     *
+     * 以前这条路径完全静默 —— 对端等到 120 秒超时，用户只看到「传输中」消失、
+     * 文件没出现。现在至少给一条明确的提示。
+     */
+    override fun onFileReceiveFailed(fileName: String, reason: String) {
+        runOnUiThread {
+            Toast.makeText(
+                this@MainActivity,
+                getString(R.string.toast_file_receive_failed, reason),
+                Toast.LENGTH_LONG
+            ).show()
+            // 只有「电脑发来的」页签开着时才刷新（否则白白重建一遍视图）
+            if (::filesPanel.isInitialized && filesPanel.visibility == View.VISIBLE &&
+                filesTab == 0
+            ) {
+                refreshFilesList()
+            }
+        }
+    }
+
+    /** 平板发到电脑的文件没被收下（对端回了空路径的 FileAck）。 */
+    override fun onFileSendFailed(fileName: String, reason: String) {
+        runOnUiThread {
+            Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
      * 电脑回了目录列表（平板浏览电脑文件）。
      *
      * 服务已经在主线程投递（mainHandler.post），这里只是转给渲染函数。
