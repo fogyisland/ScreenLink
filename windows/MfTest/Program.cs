@@ -238,6 +238,13 @@ internal static class Program
             return HostPortProbe.Run();
         }
 
+        // 配对认证（协议 v2）：密码学自测 + 跨语言十六进制导出
+        if (args.Length > 0 && args[0] == "auth")
+        {
+            bool dumpHex = args.Skip(1).Any(a => a is "-hex" or "--hex");
+            return await AuthProbe.RunAsync(dumpHex);
+        }
+
         if (args.Length > 0 && args[0] == "streamsave")
         {
             int w = args.Length > 1 ? int.Parse(args[1]) : 1920;

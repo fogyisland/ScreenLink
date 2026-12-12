@@ -1,4 +1,9 @@
-# ScreenLink 传输协议 v1
+# ScreenLink 传输协议 v2
+
+> ⚠️ **v2 是一次强制升级**：v1 没有任何身份认证（局域网里任意主机连上就能注入
+> 键盘鼠标、读凭据、传文件），所以 v2 把认证做进了握手，并且**硬拒 v1**。
+> 两端必须同时升级；`Hello.version != 2` 一律回 `AuthFail(BAD_VERSION)` 并断开，
+> 没有能力协商、也没有静默降级 —— 放行 v1 等于"降级即可绕过认证"。
 
 Windows 端 = **客户端 (Client)**，Android 端 = **服务端 (Server)**。
 
@@ -34,17 +39,17 @@ payload 内部的多字节整数一律 **小端**；浮点为 IEEE754 小端；�
 
 | 值    | 名称           | 方向(W→A / A→W) | payload                                                     |
 |-------|----------------|------------------|-------------------------------------------------------------|
-| 0x01  | Hello          | W→A              | version:u32, flags:u32（bit0 = 平板请求触摸回传）            |
+| 0x01  | Hello          | W→A              | version:u32(=2), flags:u32（bit0 = 平板请求触摸回传）, deviceId:16B, mac:32B |
 | 0x02  | StreamConfig   | W→A              | width:u32, height:u32, fps:u32, sourceKind:u8, originX:i32, originY:i32, regionW:u32, regionH:u32, titleLen:u16, title:utf8 |
 | 0x03  | VideoFrame     | W→A              | H.264 **Annex-B** 访问单元（含 SPS/PPS），整帧一包            |
 | 0x04  | VideoParams    | W→A              | bitrate:u32(bps), fps:u32, gopSeconds:u32                    |
 | 0x05  | Ping           | W→A              | id:u32                                                      |
 | 0x06  | Bye            | W→A              | 无                                                           |
-| 0x11  | Ready          | A→W              | version:u32, nameLen:u16, name:utf8（设备名）, screenW:u32, screenH:u32（平板原生分辨率） |
+| 0x11  | Ready          | A→W              | version:u32(=2), nameLen:u16, name:utf8, screenW:u32, screenH:u32, auth:u8, nonce:16B |
 | 0x12  | Input          | A→W              | kind:u8, x:f32, y:f32, pressure:f32                           |
 | 0x13  | Pong           | A→W              | id:u32                                                      |
 | 0x14  | Stats          | A→W              | fps:u32, decodeMs:f32, pendingFrames:u32（在途帧数）           |
-| 0x15  | HelloAck       | A→W              | version:u32                                                 |
+| 0x15  | HelloAck       | A→W              | version:u32(=2), result:u8, mac:32B                          |
 | 0x16  | SetOptions     | A→W              | flags:u32（bit0 = 平板请求开启触摸回传）                       |
 | 0x17  | SessionList    | W→A              | current:u32（当前投屏的会话 id）, count:u32, 每项 { id:u32, kind:u8, userLen:u16, user:utf8 } |
 | 0x18  | SelectSession  | A→W              | sessionId:u32（平板请求切换到哪个 Windows 会话）                |
@@ -59,6 +64,12 @@ payload 内部的多字节整数一律 **小端**；浮点为 IEEE754 小端；�
 | 0x20  | FileChunk     | W→A / A→W       | 原始文件字节（分块；单块 ≤ 256KB，`FileChunkSize = 256 * 1024`）      |
 | 0x21  | FileEnd       | W→A / A→W       | 无（接收方写盘后回 FileAck）                                            |
 | 0x22  | FileAck       | A→W / W→A       | savedPathLen:u16, savedPath:utf8（接收方保存成功后回，携带保存路径）     |
+| 0x27  | AuthFail      | **双向**         | result:u8, msgLen:u16, msg:utf8（认证失败，见「配对认证」一节）        |
+
+> ⚠️ `HelloAck` 的方向是 **A→W**，所以 **Windows 无法用它回"认证失败"** ——
+> 平板在等 A→W 的 `HelloAck`，电脑发不了那条消息（方向反了）。
+> 电脑验不过时改发 `AuthFail`（双向），让平板立刻知道"是被拒了，不是网络慢"，
+> 而不是干等 5 秒超时。
 
 ### DisplayList(0x1D) / SelectDisplay(0x1E)
 
@@ -444,23 +455,150 @@ Android 端用 `StreamConfig` 里的 `regionW/regionH` 做比例，Windows 端�
 
 ## 握手时序
 
+### v2：带配对认证（当前）
+
 ```
-Windows                                       Android
-  |--- TCP connect (via adb forward) ---------->|  accept()
-  |--- Hello ---------------------------------->|
-  |<-- HelloAck --------------------------------|
-  |<-- Ready (设备名 + 平板原生分辨率) ------------|
-  |--- StreamConfig ---------------------------->|
-  |--- VideoParams ----------------------------->|
-  |--- SessionList (可投屏的会话列表) ------------->|
-  |--- VideoFrame ... -------------------------->|  解码显示
-  |<-- Stats (每 1s) ---------------------------|
-  |<-- Input (触摸回传) -------------------------|
-  |<-- SelectSession (平板请求切换会话) -----------|
+Windows                                              Android
+  |                    accept()                        |
+  |<-- Ready (version=2, 设备名, 分辨率, auth, nonce) ---|  ← 平板**先**发，nonce 在这里
+  |---- Hello (version=2, deviceId, macW) ------------->|  ① 验版本
+  |                                                    |  ② 验 macW（要认证时）
+  |<--- HelloAck (version=2, result=0, macA) -----------|  ③ 回平板方向的 macA
+  |---- 验 macA（证明双方拿着同一把 K） --------------->|
+  |<-- StreamConfig ------------------------------------|
+  |<-- VideoParams -------------------------------------|
+  |<-- SessionList -------------------------------------|
+  |<-- VideoFrame ... --------------------------------->|  解码显示
+  |<-- Stats (每 1s) -----------------------------------|
+  |<-- Input (触摸回传) ---------------------------------|
+  |<-- SelectSession (平板请求切换会话) ------------------|
+```
+
+**关键顺序**：
+
+1. **平板先发 `Ready`** —— 里面带 16 字节 `nonce`。电脑**等 `Ready` 到了才发 `Hello`**，
+   因为它需要这个 nonce 才能算 MAC。这样就把 nonce 塞进了已有的往返里，
+   **零额外往返**（不需要单独的"挑战"消息）。
+2. 电脑发 `Hello`（带 `deviceId` + `macW`）。
+3. 平板验 `macW` 通过 → 回 `HelloAck`（带 `result=0` + `macA`）。
+4. 电脑验 `macA` 通过 → 握手完成，开始推流。
+5. 之后 `StreamConfig` / `VideoParams` / `SessionList` / `VideoFrame` 依次下发。
+
+### 认证失败的路径
+
+```
+Windows                                              Android
+  |<-- Ready (auth=1, nonce) ---------------------------|
+  |---- Hello (deviceId, macW) ------------------------>|
+  |                                  验不过 → 关连接    |
+  |<--- AuthFail (result=1/2/3/4, msg) -----------------|  ④ 平板拒：直接发这句
+  |                   （平板关 socket，电脑 1~5s 后重连）
+```
+
+或者反方向：
+
+```
+  |<-- Ready (auth=1, nonce) ---------------------------|
+  |---- Hello (deviceId, macW) ------------------------>|
+  |                                  macW 过了，等 macA |
+  |<--- HelloAck (result=0, macA) -----------------------|
+  |   验 macA 不过 → 电脑发 AuthFail                    |
+  |---- AuthFail (result=1, msg) ---------------------->|  ⑤ 电脑拒
 ```
 
 * Android 端 **必须** 在 `HelloAck` 之后才发送 `Input`。
+* ⚠️ **认证通过之前，除 `Hello` / `AuthFail` 以外的一切消息都必须丢弃**。
+  否则认证形同虚设：对端不用发对 `Hello`，直接推 `StreamConfig` + `VideoFrame`
+  就能把画面送上平板，甚至能发 `FileBegin` / `SessionList`。
+  两端都实现了这个闸门（`helloAckSent` / `Authenticated`），
+  握手前的业务消息**缓存或丢弃**，不是"先处理再验"。
 * Windows 端收到 `VideoFrame` 之外的消息时不得打断推流。
+
+## 配对认证（v2 新增）
+
+完整设计见 `docs/PAIRING-PLAN.md`。这里只记协议层面的约定。
+
+### 谁需要认证：只看对端地址，不看配置
+
+| 情形 | 对端地址 | 要不要认证 |
+|---|---|---|
+| USB（`adb forward`） | 回环（`127.0.0.1` / `::1` / `localhost`）且**是电脑连进来的** | **不需要** |
+| WiFi（电脑拨号） | 平板的局域网 IP | 需要 |
+| WiFi（平板主动连进电脑） | 电脑的局域网 IP | 需要 |
+
+平板端判据（`needsAuth`）：`port != 0`（平板自己拨出去的）→ 一定是网络 → 要认证；
+`port == 0`（电脑连进来的）→ 看对端地址是不是回环。
+
+⚠️ **不能靠配置里的 `LinkMode` 判断**：`auto` 时插着线走 USB、拔了线走 WiFi，
+而监听口一直开着（任何模式都会 `accept`）。按配置判会出现"用户以为是 USB、
+实际是网络"这种放行。Windows 端同理 —— 只有 adb 拨号那一处把
+`IsUsbTransport = true`，别处一律 false。
+
+### payload 布局（必须两端逐字节对齐）
+
+```
+Hello (0x01, W→A), 56 字节:
+  version:u32=2 | flags:u32 | deviceId:16B | mac:32B
+
+Ready (0x11, A→W):
+  version:u32=2 | nameLen:u16 + name:utf8 | screenW:u32 | screenH:u32
+  | auth:u8 | nonce:16B
+
+HelloAck (0x15, A→W), 37 字节:
+  version:u32=2 | result:u8 | mac:32B
+
+AuthFail (0x27, 双向):
+  result:u8 | msgLen:u16 + msg:utf8
+```
+
+`auth` 取值：`0` = 不需要认证（USB），`1` = 需要认证（网络）。
+不需要认证时 `nonce` 仍然填 16 字节（全 0），让布局固定、解析不分支。
+
+`result` 取值：
+
+| 值 | 含义 | 谁发 |
+|---|---|---|
+| 0 | OK | 平板（`HelloAck`） |
+| 1 | `KEY_MISMATCH` —— 配对码/密钥对不上（电脑可能重新生成过配对码） | 双方 |
+| 2 | `NOT_PAIRED` —— 平板还没配过这台电脑，需要输入配对码 | 平板 |
+| 3 | `BAD_VERSION` —— 协议版本不匹配，请两端一起升级 | 平板 |
+| 4 | `THROTTLED` —— 尝试次数太多，被临时限速 | 平板 |
+
+### 密钥与 MAC
+
+```
+K    = PBKDF2-HMAC-SHA256(配对码, salt = deviceId ‖ "ScreenLink-Pair-v1", 600_000 轮, 32B)
+macW = HMAC-SHA256(K, "SCREENLINK-AUTH/W" ‖ deviceId ‖ nonce)   ← 电脑→平板
+macA = HMAC-SHA256(K, "SCREENLINK-AUTH/A" ‖ deviceId ‖ nonce)   ← 平板→电脑
+```
+
+* 前缀 `SCREENLINK-AUTH/W` 与 `/W`、`/A` **两端必须逐字节一致**，否则 MAC 永远对不上。
+* **PBKDF2 只在首次配对时跑一次**（≈200~400ms）。之后双方只存派生的 `K`，
+  日常重连只做 HMAC（微秒级）。
+* **nonce 每条连接都换** → 录下来的 MAC 重放无效（重放的下一条连接 nonce 不同）。
+* `macW` 和 `macA` **方向不同**（前缀不同），防止把对端发的 MAC 原样反射回来冒充通过。
+
+### 首配 / 重连 / 重新生成
+
+| 场景 | 平板状态 | 结果 |
+|---|---|---|
+| 首次 WiFi 连接 | 没有这台电脑的 `K` | `NOT_PAIRED` → 弹窗输码 → 记住 `K` |
+| 日常重连 | 有 `K` | 直接 HMAC 验过，**静默**（不弹窗） |
+| 电脑点了「重新生成」 | 还是旧 `K` | `KEY_MISMATCH` → 弹窗输新码 → 覆盖旧记录 |
+| USB 连接 | — | `auth=0`，整个认证跳过 |
+
+> ⚠️ **"对不上"不等于"有人在猜码"**。上面第二种 `KEY_MISMATCH` 是用户主动换码
+> 的正常结果，平板只是在用旧密钥重试，它没有任何猜测能力。
+> 所以**两端都只在"用户刚输入的码被验错"时计数限速**；库里那把旧密钥对不上
+> **不计数**。否则电脑每 1~5 秒自动重连，40 秒就攒满 8 次失败 → 硬锁 15 分钟，
+> 用户还没输完新码就被锁在外面（2026-12-12 实测踩到并修复）。
+> 详见 `docs/PAIRING-PLAN.md` 第五节。
+
+### 上线自测
+
+`MfTest.exe auth` 会用固定的 `code / deviceId / nonce` 打印跨语言测试向量，
+Android 端 `LinkAuthTest.kt` 断言同一批字节。改任何一处 crypto 都必须重跑这个，
+否则两端会"各自自洽但互相验不过"。
 
 ## 拥塞控制（在途帧数）
 

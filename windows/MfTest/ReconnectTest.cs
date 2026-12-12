@@ -20,15 +20,16 @@ internal static class ReconnectTest
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
         var states = new List<LinkState>();
+        var pairing = TestPairing.Create();
 
-        await using var link = new LinkSession();
+        await using var link = TestPairing.NewLink();
         link.StateChanged += s => states.Add(s);
 
         // ---- 第一次连接 ----
         var listener1 = new TcpListener(System.Net.IPAddress.Loopback, 5096);
         listener1.Start();
 
-        var tablet1 = Task.Run(() => FakeTablet(listener1, "第一次"));
+        var tablet1 = Task.Run(() => FakeTablet(listener1, "第一次", pairing));
         await link.ConnectAsync(5096);
         Console.WriteLine("第一次连接成功");
 
@@ -40,7 +41,7 @@ internal static class ReconnectTest
         // ---- 重新插上：用新端口模拟"设备重新接入" ----
         var listener2 = new TcpListener(System.Net.IPAddress.Loopback, 5095);
         listener2.Start();
-        var tablet2 = Task.Run(() => FakeTablet(listener2, "第二次"));
+        var tablet2 = Task.Run(() => FakeTablet(listener2, "第二次", pairing));
 
         await link.ConnectAsync(5095);
         Console.WriteLine("重新连接成功");
@@ -62,28 +63,19 @@ internal static class ReconnectTest
         return ok ? 0 : 1;
     }
 
-    /// <summary>模拟平板端：接受连接、回 HelloAck、保持 1 秒后断开。</summary>
-    private static async Task FakeTablet(TcpListener listener, string tag)
+    /// <summary>模拟平板端：接受连接 → 协议 v2 握手 → 保持 1 秒后断开。</summary>
+    private static async Task FakeTablet(TcpListener listener, string tag,
+                                         (byte[] Key, PairingContext Context) pairing)
     {
         try
         {
             using TcpClient c = await listener.AcceptTcpClientAsync();
             NetworkStream s = c.GetStream();
 
-            byte[] header = new byte[5];
-            await s.ReadExactlyAsync(header);
-            int len = BitConverter.ToInt32(header, 1);
-            byte[] payload = new byte[len];
-            await s.ReadExactlyAsync(payload);
-
-            byte[] ack = BitConverter.GetBytes(1);
-            byte[] f = new byte[5 + ack.Length];
-            f[0] = (byte)MessageType.HelloAck;
-            BitConverter.GetBytes(ack.Length).CopyTo(f, 1);
-            ack.CopyTo(f, 5);
-            await s.WriteAsync(f);
-            await s.FlushAsync();
-            Console.WriteLine($"  [{tag}] 已回 HelloAck");
+            byte[]? devId = await TestPeerIo.RunTabletHandshakeAsync(s, pairing.Key,
+                                                                    pairing.Context.DeviceId);
+            if (devId is null) { Console.WriteLine($"  [{tag}] 握手失败"); return; }
+            Console.WriteLine($"  [{tag}] 握手完成（双向认证通过）");
 
             await Task.Delay(1000);
         }

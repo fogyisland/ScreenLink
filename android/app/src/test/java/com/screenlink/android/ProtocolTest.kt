@@ -160,8 +160,10 @@ class ProtocolTest {
         val name = "Pixel Tablet"
         val p = PayloadWriter().u32(PROTOCOL_VERSION.toLong()).utf8(name).toByteArray()
         val r = PayloadReader(p)
-        assertEquals(1L, r.u32())
-        assertEquals(name.length, r.u16())
+        // ⚠️ 别把版本号硬编码成字面量：v2 起这行会失败，而它测的是
+        //    "Ready 第一段是 version"，不是"version 等于几"。
+        assertEquals(PROTOCOL_VERSION.toLong(), r.u32())
+        assertEquals(name.toByteArray(Charsets.UTF_8).size, r.u16())
         assertEquals(name, r.utf8(name.length))
     }
 
@@ -208,8 +210,8 @@ class ProtocolTest {
             .u32(2032).u32(3048)
             .toByteArray()
         val r = PayloadReader(p)
-        assertEquals(1L, r.u32())
-        assertEquals(name.length, r.u16())
+        assertEquals(PROTOCOL_VERSION.toLong(), r.u32())
+        assertEquals(name.toByteArray(Charsets.UTF_8).size, r.u16())
         assertEquals(name, r.utf8(name.length))
         assertEquals(2032L, r.u32())
         assertEquals(3048L, r.u32())

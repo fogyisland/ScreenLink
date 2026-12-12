@@ -155,6 +155,27 @@
                 android:textColor="#FF7A7F8C"
                 android:textSize="12sp" />
 
+            <!-- 已配对的电脑（网络链路要配对码；这里可以忘掉） -->
+            <TextView
+                style="@style/SettingsGroupTitle"
+                android:text="@string/auth_paired_title" />
+
+            <LinearLayout
+                android:id="@+id/drawerPairedList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <TextView
+                android:id="@+id/drawerPairedEmpty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="10dp"
+                android:text="@string/auth_paired_empty"
+                android:textColor="#FF7A7F8C"
+                android:textSize="12sp" />
+
             <!-- 手动添加 -->
             <TextView
                 style="@style/SettingsGroupTitle"

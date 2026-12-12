@@ -360,6 +360,34 @@ public sealed class ServiceOptions
 
     /// <summary>Android 端主 Activity。</summary>
     public string AndroidActivity { get; set; } = "com.screenlink.android.MainActivity";
+
+    // ------------------------------------------------------------------
+    // 配对认证（协议 v2，见 docs/PAIRING-PLAN.md §6）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 配对码（6 位数字字符串，如 <c>"482913"</c>）。
+    ///
+    /// 平板**第一次**用网络（WiFi）连接这台电脑时要手输一次，之后记住派生的密钥。
+    /// USB（adb forward）连接不需要配对码 —— 那条路只走 127.0.0.1。
+    ///
+    /// 空 = 还没生成 → <see cref="OptionsStore.Load"/> 会生成一个并立刻写回。
+    /// 用户在界面上点「重新生成」时改的就是它（旧密钥全部作废）。
+    /// </summary>
+    public string PairingCode { get; set; } = "";
+
+    /// <summary>
+    /// 本机标识（32 位十六进制 = 16 字节，如 <c>"9F3C…"</c>）。
+    ///
+    /// 两个作用：
+    /// 1. **进 PBKDF2 的 salt** —— 同一串配对码在不同电脑上派生出不同密钥，
+    ///    一台电脑的配对码泄露不连累其它电脑；
+    /// 2. **握手时告诉平板"这是哪台电脑"** —— 平板按它存"已配对的电脑"。
+    ///
+    /// ⚠️ **绝不能变**：变了之后所有平板的配对记录都会失效（要重新输码）。
+    ///    所以只在**为空**时生成，之后永远读回磁盘上那个值。
+    /// </summary>
+    public string DeviceId { get; set; } = "";
 }
 
 /// <summary>采集区域配置。</summary>
@@ -392,25 +420,69 @@ public static class OptionsStore
     /// <summary>配置文件完整路径。</summary>
     public static string ConfigPath => Path.Combine(ConfigDirectory, ServiceOptions.FileName);
 
-    /// <summary>读取配置；文件不存在时返回默认配置并落盘。</summary>
+    /// <summary>
+    /// 读取配置；文件不存在时返回默认配置并落盘。
+    ///
+    /// 顺带保证配对凭据（<see cref="ServiceOptions.PairingCode"/> /
+    /// <see cref="ServiceOptions.DeviceId"/>）存在 —— 缺了就生成并**立刻写回**。
+    /// </summary>
     public static ServiceOptions Load()
     {
+        ServiceOptions result;
+
         try
         {
             if (File.Exists(ConfigPath))
             {
                 string json = File.ReadAllText(ConfigPath);
-                return JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions) ?? new ServiceOptions();
+                result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions) ?? new ServiceOptions();
+            }
+            else
+            {
+                result = new ServiceOptions();
             }
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"读取配置失败，使用默认值: {ex.Message}");
+            result = new ServiceOptions();
         }
 
-        var def = new ServiceOptions();
-        TrySave(def);
-        return def;
+        // ⚠️ 配对凭据必须**落盘**：服务、代理、界面是三个进程，
+        //    各自 Load 一次。只在内存里生成的话，代理算出来的 K 和界面上显示的
+        //    配对码不是同一个 —— 用户按界面上的码输入永远对不上，而且没有任何
+        //    报错能指出"你们看到的不是同一个码"（这种 bug 极难排查）。
+        if (EnsurePairingCredentials(result)) TrySave(result);
+
+        return result;
+    }
+
+    /// <summary>
+    /// 补齐缺失 / 损坏的配对凭据，返回是否改动过（改动过就要写回磁盘）。
+    ///
+    /// * **配对码**缺失（老配置里没有这个字段）→ 生成一个 6 位数字；
+    /// * **deviceId** 缺失或不是 32 位十六进制 → 生成 16 字节随机数。
+    ///
+    /// ⚠️ deviceId 一旦有了就**绝不重新生成**：它是平板"已配对电脑"记录的键，
+    ///    变了等于所有平板都要重新输码。只有空 / 坏掉（手工改错了 JSON）才补。
+    /// </summary>
+    private static bool EnsurePairingCredentials(ServiceOptions options)
+    {
+        bool changed = false;
+
+        if (!Protocol.LinkAuth.IsValidCode(options.PairingCode))
+        {
+            options.PairingCode = Protocol.LinkAuth.NewPairingCode();
+            changed = true;
+        }
+
+        if (Protocol.LinkAuth.FromHex(options.DeviceId, Protocol.LinkAuth.DeviceIdSize) is null)
+        {
+            options.DeviceId = Protocol.LinkAuth.ToHex(Protocol.LinkAuth.NewDeviceId());
+            changed = true;
+        }
+
+        return changed;
     }
 
     /// <summary>保存配置。</summary>

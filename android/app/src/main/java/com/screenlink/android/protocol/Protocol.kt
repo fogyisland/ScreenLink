@@ -52,6 +52,17 @@ object MsgType {
     const val KEY_EVENT = 0x1A
 
     /**
+     * 双向：认证失败通知（0x27）。
+     *
+     * payload: `result:u8, msgLen:u16, msg:utf8`
+     *
+     * 为什么需要这条：`HelloAck` 是 A->W 方向，**Windows 没法用它回话**。
+     * Windows 验不过平板发来的 MAC 时就得单独发一条 —— 否则平板只能干等到
+     * 超时，用户看到的是"一直转圈"，不是"配对码不对"。
+     */
+    const val AUTH_FAIL = 0x27
+
+    /**
      * Android -> Windows：远程登录（用户在平板上输入用户名/密码）。
      *
      * payload: userLen:u16, user:utf8, pwdLen:u16, pwd:utf8
@@ -215,6 +226,7 @@ object MsgType {
         FILE_LIST_RESP -> "FileListResp"
         FILE_GET_REQ -> "FileGetReq"
         REQUEST_DISPLAY_LIST -> "RequestDisplayList"
+        AUTH_FAIL -> "AuthFail"
         else -> "Unknown(0x" + Integer.toHexString(type) + ")"
     }
 }
@@ -721,8 +733,126 @@ object InputKind {
     const val RIGHT_CLICK = 5
 }
 
-/** 协议版本号，Android 端固定为 1 */
-const val PROTOCOL_VERSION = 1
+/**
+ * 协议版本号。
+ *
+ * v1 -> v2：加网络链路配对认证（见 `docs/PAIRING-PLAN.md`）。
+ *
+ * ⚠️ **强制升级**：v1 没有身份认证，任何能连上端口的机器都能拿到画面、
+ *    注入键鼠、读走输入的密码。所以 v2 的对端**必须**拒绝 v1：
+ *    宁可"连不上，提示两端一起升级"，也不能留一个降级就绕过认证的口子。
+ */
+const val PROTOCOL_VERSION = 2
+
+// ---------------------------------------------------------------------------
+// 网络链路配对认证
+//
+// 时序（详见 docs/PAIRING-PLAN.md）：
+//   平板 --- Ready{..., auth:u8, nonce:16} ---> Windows   nonce 永远由平板给
+//   平板 <-- Hello{version, flags, deviceId:16, mac:32} ---
+//   平板 --- HelloAck{version, result:u8, mac:32} ---> Windows
+//
+// deviceId 是**电脑**的标识（不是平板的）—— 两端的密钥都用它做 salt，
+// 所以同一串配对码在不同电脑上派生出不同的密钥。
+// ---------------------------------------------------------------------------
+
+/** `Ready.auth` 的取值：这条链路不需要认证（USB / adb forward）。 */
+const val AUTH_KIND_NONE = 0
+
+/** `Ready.auth` 的取值：这条链路必须认证（网络 / WiFi）。 */
+const val AUTH_KIND_REQUIRED = 1
+
+/** `HelloAck.result` / `AuthFail.result` 的取值。 */
+object AuthResult {
+    /** 认证通过。 */
+    const val OK = 0
+
+    /** 密钥不匹配（配对码错了，或者电脑那边重新生成过配对码）。 */
+    const val KEY_MISMATCH = 1
+
+    /** 平板还没配过这台电脑 —— 界面应弹窗让用户输入配对码。 */
+    const val NOT_PAIRED = 2
+
+    /** 协议版本不匹配（老版本对端）。 */
+    const val BAD_VERSION = 3
+
+    /** 尝试太频繁，被限速了。 */
+    const val THROTTLED = 4
+}
+
+/** `Hello` (0x01) 的解析结果。 */
+class HelloInfo(
+    val version: Long,
+    val flags: Int,
+    val deviceId: ByteArray,
+    val mac: ByteArray,
+)
+
+/**
+ * 解析 `Hello`（W->A）。
+ *
+ * ⚠️ v1 的 payload 只有 8 字节（version + flags）。这里**故意**允许解析成功，
+ *    然后由调用方按 version 拒绝 —— 这样用户看到的是"协议版本不匹配，请两端
+ *    一起升级"，而不是"收到畸形的 Hello"（后者听起来像 bug）。
+ */
+fun parseHello(payload: ByteArray): HelloInfo? {
+    if (payload.size < 8) return null
+    val r = PayloadReader(payload)
+    val version = r.u32()
+    val flags = r.u32().toInt()
+    if (r.remaining < 16 + 32) {
+        // v1 短包：没有 deviceId / mac
+        return HelloInfo(version, flags, ByteArray(0), ByteArray(0))
+    }
+    return HelloInfo(version, flags, r.bytes(16), r.bytes(32))
+}
+
+/** 构造 `Ready`（A->W），带认证参数。 */
+fun buildReady(
+    version: Int,
+    name: String,
+    screenW: Int,
+    screenH: Int,
+    authKind: Int,
+    nonce: ByteArray,
+): ByteArray {
+    require(nonce.size == 16) { "nonce 必须是 16 字节" }
+    return PayloadWriter(64)
+        .u32(version.toLong())
+        .utf8(name)
+        .u32(screenW.toLong())
+        .u32(screenH.toLong())
+        .u8(authKind)
+        .bytes(nonce)
+        .toByteArray()
+}
+
+/** 构造 `HelloAck`（A->W）。 */
+fun buildHelloAck(version: Int, result: Int, mac: ByteArray): ByteArray {
+    require(mac.size == 32) { "mac 必须是 32 字节" }
+    return PayloadWriter(40)
+        .u32(version.toLong())
+        .u8(result)
+        .bytes(mac)
+        .toByteArray()
+}
+
+/** 构造 `AuthFail`（双向）。 */
+fun buildAuthFail(result: Int, message: String): ByteArray =
+    PayloadWriter(64)
+        .u8(result)
+        .utf8(message)
+        .toByteArray()
+
+/** 解析 `AuthFail`。 */
+fun parseAuthFail(payload: ByteArray): Pair<Int, String>? {
+    if (payload.size < 3) return null
+    val r = PayloadReader(payload)
+    val result = r.u8()
+    val len = r.u16()
+    if (r.remaining < len) return null
+    return result to r.utf8(len)
+}
 
 /** 协议帧最大长度，防止异常长度导致 OOM（32MB 足够容纳 4K 关键帧） */
 private const val MAX_PAYLOAD = 32 * 1024 * 1024

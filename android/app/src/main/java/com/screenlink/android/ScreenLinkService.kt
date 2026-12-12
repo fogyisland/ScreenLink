@@ -17,8 +17,11 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.screenlink.android.codec.H264Decoder
+import com.screenlink.android.net.LinkAuth
+import com.screenlink.android.net.LinkAuthThrottle
 import com.screenlink.android.session.ConnectionHistory
 import com.screenlink.android.session.HistoryEntry
+import com.screenlink.android.session.PairedPeerStore
 import com.screenlink.android.session.SessionSummary
 import com.screenlink.android.session.TabletSession
 import com.screenlink.android.protocol.FrameReader
@@ -28,6 +31,15 @@ import com.screenlink.android.protocol.PayloadReader
 import com.screenlink.android.protocol.PayloadWriter
 import com.screenlink.android.protocol.SessionEntry
 import com.screenlink.android.protocol.DisplayEntry
+import com.screenlink.android.protocol.AUTH_KIND_NONE
+import com.screenlink.android.protocol.AUTH_KIND_REQUIRED
+import com.screenlink.android.protocol.AuthResult
+import com.screenlink.android.protocol.HelloInfo
+import com.screenlink.android.protocol.buildAuthFail
+import com.screenlink.android.protocol.buildHelloAck
+import com.screenlink.android.protocol.buildReady
+import com.screenlink.android.protocol.parseAuthFail
+import com.screenlink.android.protocol.parseHello
 import com.screenlink.android.protocol.buildFileAck
 import com.screenlink.android.protocol.buildFileBegin
 import com.screenlink.android.protocol.buildFileListResp
@@ -120,6 +132,18 @@ class ScreenLinkService : Service() {
             roots: List<com.screenlink.android.protocol.BrowseRoot>,
             entries: List<com.screenlink.android.protocol.BrowseEntry>
         ) {}
+
+        /**
+         * 网络链路的配对认证失败（主线程回调）。
+         *
+         * @param result 见 [com.screenlink.android.protocol.AuthResult]：
+         *   `NOT_PAIRED` = 还没配过这台电脑（界面应弹窗让用户输配对码）；
+         *   `KEY_MISMATCH` = 配对码/密钥对不上（电脑那边可能重新生成过配对码）；
+         *   `BAD_VERSION` = 版本不匹配（两端要一起升级）；
+         *   `THROTTLED` = 试太多次被限速。
+         * @param message Windows 端给的原因（已本地化，可能为空）。
+         */
+        fun onAuthFailed(result: Int, message: String) {}
     }
 
     inner class LocalBinder : Binder() {
@@ -1237,6 +1261,283 @@ class ScreenLinkService : Service() {
     /** 读出历史连接列表（最近用的在前）。 */
     fun historyList(): List<HistoryEntry> = history.list()
 
+    // ------------------------------------------------------------------
+    // 配对认证的状态
+    // ------------------------------------------------------------------
+
+    /**
+     * 已配对的电脑（独立 prefs 文件 `screenlink_pairing`）。
+     *
+     * 和 [history] 分开存：历史是"连过哪些地址"（可以随便清），
+     * 配对是"信任哪台电脑"（清了就得重新输码），语义完全不同。
+     */
+    private val pairedPeers: PairedPeerStore by lazy { PairedPeerStore(this) }
+
+    /**
+     * 用户刚在弹窗里输入的配对码（首配时用来**现算**密钥）。
+     *
+     * ⚠️ 只放在内存里、不落盘：配对成功后存的是派生出来的密钥，
+     * 原始配对码没必要也不应该留着（6 位数字落在盘上等于没有保护）。
+     */
+    @Volatile
+    private var pendingPairingCode: String = ""
+
+    /**
+     * 用户刚输入的配对码**绑定给了哪台电脑**（deviceId）。
+     *
+     * 为什么要绑：配对码是"给某台电脑的码"。不绑的话，用户为 A 电脑输的码
+     * 会在连 B 电脑时被拿去用 —— B 那边当然验不过，而且会白白消耗 B 的尝试次数。
+     */
+    @Volatile
+    private var pendingBoundDeviceId: String = ""
+
+    /**
+     * 最近一次认证失败的电脑 deviceId。
+     *
+     * 用户在弹窗里输码时，服务已经把那条连接关了、`TabletSession` 也可能没了；
+     * 但配对码必须绑到**哪台电脑**上（见 [pendingBoundDeviceId]），所以这里记一份。
+     */
+    @Volatile
+    private var lastFailedDeviceId: String = ""
+
+    /** 认证失败限速（按 deviceId 隔离，一个电脑被限速不影响配另一台）。 */
+    private val authThrottle = LinkAuthThrottle()
+
+    // ------------------------------------------------------------------
+    // 网络链路配对认证（见 docs/PAIRING-PLAN.md）
+    // ------------------------------------------------------------------
+
+    /** 哪种原因该给用户看哪句话。 */
+    private fun authMessageRes(result: Int): Int = when (result) {
+        AuthResult.KEY_MISMATCH -> R.string.auth_err_mismatch
+        AuthResult.NOT_PAIRED -> R.string.auth_err_not_paired
+        AuthResult.BAD_VERSION -> R.string.auth_err_version
+        AuthResult.THROTTLED -> R.string.auth_err_throttled
+        else -> R.string.auth_err_generic
+    }
+
+    /**
+     * 这条链路要不要认证。
+     *
+     * ⚠️ 判据只有两个事实，**不看配置里的 `LinkMode`**：
+     *    1. 对端地址是不是回环（`127.0.0.1` / `::1` / `localhost`）；
+     *    2. 是不是 Windows 主动连进来的（`port == 0` 表示"不是我们拨出去的"）。
+     *
+     *    两条同时成立才是 `adb forward` 隧道（USB 线），那种情况本来就走不出这台机器，
+     *    不需要认证。少了任何一条都是网络 —— 必须认证。
+     *
+     * ⚠️ 为什么不能靠"配置说是 usb"：`LinkMode = auto` 时插着线走 usb、
+     *    拔了线走 wifi，而**监听口一直开着**（任何模式都会 accept）。
+     *    用配置判断就会出现"用户以为是 USB，实际是网络"这种放行。
+     */
+    private fun needsAuth(host: String, port: Int, remote: String): Boolean {
+        // 平板自己拨出去的（port != 0）→ 一定是网络
+        if (port != 0) return true
+        // Windows 连进来的：看对端地址
+        val h = host.trim().lowercase()
+        if (h.isEmpty()) {
+            // 拿不到主机名时保守处理：从 remoteAddress 里抠（形如 "/127.0.0.1:41234"）
+            val fromRemote = remote.trim().removePrefix("/")
+            val idx = fromRemote.lastIndexOf(':')
+            val bare = if (idx > 0) fromRemote.substring(0, idx) else fromRemote
+            return !isLoopback(bare.lowercase())
+        }
+        return !isLoopback(h)
+    }
+
+    private fun isLoopback(host: String): Boolean = when (host) {
+        "127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1" -> true
+        else -> host.startsWith("127.")
+    }
+
+    /**
+     * 校验电脑发来的 `Hello.mac`。
+     *
+     * 三种结局：
+     * * 通过了 → 顺手把密钥存进"已配对"（首次配对就是在这里落库的）
+     * * 没配对过 → `NOT_PAIRED`，界面弹窗问配对码
+     * * 有配对但 MAC 不对 → `KEY_MISMATCH`，但**先别删**旧密钥：
+     *   可能是电脑那边重新生成过配对码，也可能是有人在爆破。
+     *   删了的话用户手上那个码就再也用不上了（会被当成"没配对"），
+     *   而保留着至少还能让用户用**新码**重新配对（`rememberPaired` 会覆盖）。
+     */
+    private fun verifyPeer(
+        s: LinkSession,
+        st: TabletSession,
+        hello: HelloInfo,
+    ): Int {
+        val deviceIdHex = LinkAuth.toHex(hello.deviceId)
+        val peerName = st.sourceTitle.ifEmpty { st.host }
+        val address = if (st.port != 0) "${st.host}:${st.port}" else st.host
+        val usingPending = pendingPairingCode.isNotEmpty() && pendingBoundDeviceId == deviceIdHex
+
+        // 能不能算出"一个待验证的密钥"
+        //
+        // ⚠️ 完全没密钥（没配对、用户也没输码）时**不算失败、也不限速**：
+        //    这时的对端根本没有"猜码"的能力（平板手上没有码可对），
+        //    限速只会让 Windows 每次自动重连都被判成"试太多次"，
+        //    用户看到满屏"尝试次数太多"，而他要做的其实是去输配对码。
+        val key = currentKeyFor(deviceIdHex)
+            ?: run {
+                Log.i(TAG, "这台电脑还没配对${st.tag}: deviceId=$deviceIdHex")
+                return AuthResult.NOT_PAIRED
+            }
+
+        // 有了密钥才谈"验错了几次" —— 这里才是真正的猜码面
+        if (authThrottle.isLocked(deviceIdHex)) {
+            val wait = authThrottle.waitMs(deviceIdHex) / 1000
+            Log.w(TAG, "认证被限速${st.tag}: deviceId=$deviceIdHex 还需等 ${wait}s")
+            return AuthResult.THROTTLED
+        }
+        val waitMs = authThrottle.waitMs(deviceIdHex)
+        if (waitMs > 0) {
+            Log.w(TAG, "认证退避中${st.tag}: 还需 ${waitMs}ms")
+            return AuthResult.THROTTLED
+        }
+
+        val expect = LinkAuth.computeWindowsMac(key, hello.deviceId, st.authNonce)
+        if (!LinkAuth.macEquals(expect, hello.mac)) {
+            // ⚠️ 只有"用户刚输入的那个码"才算一次**尝试**。
+            //
+            // 库里那把旧密钥对不上（电脑那边点过「重新生成」）**不计入限速**。
+            // 理由和上面 NOT_PAIRED 那条完全一样，只是在 KEY_MISMATCH 这条路上漏了：
+            // Windows 发现断开后每 1~5 秒自动重连一次，一次「重新生成」就能在
+            // 40 秒内攒满 8 次失败 → 硬锁 15 分钟。而用户在 Windows 上看到新码、
+            // 切回平板输码本来就要十几秒 —— 等他输完，自己已经被锁在外面了，
+            // 界面只剩「尝试次数太多」，输对了也连不上。
+            //
+            // 真正的猜码面本来就只有 pendingPairingCode 这一处（平板手上没有别的码）。
+            // 实测（2026-12-12）：改成新码后平板 4 次重连就触发 THROTTLED。
+            if (usingPending) authThrottle.recordFailure(deviceIdHex)
+            // 这次用的是"用户刚输的码" → 用完了（且显然不对），清掉。
+            // 不清的话下次重连还会拿同一个错码去试，用户改了码也生效不了。
+            if (usingPending) {
+                pendingPairingCode = ""
+                pendingBoundDeviceId = ""
+            }
+            Log.w(TAG, "电脑端 MAC 不匹配${st.tag}: deviceId=$deviceIdHex" +
+                    (if (usingPending) "（用户刚输入的配对码不对）" else "（库里那把已过期，等用户输新码）"))
+            return AuthResult.KEY_MISMATCH
+        }
+
+        authThrottle.recordSuccess(deviceIdHex)
+
+        // 配上了 → 把这把密钥落库（首次配对 / 换了新码都要覆盖旧的）。
+        // MAC 验过了才存：光"配对码派生出来的密钥"不算证据，
+        // 能算出正确 MAC 才证明对方真的知道那个码。
+        if (pairedPeers.find(deviceIdHex)?.keyHex != LinkAuth.toHex(key)) {
+            try {
+                pairedPeers.remember(
+                    com.screenlink.android.session.PairedPeer(
+                        deviceIdHex = deviceIdHex,
+                        keyHex = LinkAuth.toHex(key),
+                        name = peerName,
+                        address = address,
+                        pairedAt = System.currentTimeMillis(),
+                    )
+                )
+                Log.i(TAG, "已记住配对的电脑${st.tag}: $peerName ($deviceIdHex)")
+            } catch (e: Exception) {
+                Log.w(TAG, "保存配对记录失败: ${e.message}")
+            }
+        }
+
+        // 这次用的就是用户刚输入的码 → 用完了，清掉（别拿它去试别的电脑）
+        if (usingPending) {
+            pendingPairingCode = ""
+            pendingBoundDeviceId = ""
+            Log.i(TAG, "配对码已消费${st.tag}")
+        }
+        return AuthResult.OK
+    }
+
+    /**
+     * 拿这台电脑当前的密钥。
+     *
+     * 两条来源，**用户刚输入的码优先**：
+     *
+     * 1. `pendingPairingCode`（且绑的就是这台电脑）→ 现算一把。
+     *    ⚠️ 必须优先：电脑那边重新生成过配对码时，库里那把旧密钥已经废了，
+     *    如果先返回旧密钥，用户输对了新码也永远验不过（而且每次都被算成"码错了"）。
+     * 2. 已配对记录里的那把（日常重连走这条，只做 HMAC，不跑 KDF）。
+     *
+     * @return null = 这台电脑还没配对过（界面要弹窗问配对码）
+     */
+    private fun currentKeyFor(deviceIdHex: String): ByteArray? {
+        val code = pendingPairingCode
+        if (code.isNotEmpty() && pendingBoundDeviceId == deviceIdHex) {
+            val deviceId = LinkAuth.fromHex(deviceIdHex) ?: return null
+            LinkAuth.deriveKey(code, deviceId)?.let { return it }
+        }
+        pairedPeers.find(deviceIdHex)?.let { peer ->
+            LinkAuth.fromHex(peer.keyHex)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * 认证失败：回一条 `AuthFail` 通知对端（它才知道"是被拒了，不是网络慢"），
+     * 然后把这条连接关掉。
+     *
+     * ⚠️ 必须**立刻**关：`StreamConfig` / `VideoFrame` 的处理分支没有看
+     *    `helloAckSent` 这个闸门（只有输入才看），连接留着的话对端还能继续推画面。
+     */
+    private fun failAuth(s: LinkSession, st: TabletSession, result: Int, message: String) {
+        st.authFailure = result
+        st.authenticated = false
+        if (st.peerDeviceId.isNotEmpty()) lastFailedDeviceId = st.peerDeviceId
+        try {
+            s.sendFrame(MsgType.AUTH_FAIL, buildAuthFail(result, message))
+        } catch (e: Exception) {
+            Log.w(TAG, "发 AuthFail 失败: ${e.message}")
+        }
+        Log.w(TAG, "认证失败${st.tag}: result=$result $message")
+        if (session === s) {
+            mainHandler.post { listener?.onAuthFailed(result, message) }
+        }
+        try {
+            s.socket.close()
+        } catch (ignored: Exception) {
+        }
+    }
+
+    /**
+     * 用户在配对弹窗里输入了配对码。
+     *
+     * 存下来当作"待配对码"（首配的 MAC 校验要用它现算密钥），并**绑定到当前
+     * 那台电脑**（见 [pendingBoundDeviceId]）。之后 Windows 自己会重连，
+     * 握手走到 [verifyPeer] 就用它算出密钥、验过就把密钥存进"已配对"。
+     *
+     * @param deviceIdHex 这个码是给哪台电脑的；空 = 用最近一次认证失败的那台
+     */
+    fun submitPairingCode(code: String, deviceIdHex: String = "") {
+        if (!LinkAuth.isValidCode(code)) return
+        val target = deviceIdHex.ifEmpty { lastFailedDeviceId }
+        pendingPairingCode = LinkAuth.normalizeCode(code)
+        pendingBoundDeviceId = target.lowercase()
+        authThrottle.clear()
+        Log.i(TAG, "用户输入了配对码（6 位），目标电脑=$target")
+    }
+
+    /** 界面弹窗要用：最近一次认证失败的是哪台电脑（可能为空）。 */
+    fun lastAuthFailedPeerLabel(): String {
+        val id = lastFailedDeviceId
+        if (id.isEmpty()) return ""
+        pairedPeers.find(id)?.let { return it.display() }
+        val s = synchronized(sessionLock) { session }
+        val addr = s?.state?.remoteAddress.orEmpty()
+        return if (addr.isEmpty()) id.take(8) else addr
+    }
+
+    /** 用户选择"忘掉这台电脑"（下次连接要重新输码）。 */
+    fun forgetPaired(deviceIdHex: String) {
+        pairedPeers.forget(deviceIdHex)
+        Log.i(TAG, "已忘掉配对: $deviceIdHex")
+    }
+
+    /** 列出已配对的电脑（设置面板显示用）。 */
+    fun pairedList(): List<com.screenlink.android.session.PairedPeer> = pairedPeers.list()
+
     /**
      * 记一条历史（在**握手成功**时调用）。
      *
@@ -1473,6 +1774,10 @@ class ScreenLinkService : Service() {
                     port = port
                 )
                 st.remoteAddress = remote
+                // 网络链路要认证，USB（adb forward）不用 —— 判据见 TabletSession.requiresAuth
+                st.requiresAuth = needsAuth(st.host, st.port, remote)
+                st.authenticated = !st.requiresAuth
+                if (st.requiresAuth) st.authNonce = LinkAuth.newNonce()
                 val ls = LinkSession(socket, st)
                 links.add(ls)
                 if (session == null) session = ls
@@ -1524,6 +1829,9 @@ class ScreenLinkService : Service() {
         }
 
         // 服务端连接建立后主动发送 Ready
+        //
+        // ⚠️ nonce 随 Ready 一起发（README: 零额外往返）。
+        //    Windows 那边**等 Ready 到了才发 Hello** —— 它需要这个 nonce 算 MAC。
         s.sendReady(deviceName)
 
         var helloReceived = false
@@ -1548,19 +1856,75 @@ class ScreenLinkService : Service() {
                     else -> STREAM_TIMEOUT_MS * 2
                 }
                 val frame = reader.readFrame() ?: break
+
+                // ⚠️ 认证通过之前，**除握手本身以外的一切消息都丢弃**。
+                //
+                // 否则认证就是形同虚设：对端根本不用发对 Hello，直接推 STREAM_CONFIG +
+                // VIDEO_FRAME 就能把画面送到平板上（这些分支原来没有看 helloAckSent），
+                // 甚至能发 FILE_BEGIN / SESSION_LIST。
+                // 只有 Hello（握手）和 AuthFail（对端报告验不过）允许在认证前出现。
+                if (!s.helloAckSent &&
+                    frame.type != MsgType.HELLO &&
+                    frame.type != MsgType.AUTH_FAIL
+                ) {
+                    Log.w(TAG, "认证未通过，丢弃 ${MsgType.name(frame.type)}${st.tag}")
+                    continue
+                }
+
                 when (frame.type) {
                     MsgType.HELLO -> {
-                        val r = PayloadReader(frame.payload)
-                        val version = r.u32()
-                        val flags = r.u32()
+                        val hello = parseHello(frame.payload)
+                        if (hello == null) {
+                            Log.w(TAG, "Hello 太短（${frame.payload.size} 字节），忽略${st.tag}")
+                            continue
+                        }
                         helloReceived = true
-                        Log.i(TAG, "收到 Hello${st.tag}: version=$version flags=$flags")
-                        // 回 HelloAck（version = 1）
+                        // 先把对端身份记下来（哪怕后面认证失败，界面也要知道
+                        // "这个配对码是给哪台电脑的"）
+                        if (hello.deviceId.isNotEmpty()) {
+                            st.peerDeviceId = LinkAuth.toHex(hello.deviceId)
+                        }
+                        Log.i(TAG, "收到 Hello${st.tag}: version=${hello.version} " +
+                                "flags=${hello.flags} deviceId=${st.peerDeviceId}")
+
+                        // ① 版本必须一致。
+                        //    v1 没有身份认证 —— 放行等于"降级就绕过认证"，所以硬拒。
+                        if (hello.version != PROTOCOL_VERSION.toLong()) {
+                            Log.w(TAG, "协议版本不匹配${st.tag}: 对端 ${hello.version}，" +
+                                    "本端 $PROTOCOL_VERSION")
+                            failAuth(s, st,
+                                AuthResult.BAD_VERSION,
+                                str(R.string.auth_err_version, hello.version, PROTOCOL_VERSION))
+                            break
+                        }
+
+                        // ② 要认证就验 MAC；不要认证（USB）就跳过。
+                        val result = if (!st.requiresAuth) {
+                            AuthResult.OK
+                        } else {
+                            verifyPeer(s, st, hello)
+                        }
+                        if (result != AuthResult.OK) {
+                            failAuth(s, st, result, str(authMessageRes(result)))
+                            break
+                        }
+
+                        // ③ 通过了 —— 回 HelloAck（带平板方向的 MAC）
+                        val key = currentKeyFor(st.peerDeviceId)
+                        val macA = if (st.requiresAuth && key != null) {
+                            LinkAuth.computeTabletMac(key, hello.deviceId, st.authNonce)
+                        } else {
+                            ByteArray(LinkAuth.MAC_SIZE)
+                        }
                         s.sendFrame(
                             MsgType.HELLO_ACK,
-                            PayloadWriter(4).u32(PROTOCOL_VERSION.toLong()).toByteArray()
+                            buildHelloAck(PROTOCOL_VERSION, AuthResult.OK, macA)
                         )
+                        st.authenticated = true
                         s.helloAckSent = true
+                        Log.i(TAG, "握手完成${st.tag}: " +
+                                (if (st.requiresAuth) "已认证" else "免认证（USB）"))
+
                         // 握手成功 → 记进"连过的电脑"（只记平板主动拨出去的那种）
                         if (st.port != 0) {
                             rememberHistory(
@@ -1575,7 +1939,7 @@ class ScreenLinkService : Service() {
                         // Windows 端在 Hello.flags bit0 中告知它当前的触摸回传状态，
                         // 平板端据此同步开关（以平板端为准，收到后仅在 Windows
                         // 开启而平板关闭时保持平板的设置）。
-                        val winTouch = (flags.toInt() and MsgType.OPTION_TOUCH_RETURN) != 0
+                        val winTouch = (hello.flags and MsgType.OPTION_TOUCH_RETURN) != 0
                         if (winTouch && !touchReturnEnabled) {
                             // Windows 想开、平板想关：保持平板的选择，并回一条 SetOptions 告知
                             s.sendFrame(
@@ -1589,6 +1953,19 @@ class ScreenLinkService : Service() {
                             publishState(phase = LinkState.Phase.CONNECTED,
                                 message = str(R.string.svc_handshake_done))
                         }
+                    }
+
+                    MsgType.AUTH_FAIL -> {
+                        // Windows 验不过平板的 MAC（它没法发 HelloAck，所以单发这条）
+                        val parsed = parseAuthFail(frame.payload)
+                        val code = parsed?.first ?: AuthResult.KEY_MISMATCH
+                        val msg = parsed?.second ?: ""
+                        Log.w(TAG, "电脑端报告认证失败${st.tag}: result=$code $msg")
+                        st.authFailure = code
+                        if (shown()) {
+                            mainHandler.post { listener?.onAuthFailed(code, msg) }
+                        }
+                        break
                     }
 
                     MsgType.STREAM_CONFIG -> {
@@ -2426,16 +2803,20 @@ class ScreenLinkService : Service() {
             }
         }
 
-        /** Ready(0x11): version + nameLen + name + screenW + screenH */
+        /** Ready(0x11): version + nameLen + name + screenW + screenH + auth + nonce */
         fun sendReady(name: String) {
             // 报告平板的原生分辨率，Windows 端据此把视频调到 1:1 像素，避免拉伸发虚
             val metrics = this@ScreenLinkService.resources.displayMetrics
-            val payload = PayloadWriter(32)
-                .u32(PROTOCOL_VERSION.toLong())
-                .utf8(name)
-                .u32(metrics.widthPixels.toLong())
-                .u32(metrics.heightPixels.toLong())
-                .toByteArray()
+            // auth + nonce 追加在**尾部**：v1 的电脑端读完 screenH 就结束，
+            // 多出来的字节它直接忽略（不过 v1 对端反正会因为版本号被拒）。
+            val payload = buildReady(
+                version = PROTOCOL_VERSION,
+                name = name,
+                screenW = metrics.widthPixels,
+                screenH = metrics.heightPixels,
+                authKind = if (state.requiresAuth) AUTH_KIND_REQUIRED else AUTH_KIND_NONE,
+                nonce = if (state.requiresAuth) state.authNonce else ByteArray(LinkAuth.NONCE_SIZE),
+            )
             sendFrame(MsgType.READY, payload)
         }
 

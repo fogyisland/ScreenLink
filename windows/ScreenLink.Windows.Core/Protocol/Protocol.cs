@@ -8,7 +8,13 @@ namespace ScreenLink.Windows.Core.Protocol;
 /// </summary>
 public enum MessageType : byte
 {
-    /// <summary>Windows → Android：version:u32, flags:u32</summary>
+    /// <summary>
+    /// Windows → Android：握手（协议 v2 起带身份与 MAC）。
+    ///
+    /// payload: version:u32(=2), flags:u32, deviceId:16, mac:32
+    ///
+    /// 详见 <see cref="ProtocolCodec.BuildHello"/> 与 docs/PAIRING-PLAN.md §3.2。
+    /// </summary>
     Hello = 0x01,
     /// <summary>Windows → Android：流参数（宽高、帧率、源区域）</summary>
     StreamConfig = 0x02,
@@ -21,7 +27,7 @@ public enum MessageType : byte
     /// <summary>双向：断开</summary>
     Bye = 0x06,
 
-    /// <summary>Android → Windows：服务就绪</summary>
+    /// <summary>Android → Windows：服务就绪（携带配对认证用的 nonce）</summary>
     Ready = 0x11,
     /// <summary>Android → Windows：触摸事件</summary>
     Input = 0x12,
@@ -85,6 +91,20 @@ public enum MessageType : byte
     ///    所以加这个类型**不会**破坏与老版本的兼容。
     /// </summary>
     RequestDisplayList = 0x26,
+
+    /// <summary>
+    /// **双向**：配对认证失败的通知（协议 v2 新增）。
+    ///
+    /// payload: result:u8, msgLen:u16, msg:utf8
+    ///
+    /// 为什么需要它：`HelloAck` 是 A→W 方向的，Windows **不能**用它告诉平板
+    /// 「你给的 mac_A 不对」。不告诉的话平板只能干等到超时（5 秒），
+    /// 用户看到的是"连不上"，完全不知道是配对码的事。
+    ///
+    /// 发出后调用方应当**关闭连接**。
+    /// 详见 docs/PAIRING-PLAN.md §3.2。
+    /// </summary>
+    AuthFail = 0x27,
 
     // ------------------------------------------------------------------
     // 文件传输（FileTransfer）
@@ -273,7 +293,24 @@ public enum SourceKind : byte
 /// </summary>
 public static class ProtocolCodec
 {
-    public const int Version = 1;
+    /// <summary>
+    /// 协议版本。**v2 = 配对认证**（docs/PAIRING-PLAN.md）。
+    ///
+    /// ⚠️ 两端必须同时升级：老版本读到 `version != 2` 会明确拒绝连接。
+    ///    这是有意的 —— 静默兼容等于让认证可被绕过（老平板根本不发 mac）。
+    /// </summary>
+    public const int Version = 2;
+
+    /// <summary>配对认证里 deviceId 的字节数（见 <see cref="LinkAuth.DeviceIdSize"/>）。</summary>
+    public const int HelloDeviceIdSize = LinkAuth.DeviceIdSize;
+
+    /// <summary>配对认证里 MAC 的字节数（见 <see cref="LinkAuth.MacSize"/>）。</summary>
+    public const int HelloMacSize = LinkAuth.MacSize;
+
+    /// <summary>
+    /// Hello payload 的长度：version(4) + flags(4) + deviceId(16) + mac(32)。
+    /// </summary>
+    public const int HelloPayloadSize = 4 + 4 + HelloDeviceIdSize + HelloMacSize;
 
     /// <summary>Hello.flags：平板请求触摸回传。</summary>
     public const uint FlagTouchReturn = 0x1;
@@ -290,13 +327,223 @@ public static class ProtocolCodec
         return header;
     }
 
-    /// <summary>构造 Hello 的 payload。</summary>
-    public static byte[] BuildHello(uint flags)
+    /// <summary>
+    /// 构造 Hello 的 payload（**协议 v2**）。
+    ///
+    /// 布局（顺序固定，与 docs/PAIRING-PLAN.md §3.2 一致）：
+    ///     version:u32(=2), flags:u32, deviceId:16, mac:32
+    ///
+    /// * `deviceId` 是**这台 Windows** 的稳定随机标识 —— 免认证（USB）时也要发，
+    ///   平板靠它把"这是哪台电脑"认出来（配对记录就是按 deviceId 存的）。
+    /// * `mac` 免认证时全 0（表示"我这条链路不做认证"）。认证时是
+    ///   HMAC-SHA256(K, "SCREENLINK-AUTH/W" || deviceId || nonce)。
+    ///
+    /// ⚠️ 以前只有 8 字节（version + flags）。改成 v2 之后老平板会把 deviceId
+    ///    的前 4 字节当成……不，它读的是 version，发现 != 1 就明确拒绝 —— 所以
+    ///    不会出现"半截解析"。代价是两端必须一起升级，这是配对认证的前提。
+    /// </summary>
+    public static byte[] BuildHello(uint flags, byte[] deviceId, byte[] mac)
     {
-        var payload = new byte[8];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload, Version);
-        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(4), flags);
+        byte[] id = NormalizeFixed(deviceId, HelloDeviceIdSize);
+        byte[] m = NormalizeFixed(mac, HelloMacSize);
+
+        var payload = new byte[HelloPayloadSize];
+        int p = 0;
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), Version); p += 4;
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), flags); p += 4;
+        id.CopyTo(payload.AsSpan(p)); p += HelloDeviceIdSize;
+        m.CopyTo(payload.AsSpan(p));
         return payload;
+    }
+
+    /// <summary>
+    /// 构造**免认证**的 Hello（deviceId 仍然带上，mac 全 0）。
+    ///
+    /// USB（adb forward）链路用这个：对端地址是 127.0.0.1，物理上不可被局域网冒充。
+    /// </summary>
+    public static byte[] BuildHelloPlain(uint flags, byte[] deviceId)
+        => BuildHello(flags, deviceId, new byte[HelloMacSize]);
+
+    /// <summary>
+    /// 解析 Hello 的 payload。
+    ///
+    /// 短 payload（&lt; 24 字节，即只有 version + flags 的老格式）也接受 ——
+    /// deviceId / mac 返回全 0，调用方据此认定"对方是 v1 平板"。Windows 侧
+    /// 自己不发老格式（<see cref="Version"/> 已经是 2），这里主要是给
+    /// MfTest / 排障工具解析**收到的**帧用。
+    /// </summary>
+    public static bool TryParseHello(ReadOnlySpan<byte> payload,
+                                     out uint version, out uint flags,
+                                     out byte[] deviceId, out byte[] mac)
+    {
+        version = 0;
+        flags = 0;
+        deviceId = new byte[HelloDeviceIdSize];
+        mac = new byte[HelloMacSize];
+
+        if (payload.Length < 8) return false;
+
+        version = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+        flags = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(4));
+
+        if (payload.Length >= 8 + HelloDeviceIdSize)
+            payload.Slice(8, HelloDeviceIdSize).CopyTo(deviceId);
+        if (payload.Length >= 8 + HelloDeviceIdSize + HelloMacSize)
+            payload.Slice(8 + HelloDeviceIdSize, HelloMacSize).CopyTo(mac);
+
+        return true;
+    }
+
+    /// <summary>
+    /// 把字节数组规整成**固定长度**：长了截断、短了补 0、null 全 0。
+    ///
+    /// 为什么要容错而不是抛异常：认证参数来自配置文件（`DeviceId` 是十六进制字符串），
+    /// 用户手改坏 / 老配置里没有这个字段都会导致长度不对。这时候报错退出
+    /// 等于"改个配置文件就把投屏弄坏了"，而补 0 只会认证失败（有明确的界面提示）。
+    /// </summary>
+    private static byte[] NormalizeFixed(byte[]? src, int size)
+    {
+        var dst = new byte[size];
+        if (src is null) return dst;
+        Array.Copy(src, dst, Math.Min(src.Length, size));
+        return dst;
+    }
+
+    // ------------------------------------------------------------------
+    // 配对认证（Ready / HelloAck / AuthFail）
+    // ------------------------------------------------------------------
+
+    /// <summary>Ready.auth 的取值：这条链路**不需要**认证（USB 直连）。</summary>
+    public const byte AuthKindNone = 0;
+
+    /// <summary>Ready.auth 的取值：这条链路**必须**认证（局域网）。</summary>
+    public const byte AuthKindRequired = 1;
+
+    /// <summary>HelloAck.result：认证通过。</summary>
+    public const byte AuthResultOk = 0;
+
+    /// <summary>HelloAck.result：密钥不匹配（配对码错了 / 电脑重新生成了配对码）。</summary>
+    public const byte AuthResultKeyMismatch = 1;
+
+    /// <summary>HelloAck.result：平板还没配对过 —— 需要用户输入电脑上显示的 6 位码。</summary>
+    public const byte AuthResultNotPaired = 2;
+
+    /// <summary>Ready payload 的长度（不含 name）：version(4) + nameLen(2) + screenW(4) + screenH(4) + auth(1) + nonce(16)。</summary>
+    public const int ReadyPayloadFixedSize = 4 + 2 + 4 + 4 + 1 + LinkAuth.NonceSize;
+
+    /// <summary>
+    /// 解析 Ready（A→W）。Windows 只收不发，所以这里没有 Build。
+    ///
+    /// 布局（docs/PAIRING-PLAN.md §3.2）：
+    ///     version:u32, nameLen:u16 + name:utf8, screenW:u32, screenH:u32,
+    ///     auth:u8 (0=免认证 / 1=要认证), nonce:16
+    ///
+    /// ⚠️ **必须容忍短 payload**：v1 的平板只发到 screenH 就结束，没有 auth/nonce。
+    ///    这时 <c>authKind</c> 返回 0、nonce 全 0 —— 调用方（<c>LinkSession</c>）
+    ///    不能只看 authKind 就免认证，它自己还要按 `IsUsbTransport` 判断
+    ///    （见 LinkSession 里那段注释：USB 才是免认证的唯一依据）。
+    /// </summary>
+    public static bool TryParseReady(ReadOnlySpan<byte> payload,
+                                     out uint version, out string name,
+                                     out int screenWidth, out int screenHeight,
+                                     out byte authKind, out byte[] nonce)
+    {
+        version = 0;
+        name = "";
+        screenWidth = 0;
+        screenHeight = 0;
+        authKind = AuthKindNone;
+        nonce = new byte[LinkAuth.NonceSize];
+
+        if (payload.Length < 6) return false;
+
+        version = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+
+        int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4));
+        int nameStart = 6;
+        if (payload.Length < nameStart + nameLen) return false;
+        name = Encoding.UTF8.GetString(payload.Slice(nameStart, nameLen));
+
+        int p = nameStart + nameLen;
+        if (payload.Length >= p + 8)
+        {
+            screenWidth = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(p));
+            screenHeight = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(p + 4));
+            p += 8;
+        }
+
+        // v2 尾巴：auth + nonce。老平板没有这两段 → 保持默认值（免认证判定交给调用方）
+        if (payload.Length >= p + 1 + LinkAuth.NonceSize)
+        {
+            authKind = payload[p];
+            payload.Slice(p + 1, LinkAuth.NonceSize).CopyTo(nonce);
+        }
+
+        return true;
+    }
+
+    /// <summary>HelloAck payload 的长度：version(4) + result(1) + mac(32)。</summary>
+    public const int HelloAckPayloadSize = 4 + 1 + LinkAuth.MacSize;
+
+    /// <summary>
+    /// 解析 HelloAck（A→W）。Windows 只收不发（它不能冒充平板）。
+    ///
+    /// 布局：version:u32, result:u8, mac:32
+    ///
+    /// ⚠️ 老平板回的是**只有 4 字节**（version=1，没有 result/mac）——
+    ///    这里不能当"成功"，否则等于免认证放行。短 payload 一律
+    ///    `result = AuthResultKeyMismatch`（宁可拒也不能放行），
+    ///    并让调用方带上"协议版本不匹配"的文案。
+    /// </summary>
+    public static bool TryParseHelloAck(ReadOnlySpan<byte> payload,
+                                        out uint version, out byte result, out byte[] mac)
+    {
+        version = 0;
+        result = AuthResultKeyMismatch;
+        mac = new byte[LinkAuth.MacSize];
+
+        if (payload.Length < 4) return false;
+        version = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+        if (payload.Length < HelloAckPayloadSize) return true;   // 老格式：result 保持"不匹配"
+
+        result = payload[4];
+        payload.Slice(5, LinkAuth.MacSize).CopyTo(mac);
+        return true;
+    }
+
+    /// <summary>
+    /// 构造 AuthFail 的 payload（双向）。
+    ///
+    /// 布局：result:u8, msgLen:u16, msg:utf8
+    ///
+    /// 用途：Windows 验不过平板的 `mac_A` 时告诉它（Windows 不能发 HelloAck）。
+    /// 平板收到就能立刻提示"配对码不对"，而不是干等到超时。
+    /// </summary>
+    public static byte[] BuildAuthFail(byte result, string message)
+    {
+        byte[] msg = Encoding.UTF8.GetBytes(message ?? "");
+        // u16 长度前缀：超长消息截断（日志/提示语不会那么长，但不能让 int 溢出到 u16）
+        if (msg.Length > ushort.MaxValue) msg = msg.AsSpan(0, ushort.MaxValue).ToArray();
+
+        var payload = new byte[1 + 2 + msg.Length];
+        payload[0] = result;
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(1), (ushort)msg.Length);
+        msg.CopyTo(payload, 3);
+        return payload;
+    }
+
+    /// <summary>解析 AuthFail 的 payload。</summary>
+    public static bool TryParseAuthFail(ReadOnlySpan<byte> payload, out byte result, out string message)
+    {
+        result = AuthResultKeyMismatch;
+        message = "";
+        if (payload.Length < 3) return false;
+
+        result = payload[0];
+        int len = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(1));
+        if (payload.Length < 3 + len) return false;
+        message = Encoding.UTF8.GetString(payload.Slice(3, len));
+        return true;
     }
 
     /// <summary>构造 StreamConfig 的 payload。</summary>

@@ -323,8 +323,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private lateinit var drawerScrim: android.view.View
     private lateinit var drawerCurrentList: LinearLayout
     private lateinit var drawerHistoryList: LinearLayout
+    private lateinit var drawerPairedList: LinearLayout
     private lateinit var drawerCurrentEmpty: TextView
     private lateinit var drawerHistoryEmpty: TextView
+    private lateinit var drawerPairedEmpty: TextView
     private lateinit var etDrawerAddress: EditText
     private lateinit var tvDrawerStatus: TextView
     private lateinit var btnDrawerGrid: Button
@@ -1756,8 +1758,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         drawerScrim = findViewById(R.id.drawerScrim)
         drawerCurrentList = findViewById(R.id.drawerCurrentList)
         drawerHistoryList = findViewById(R.id.drawerHistoryList)
+        drawerPairedList = findViewById(R.id.drawerPairedList)
         drawerCurrentEmpty = findViewById(R.id.drawerCurrentEmpty)
         drawerHistoryEmpty = findViewById(R.id.drawerHistoryEmpty)
+        drawerPairedEmpty = findViewById(R.id.drawerPairedEmpty)
         etDrawerAddress = findViewById(R.id.etDrawerAddress)
         tvDrawerStatus = findViewById(R.id.tvDrawerStatus)
 
@@ -1796,6 +1800,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         drawerOpen = true
         refreshDrawerCurrent()
         refreshDrawerHistory()
+        refreshDrawerPaired()
         updateDrawerModeButtons()
 
         drawerScrim.visibility = View.VISIBLE
@@ -1979,6 +1984,76 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             )
             lp.bottomMargin = 6
             drawerHistoryList.addView(row, lp)
+        }
+    }
+
+    /**
+     * 已配对的电脑（网络链路要配对码才能连）。
+     *
+     * 列表里点一行 = 重连那台电脑（免输码）；「忘掉」= 下次要重新输码。
+     */
+    private fun refreshDrawerPaired() {
+        if (!::drawerPairedList.isInitialized) return
+        drawerPairedList.removeAllViews()
+        val list = service?.pairedList() ?: emptyList()
+        drawerPairedEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+
+        for (p in list) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(10, 10, 6, 10)
+                background = android.graphics.drawable.ColorDrawable(0x26FFFFFF)
+                isClickable = true
+                isFocusable = true
+            }
+            val name = TextView(this).apply {
+                text = p.display()
+                setTextColor(0xFFB8BEC9.toInt())
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            val meta = TextView(this).apply {
+                text = formatRelativeTime(p.pairedAt)
+                setTextColor(0xFF7A7F8C.toInt())
+                textSize = 11f
+                setPadding(8, 0, 0, 0)
+            }
+            val forget = TextView(this).apply {
+                text = getString(R.string.auth_paired_forget)
+                setTextColor(0xFF8A909E.toInt())
+                textSize = 12f
+                setPadding(14, 0, 8, 0)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    service?.forgetPaired(p.deviceIdHex)
+                    refreshDrawerPaired()
+                    showDrawerStatus(getString(R.string.auth_paired_forgotten, p.display()))
+                }
+            }
+            row.addView(name)
+            row.addView(meta)
+            row.addView(forget)
+            row.setOnClickListener {
+                // 重连：地址可能已经变了，这里只是"再试一次上次那个地址"。
+                // 配对本身是按 deviceId 认的，所以连上了就不用再输码。
+                val addr = p.address
+                if (addr.isNotEmpty() && service?.connectToWindows(addr) == true) {
+                    showDrawerStatus(getString(R.string.drawer_connect_ok, addr))
+                    closeDrawer()
+                } else {
+                    showDrawerStatus(getString(R.string.drawer_connect_failed, p.display()))
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.bottomMargin = 6
+            drawerPairedList.addView(row, lp)
         }
     }
 
@@ -3740,6 +3815,90 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         entries: List<com.screenlink.android.protocol.BrowseEntry>
     ) {
         renderPcList(reqId, relPath, roots, entries)
+    }
+
+    /**
+     * 网络链路配对认证失败。
+     *
+     * 只有 `NOT_PAIRED` / `KEY_MISMATCH` 需要弹窗让用户输配对码；
+     * 其余（版本不匹配、被限速）只提示，输码也没用。
+     */
+    override fun onAuthFailed(result: Int, message: String) {
+        runOnUiThread {
+            when (result) {
+                com.screenlink.android.protocol.AuthResult.NOT_PAIRED,
+                com.screenlink.android.protocol.AuthResult.KEY_MISMATCH -> {
+                    showPairingDialog()
+                }
+                else -> {
+                    val text = message.ifEmpty { getString(R.string.auth_err_generic) }
+                    Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private var pairingDialog: android.app.AlertDialog? = null
+
+    /**
+     * 弹窗让用户输入配对码（网络链路第一次连某台电脑时）。
+     *
+     * 提交后**不主动重连**：服务和这台电脑的连接已经被 `failAuth` 关掉了，
+     * Windows 发现断开后 1~5 秒会自己重连，那次握手就会带上正确密钥。
+     * 主动去连会多造一条链路（Windows 那条的 finally 还在跑，两条争 session）。
+     */
+    private fun showPairingDialog() {
+        if (isFinishing || isDestroyed) return
+        // 已经弹着就别叠（Windows 每 1~5 秒重连一次，会把窗口叠成一摞）
+        if (pairingDialog?.isShowing == true) return
+
+        val peer = service?.lastAuthFailedPeerLabel().orEmpty()
+        val pad = dp(8)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        val codeBox = EditText(this).apply {
+            hint = getString(R.string.auth_dialog_hint)
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            setSingleLine()
+            textSize = 22f
+            gravity = android.view.Gravity.CENTER
+            letterSpacing = 0.35f
+        }
+        layout.addView(codeBox)
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle(getString(R.string.auth_dialog_title))
+            .setMessage(getString(R.string.auth_dialog_message, peer))
+            .setView(layout)
+            .setPositiveButton(getString(R.string.auth_dialog_ok), null)
+            .setNegativeButton(getString(R.string.auth_dialog_cancel), null)
+            .create()
+
+        dialog.setOnShowListener {
+            // 自己接管"确定"：输错了**不关窗**（关了用户还要重新等重连）
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val code = codeBox.text?.toString()?.trim().orEmpty()
+                if (!com.screenlink.android.net.LinkAuth.isValidCode(code)) {
+                    codeBox.error = getString(R.string.auth_code_invalid)
+                    return@setOnClickListener
+                }
+                service?.submitPairingCode(code)
+                dialog.dismiss()
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.auth_pairing_progress),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        // 配对码是凭据 —— 别让系统截图 / 最近任务缩略图拍到
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener { pairingDialog = null }
+        pairingDialog = dialog
+        dialog.show()
     }
 
     /** 勾选列表里的每一项：整个桌面 / 各个显示器。 */

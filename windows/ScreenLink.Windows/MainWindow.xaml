@@ -637,6 +637,46 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- 配对码：WiFi 连接时的身份认证（协议 v2） -->
+                                    <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="{loc:Loc Key=Main_Pair_Title}"
+                                                       Style="{StaticResource CardTitle}"/>
+                                            <TextBlock Text="{loc:Loc Key=Main_Pair_Hint}"
+                                                       Style="{StaticResource CardHint}"
+                                                       Margin="0,6,0,10" TextWrapping="Wrap"/>
+
+                                            <StackPanel Orientation="Horizontal">
+                                                <!-- 6 位数字，分组显示（123 456）；等宽字体便于逐位核对 -->
+                                                <TextBlock x:Name="PairingCodeText" Text="— —"
+                                                           FontFamily="Cascadia Mono, Consolas"
+                                                           FontSize="26" FontWeight="SemiBold"
+                                                           Foreground="#7FD1A0"
+                                                           VerticalAlignment="Center"
+                                                           Width="180"/>
+                                                <Button x:Name="PairingCopyButton"
+                                                        Content="{loc:Loc Key=Main_Pair_Copy}"
+                                                        Height="30" Padding="12,0" Margin="0,0,8,0"
+                                                        VerticalAlignment="Center"
+                                                        Click="OnCopyPairingCode"/>
+                                                <Button x:Name="PairingRegenButton"
+                                                        Content="{loc:Loc Key=Main_Pair_Regenerate}"
+                                                        Height="30" Padding="12,0"
+                                                        VerticalAlignment="Center"
+                                                        Click="OnRegeneratePairingCode"/>
+                                            </StackPanel>
+
+                                            <TextBlock x:Name="PairingUsbHint"
+                                                       Style="{StaticResource CardHint}"
+                                                       Margin="0,10,0,0" TextWrapping="Wrap"/>
+
+                                            <TextBlock x:Name="PairingStatusText"
+                                                       Style="{StaticResource CardHint}"
+                                                       Margin="0,6,0,0" TextWrapping="Wrap"
+                                                       Visibility="Collapsed"/>
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- 共享目录：平板可以浏览电脑上的哪些文件夹 -->
                                     <Border Style="{StaticResource Card}" Margin="0,12,0,0">
                                         <StackPanel>

@@ -56,11 +56,13 @@ internal static class AdbTunnelTest
             byte[] payload = new byte[len];
             await s.ReadExactlyAsync(payload);
             Console.WriteLine($"平板端收到: type=0x{type:X2} len={len}");
-            if (type == (byte)MessageType.Hello && len == 8)
+            if (type == (byte)MessageType.Hello && len >= 8)
             {
+                // 协议 v2：version(4) + flags(4) + deviceId(16) + mac(32)
                 int ver = BitConverter.ToInt32(payload, 0);
                 int flags = BitConverter.ToInt32(payload, 4);
-                Console.WriteLine($"  Hello version={ver} flags=0x{flags:X}");
+                Console.WriteLine($"  Hello version={ver} flags=0x{flags:X} len={len}" +
+                                  (len >= ProtocolCodec.HelloPayloadSize ? "（v2 布局，含 deviceId + mac）" : "（老布局）"));
             }
             return true;
         });
@@ -77,7 +79,10 @@ internal static class AdbTunnelTest
             await client.ConnectAsync(System.Net.IPAddress.Loopback, port);
             Console.WriteLine("已连接隧道端口");
 
-            byte[] hello = ProtocolCodec.BuildHello(ProtocolCodec.FlagTouchReturn);
+            // 协议 v2：Hello 带 deviceId(16) + mac(32)。这条测试只验证隧道与帧格式，
+            // 所以 deviceId 用固定值、mac 全 0（免认证）。
+            byte[] deviceId = Enumerable.Range(1, LinkAuth.DeviceIdSize).Select(i => (byte)i).ToArray();
+            byte[] hello = ProtocolCodec.BuildHelloPlain(ProtocolCodec.FlagTouchReturn, deviceId);
             byte[] hdr = ProtocolCodec.BuildHeader(MessageType.Hello, hello.Length);
             NetworkStream s = client.GetStream();
             await s.WriteAsync(hdr);

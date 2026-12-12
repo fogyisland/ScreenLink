@@ -58,6 +58,12 @@ internal static class SharedFolderLoopbackTest
 
         await using var pcLink = new LinkSession();
 
+        // ⚠️ 协议 v2：网络链路必须认证。这条回环走的是真实 LAN 语义
+        //    （IsUsbTransport 默认 false），所以要给 LinkSession 配上配对上下文，
+        //    模拟端也要按真实流程握手 —— 否则连 StreamConfig 都发不出去。
+        var pairing = TestPairing.Create();
+        pcLink.Pairing = pairing.Context;
+
         // LinkSession 收到请求 → 用 SharedFolderBrowser 回应（和 Agent 里同一套逻辑）
         pcLink.RemoteBrowseRequested += (reqId, relPath, isDownload) =>
         {
@@ -106,20 +112,28 @@ internal static class SharedFolderLoopbackTest
             });
         };
 
+        // ⚠️ 协议 v2 的时序决定了这里的顺序很讲究：
+        //    电脑侧 `ConnectAsync` 会**先等 Ready**（5 秒），所以不能 `await connectTask` 之后
+        //    再开始握手 —— 那就永远等不到。必须：接上 socket → 立刻由平板方发 Ready
+        //    → 握手跑完 → 电脑侧才返回。
         var acceptTask = listener.AcceptTcpClientAsync();
         var connectTask = pcLink.ConnectAsync(IPAddress.Loopback, port);
         using var tablet = await acceptTask;
-        await connectTask;
-        Console.WriteLine("两端已连接。\n");
 
         var stream2 = tablet.GetStream();
 
-        // 模拟平板要先跟电脑握手：读 Hello → 回 HelloAck。
-        // 不握手的话 LinkSession 的 _stream 还没挂上（发请求会"链路未连接"）。
-        var hello = await ReadFrameAsync(stream2) ?? throw new IOException("没收到 Hello");
-        Console.WriteLine($"[tablet] 收到 {hello.Type}，回 HelloAck");
-        await WriteFrameAsync(stream2, MessageType.HelloAck, Array.Empty<byte>());
-        await Task.Delay(150);   // 让电脑侧先把接收循环挂上
+        // 模拟平板按协议 v2 握手：发 Ready（带 nonce）→ 收 Hello → 验 mac_W → 回 HelloAck。
+        byte[]? devId = await TestPeerIo.RunTabletHandshakeAsync(stream2, pairing.Key,
+                                                                 pairing.Context.DeviceId);
+        if (devId is null)
+        {
+            Console.WriteLine("[FAIL] 握手失败，后面的用例没法跑");
+            listener.Stop();
+            return 1;
+        }
+
+        await connectTask;
+        Console.WriteLine("两端已连接（已通过配对认证）。\n");
 
         // ---------- ① 列根 ----------
         Console.WriteLine("=== ① 平板问电脑有哪些共享目录 ===");

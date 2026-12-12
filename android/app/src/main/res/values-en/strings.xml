@@ -86,7 +86,7 @@
     <string name="net_mode_title">Network mode (WiFi)</string>
     <string name="net_mode_desc_on">On: Windows may connect directly over the same WiFi, no cable needed</string>
     <string name="net_mode_desc_off">Off: USB cable connections only (default, safer)</string>
-    <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.\n\n⚠️ Security note: in WiFi mode the port is open to the whole local network, so in principle other devices on the same network could connect too (this version has no pairing code). Only use it on networks you trust (home / office).</string>
+    <string name="net_mode_hint">When on, the tablet lets Windows connect directly over the same WiFi, without a cable. When off, the port is only reachable over USB and no device on the LAN can connect.\n\n🔒 Pairing: the first time this tablet connects to a computer over Wi-Fi you\'ll be asked for the 6-digit code shown on that computer. After pairing, reconnecting is automatic. USB connections never need a code.</string>
 
     <string name="manual_title">Connect to Windows manually</string>
     <string name="manual_desc">If the router blocks broadcasts or Windows cannot find this tablet: enter the Windows address here and the tablet dials out to it. Across subnets / port forwarding, include the port.</string>
@@ -291,6 +291,31 @@
     <string name="cd_grid_toggle">Four-grid / single view</string>
     <string name="cd_cell_expand">Expand to single view</string>
     <string name="grid_expanded_hint">Single view · tap ▦ in the top bar to go back</string>
+
+<!-- ================= Network pairing (see docs/PAIRING-PLAN.md) ================= -->
+    <string name="auth_dialog_title">Pair with this computer</string>
+    <string name="auth_dialog_message">Enter the 6-digit pairing code shown on the computer (%1$s).\n\nOnce paired, this tablet remembers the computer and won\'t ask again.</string>
+    <string name="auth_dialog_hint">Pairing code</string>
+    <string name="auth_dialog_ok">Pair</string>
+    <string name="auth_dialog_cancel">Cancel</string>
+    <string name="auth_code_invalid">The pairing code must be 6 digits</string>
+    <string name="auth_pairing_progress">Verifying code…</string>
+    <string name="auth_pairing_ok">Paired</string>
+
+    <string name="auth_err_mismatch">Wrong pairing code. Please check the code shown on the computer.</string>
+    <string name="auth_err_not_paired">This computer hasn\'t been paired with the tablet yet — enter its pairing code.</string>
+    <string name="auth_err_version">Protocol version mismatch (computer v%1$d, tablet v%2$d). Please update both sides to the same version.</string>
+    <string name="auth_err_throttled">Too many attempts — temporarily rate-limited. Try again later.</string>
+    <string name="auth_err_generic">Authentication failed, connection closed.</string>
+
+    <string name="auth_paired_title">Paired computers</string>
+    <string name="auth_paired_empty">No paired computers yet. You\'ll be asked for a pairing code over Wi-Fi.</string>
+    <string name="auth_paired_forget">Forget</string>
+    <string name="auth_paired_confirm_title">Forget this computer?</string>
+    <string name="auth_paired_confirm_message">You\'ll need to re-enter the pairing code shown on %1$s next time.</string>
+    <string name="auth_paired_forgotten">Forgot %1$s — you\'ll be asked for its code again</string>
+    <string name="auth_paired_meta">%1$s · paired %2$s</string>
+    <string name="auth_usb_hint">USB connections don\'t need a pairing code.</string>
 
 </resources>
 

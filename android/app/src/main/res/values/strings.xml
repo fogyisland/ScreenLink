@@ -101,7 +101,7 @@
     <string name="net_mode_title">网络模式（WiFi）</string>
     <string name="net_mode_desc_on">开：允许 Windows 通过同一个 WiFi 直连，不用插线</string>
     <string name="net_mode_desc_off">关：只接受 USB 线连接（默认，更安全）</string>
-    <string name="net_mode_hint">打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。\n\n⚠️ 安全提醒：WiFi 模式下端口对整个局域网开放，**同一网络里的其他设备理论上也能连上**（当前版本没有配对码）。请只在可信的网络（家里 / 办公室）里使用。</string>
+    <string name="net_mode_hint">打开后平板允许 Windows 通过同一个 WiFi 直连，不用插线。关闭时端口只对 USB 开放，局域网里的设备连不进来。\n\n🔒 配对：平板第一次用 WiFi 连某台电脑时，会要求输入那台电脑上显示的 6 位配对码；配对成功后自动记住，以后不用再输。USB 连接永远不需要配对码。</string>
 
     <string name="manual_title">手动连接 Windows</string>
     <string name="manual_desc">路由器禁广播、或 Windows 找不到这台平板时：在这里填 Windows 的地址，平板直接连过去。跨网段/端口转发时把端口一起写上。</string>
@@ -305,6 +305,31 @@
     <string name="cd_grid_toggle">四宫格 / 单画面</string>
     <string name="cd_cell_expand">放大成单画面</string>
     <string name="grid_expanded_hint">单画面显示中 · 点顶栏 ▦ 回到四宫格</string>
+
+<!-- ================= 网络链路配对（见 docs/PAIRING-PLAN.md） ================= -->
+    <string name="auth_dialog_title">配对这台电脑</string>
+    <string name="auth_dialog_message">请输入电脑（%1$s）上显示的 6 位配对码。\n\n配对成功后平板会记住这台电脑，以后连它就不用再输了。</string>
+    <string name="auth_dialog_hint">配对码</string>
+    <string name="auth_dialog_ok">配对</string>
+    <string name="auth_dialog_cancel">取消</string>
+    <string name="auth_code_invalid">配对码必须是 6 位数字</string>
+    <string name="auth_pairing_progress">正在校验配对码…</string>
+    <string name="auth_pairing_ok">配对成功</string>
+
+    <string name="auth_err_mismatch">配对码不对。请重新核对电脑上显示的配对码。</string>
+    <string name="auth_err_not_paired">这台电脑还没和平板配对过，需要输入配对码。</string>
+    <string name="auth_err_version">协议版本不匹配（电脑 v%1$d，平板 v%2$d）。请把电脑和安卓端都升级到同一版本。</string>
+    <string name="auth_err_throttled">尝试次数太多，被临时限速了，请稍后再试。</string>
+    <string name="auth_err_generic">认证失败，连接已断开。</string>
+
+    <string name="auth_paired_title">已配对的电脑</string>
+    <string name="auth_paired_empty">还没有配对过任何电脑。用 WiFi 连接时会提示输入配对码。</string>
+    <string name="auth_paired_forget">忘掉</string>
+    <string name="auth_paired_confirm_title">忘掉这台电脑？</string>
+    <string name="auth_paired_confirm_message">下次连接 %1$s 时，需要重新输入它显示的配对码。</string>
+    <string name="auth_paired_forgotten">已忘掉 %1$s，下次连接要重新输入配对码</string>
+    <string name="auth_paired_meta">%1$s · 配对于 %2$s</string>
+    <string name="auth_usb_hint">USB 连接不需要配对码。</string>
 
 </resources>
 

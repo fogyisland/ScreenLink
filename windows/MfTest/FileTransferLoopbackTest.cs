@@ -32,8 +32,12 @@ internal static class FileTransferLoopbackTest
         listener.Start();
         int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
 
-        await using var sender = new LinkSession();
-        await using var receiver = new LinkSession();
+                // ⚠️ 两端都用 LinkSession，所以**不能**让任一端扮演平板（LinkSession 只有电脑侧语义，
+        //    都要先等 Ready —— 两端都等就是死锁）。
+        //    回环本来就走 127.0.0.1，按 USB 语义（免认证）跑最贴近事实；
+        //    认证路径由 `MfTest.exe auth` 和 shloop / ftbrowse（裸 socket 扮演平板）覆盖。
+        await using var sender = TestPairing.NewLink(usb: true);
+        await using var receiver = TestPairing.NewLink(usb: true);
 
         var done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var acked = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -52,6 +56,12 @@ internal static class FileTransferLoopbackTest
         sender.FileTransferAcked += (path, reqId) => acked.TrySetResult(path);
 
         // 接收方拨号，发送方接上这条已建立的连接（和真实的两种连接方向等价）
+        //
+        // ⚠️ 协议 v2：两端都要走完整握手。两边都是 LinkSession 时，
+        //    **拨号方**当平板、**接地方**当电脑：
+        //      * 拨号方发 Ready（带 nonce），然后等 Hello / 回 HelloAck；
+        //      * 接地方等 Ready、发 Hello、验 HelloAck。
+        //    两边都由 LinkSession 自己扮演，所以只要把配对参数配成同一份就行。
         var connectTask = receiver.ConnectAsync(System.Net.IPAddress.Loopback, port);
         using var accepted = await listener.AcceptTcpClientAsync();
         await sender.AttachClientAsync(accepted);

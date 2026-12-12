@@ -39,6 +39,15 @@ internal static class FakeTablet
         listener.Start();
         Console.WriteLine($"[假平板] TCP 监听 {tcpPort}");
 
+        // 广播副屏是**网络链路**，Windows 一定要求配对认证 ——
+        // 所以假平板必须拿真实配置里的配对码派生密钥，否则握手必然失败。
+        var pairing = TestPairing.TryFromOptions();
+        if (pairing is null)
+            Console.WriteLine("[假平板] ⚠️ 读不到本机配对码/deviceId（配置没初始化？）—— 握手会失败");
+        else
+            Console.WriteLine($"[假平板] 已从本机配置加载配对密钥（配对码 {ScreenLink.Windows.Core.Protocol.LinkAuth.FormatCode(
+                ScreenLink.Windows.Core.Configuration.OptionsStore.Load().PairingCode)}）");
+
         var tcpTask = Task.Run(async () =>
         {
             try
@@ -48,6 +57,19 @@ internal static class FakeTablet
                 Console.WriteLine("[假平板] Windows 已连进来");
 
                 var stream = client.GetStream();
+
+                // 协议 v2 握手：平板先发 Ready（带 nonce），然后收 Hello、回 HelloAck。
+                if (pairing is not null)
+                {
+                    byte[]? devId = await TestPeerIo.RunTabletHandshakeAsync(stream, pairing.Value.Key,
+                                                                            pairing.Value.Context.DeviceId);
+                    if (devId is null)
+                    {
+                        Console.WriteLine("[假平板] 握手失败（配对码不一致？）");
+                        return;
+                    }
+                }
+
                 var header = new byte[5];
                 while (true)
                 {

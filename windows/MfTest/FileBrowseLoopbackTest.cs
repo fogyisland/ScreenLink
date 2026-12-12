@@ -35,7 +35,9 @@ internal static class FileBrowseLoopbackTest
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        await using var pc = new LinkSession();
+        // 协议 v2：这条回环按**网络链路**跑（要认证），两端用同一份配对码。
+        var pairing = TestPairing.Create();
+        await using var pc = TestPairing.NewLink();
 
         var listResult = new TaskCompletionSource<(string ReqId, string RelPath,
             List<FileRoot> Roots, List<FileEntry> Entries)>(
@@ -53,13 +55,28 @@ internal static class FileBrowseLoopbackTest
             fileResult.TrySetResult((name, size, tempPath, reqId));
 
         // 模拟端（平板）用裸 socket
+        //
+        // ⚠️ 顺序：电脑侧 `ConnectAsync` 会先等 Ready（协议 v2），所以平板方必须
+        //    **接上 socket 就开始握手**，握手跑完 `connectTask` 才可能返回。
         var acceptTask = listener.AcceptTcpClientAsync();
         var connectTask = pc.ConnectAsync(IPAddress.Loopback, port);
         using var tablet = await acceptTask;
-        await connectTask;
-        Console.WriteLine("两端已连接。\n");
 
         var tabletStream = tablet.GetStream();
+
+        // 协议 v2 握手（模拟端手写字节）：Ready(nonce) → Hello → HelloAck(0, mac_A)
+        byte[]? devId = await TestPeerIo.RunTabletHandshakeAsync(tabletStream, pairing.Key,
+                                                                 pairing.Context.DeviceId);
+        if (devId is null)
+        {
+            Console.WriteLine("[FAIL] 握手失败");
+            listener.Stop();
+            return 1;
+        }
+
+        await connectTask;
+        Console.WriteLine("两端已连接（已通过配对认证）。\n");
+
         var tabletTask = Task.Run(() => TabletLoopAsync(tabletStream, fileName, content, ackOnTablet));
 
         // ---------- ① 列目录 ----------

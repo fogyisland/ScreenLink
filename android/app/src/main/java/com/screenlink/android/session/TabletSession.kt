@@ -105,6 +105,30 @@ class TabletSession(
     /** 对端地址（如 `192.168.31.193:54321`）。 */
     @Volatile var remoteAddress = ""
 
+    // ---------------- 网络链路配对认证（见 docs/PAIRING-PLAN.md） ----------------
+
+    /**
+     * 这条链路是否需要认证。
+     *
+     * ⚠️ 判据是**对端地址 + 拨号方向**，不是配置里的 `LinkMode`：
+     *    * USB（`adb forward`）→ Windows 拨进来，对端是回环地址、`port == 0`；
+     *    * 网络 → 对端是真实 LAN IP，或平板自己拨出去的。
+     *    `LinkMode = auto` 时实际走哪条链路，配置里根本看不出来。
+     */
+    @Volatile var requiresAuth = false
+
+    /** 认证是否已通过（未通过时**一律不转发输入**，也不推画面）。 */
+    @Volatile var authenticated = false
+
+    /** 这次握手用的 nonce（平板生成，随 Ready 发出）。 */
+    @Volatile var authNonce: ByteArray = ByteArray(0)
+
+    /** 对端（电脑）的 deviceId；认证通过后有值，用来记住"这是哪台电脑"。 */
+    @Volatile var peerDeviceId: String = ""
+
+    /** 认证失败原因（给界面弹窗用；空 = 没失败）。 */
+    @Volatile var authFailure: Int = 0
+
     /** 实测帧率（1 秒窗口）。 */
     @Volatile var fpsEstimate = 0
 

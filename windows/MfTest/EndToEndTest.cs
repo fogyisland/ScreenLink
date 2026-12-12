@@ -45,10 +45,12 @@ internal static class EndToEndTest
         var encoder = H264Encoder.Create(fw, fh, 30, 4_000_000);
         Console.WriteLine($"编码器: {encoder.EncoderName}  {fw}×{fh}\n");
 
-        // 协议握手
+        // 协议握手（协议 v2：Hello 要带 deviceId + mac）
         var stream = client.GetStream();
-        await SendAsync(stream, MessageType.Hello, ProtocolCodec.BuildHello(ProtocolCodec.FlagTouchReturn));
-        Console.WriteLine("已发送 Hello");
+        byte[] devId = Enumerable.Range(1, LinkAuth.DeviceIdSize).Select(i => (byte)i).ToArray();
+        await SendAsync(stream, MessageType.Hello,
+                        ProtocolCodec.BuildHelloPlain(ProtocolCodec.FlagTouchReturn, devId));
+        Console.WriteLine("已发送 Hello（v2 布局，免认证）");
 
         // 采集并编码
         int sent = 0, gotBytes = 0;

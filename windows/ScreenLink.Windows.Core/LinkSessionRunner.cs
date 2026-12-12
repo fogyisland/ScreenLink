@@ -257,6 +257,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         try
         {
             ActiveTransport = "wifi";
+
+            // 平板主动连进来的那条路**必须认证**：
+            // 监听在 IPAddress.Any:5000，局域网里任何主机都能连 — 哪怕用户选的是
+            // usb 模式（ActiveTransport 在这里也一律是 "wifi"）。
+            ApplyPairing(_link, usb: false);
+
             await _link.AttachClientAsync(client, ct);
 
             // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉。
@@ -303,6 +309,86 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     private readonly AdbTunnel _adb;
     private readonly LinkSession _link = new();
+
+    // ------------------------------------------------------------------
+    // 配对认证（协议 v2）
+    //
+    // Windows 侧要提供给 LinkSession 的只有两样：本机的 deviceId + 由配对码
+    // 派生出来的密钥 K。派生一次约 200~400ms（PBKDF2 600k 轮），所以**缓存**：
+    // WiFi 掉线重连可能每几秒一次，每次重算会让重连明显变慢。
+    // ------------------------------------------------------------------
+
+    /// <summary>配对码（6 位数字）。由宿主从 <c>ServiceOptions.PairingCode</c> 填进来。</summary>
+    public string PairingCode { get; set; } = "";
+
+    /// <summary>本机标识（32 位十六进制 = 16 字节）。由宿主从 <c>ServiceOptions.DeviceId</c> 填进来。</summary>
+    public string DeviceIdHex { get; set; } = "";
+
+    /// <summary>派生密钥的缓存（配对码 + deviceId 变了就失效）。</summary>
+    private readonly PairingKeyCache _pairingKeys = new();
+
+    /// <summary>
+    /// 认证失败的通知（给界面用）。
+    ///
+    /// 参数：机器可读分类 + 给用户看的中文说明。
+    /// 主链路和副屏都会走这里 —— 用户最需要知道的是"为什么连不上"。
+    /// </summary>
+    public event Action<LinkSession.AuthFailureKind, string>? AuthFailed;
+
+    /// <summary>
+    /// 给一条链路配上认证参数（**每次连接之前**都要调）。
+    ///
+    /// <paramref name="usb"/> 只有 adb 拨号那一条路传 true —— 见
+    /// <see cref="LinkSession.IsUsbTransport"/> 的注释（为什么不能从配置/ActiveTransport 推）。
+    /// </summary>
+    private void ApplyPairing(LinkSession link, bool usb)
+    {
+        link.IsUsbTransport = usb;
+        link.Pairing = _pairingKeys.Get(PairingCode, DeviceIdHex);
+    }
+
+    /// <summary>
+    /// 配对码 → 密钥（K）的缓存。
+    ///
+    /// 为什么要缓存：PBKDF2 600k 轮 ≈ 200~400ms（笔记本上可能更久）。
+    /// WiFi 环境下监督循环重连很频繁（掉线、切网、平板休眠），每次重连都重算
+    /// 就是每次多几百毫秒 —— 而且是**同步阻塞**在监督循环里，会推迟整个重连。
+    ///
+    /// 失效条件：配对码或 deviceId 变了（用户点了「重新生成配对码」）。
+    /// 只留一份：配对码只有 6 位，同时存在多份缓存纯属浪费，也更难判"哪份是当前的"。
+    /// </summary>
+    private sealed class PairingKeyCache
+    {
+        private readonly object _lock = new();
+        private string _code = "";
+        private string _deviceId = "";
+        private PairingContext? _context;
+
+        public PairingContext? Get(string pairingCode, string deviceIdHex)
+        {
+            lock (_lock)
+            {
+                if (_context is not null && _code == pairingCode && _deviceId == deviceIdHex)
+                    return _context;
+
+                _code = pairingCode ?? "";
+                _deviceId = deviceIdHex ?? "";
+
+                // deviceId 坏了（空 / 不是 32 位十六进制）→ 明确返回 null。
+                // 调用方（LinkSession.AuthenticateAsync）会说"本机还没配对码"并拒绝，
+                // 而不是拿一个全 0 的 deviceId 去认证（那会让所有机器共用同一个 salt）。
+                byte[]? id = LinkAuth.FromHex(_deviceId, LinkAuth.DeviceIdSize);
+                if (id is null)
+                {
+                    _context = null;
+                    return null;
+                }
+
+                _context = new PairingContext(id, LinkAuth.DeriveKey(_code, id));
+                return _context;
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // 广播（多平板）
@@ -425,12 +511,20 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public string DeviceName { get; private set; } = "";
 
     /// <summary>
-    /// 链路是否真的已连上（TCP 握手完成）。
+    /// 链路是否真的已连上**且已通过配对认证**（可以推流）。
     ///
     /// 界面用它决定「能不能发文件 / 浏览平板」—— 光看 <see cref="ActiveTransport"/>
     /// 不行：代理在等设备时常驻，那时 Transport 也是空串。
+    ///
+    /// ⚠️ 必须带上 <see cref="LinkSession.IsAuthenticated"/>：TCP 连上 ≠ 能用。
+    ///    文件传输的调用方（SessionCatalog → 界面）靠这个字段判断"链路在不在"，
+    ///    只看 State 的话，一条还没认证的连接会让文件被"发出去"（其实是发给一个
+    ///    连配对码都没提供的陌生人）。
     /// </summary>
-    public bool IsLinkConnected => _link.State == LinkState.Connected;
+    public bool IsLinkConnected => _link.State == LinkState.Connected && _link.IsAuthenticated;
+
+    /// <summary>主链路最近一次配对认证失败的分类（None = 没失败过）。</summary>
+    public LinkSession.AuthFailureKind LastAuthFailure { get; private set; } = LinkSession.AuthFailureKind.None;
 
     /// <summary>
     /// 当前是否有文件传输在进行（我们在发，或者在收）。
@@ -1129,6 +1223,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
         Win32.AttachChanged += d => Log?.Invoke($"桌面 attach: {d}");
         _link.RttMeasured += rtt => RttMeasured?.Invoke(rtt);
+
+        // 配对认证失败 → 往上抛（界面要显示"平板还没配对"这类提示）+
+        // 记进日志（用户排查时第一眼要能看到原因）。
+        _link.AuthFailed += message =>
+        {
+            LastAuthFailure = _link.LastAuthFailure;
+            Log?.Invoke($"配对认证失败: {message}");
+            AuthFailed?.Invoke(_link.LastAuthFailure, message);
+        };
+
         _link.DeviceInfoReceived += (name, w, h) =>        {
             bool changed = w != DeviceScreenWidth || h != DeviceScreenHeight;
             DeviceName = name;
@@ -1418,6 +1522,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 // 3. 建立 USB 隧道
                 int localPort = await _adb.CreateForwardAsync(serial);
                 ActiveTransport = "usb";
+
+                // ⚠️ **这是唯一**把 IsUsbTransport 置 true 的地方。
+                //    adb forward 的本地端是 127.0.0.1，局域网里谁也连不进来，
+                //    所以这条路免配对认证。其余所有路径（WiFi 拨号、平板主动连入、
+                //    广播副屏）都必须认证 —— 见各处 ApplyPairing(link, usb: false)。
+                ApplyPairing(_link, usb: true);
+
                 Log?.Invoke($"已建立 USB 隧道: 127.0.0.1:{localPort} → 平板:{AdbTunnel.DevicePort}");
 
                 try
@@ -1596,6 +1707,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         try
         {
             ActiveTransport = "wifi";
+
+            // WiFi 拨号：真实局域网地址，必须认证
+            ApplyPairing(_link, usb: false);
+
             await _link.ConnectAsync(addr, port, ct);
             // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉
             PrimaryAddress = addr.ToString();
@@ -1653,14 +1768,19 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
         while (!ct.IsCancellationRequested)
         {
-            // 链路断了要主动退出推流循环，交给监督循环重连。
+            // 链路断了 / **还没通过认证**都要主动退出推流循环，交给监督循环重连。
             //
             // **这一步不能省**：接收循环是在后台跑的，socket 断了它会抛异常，
             // 但推流循环这边如果一帧都发不出去（比如采集目标没有画面，
             // `au is null` 直接 continue），就永远碰不到"发送失败"，
             // 于是链路死了代理还在傻等 —— 平板端重连后也接不上，
             // 必须重启 Windows 服务才行。
-            if (_link.State != LinkState.Connected)
+            //
+            // ⚠️ `IsAuthenticated` 也是判据：`State` 到 Connected 之前是 Authenticating，
+            //    但等待握手的那几秒里推流循环可能已经在跑（认证是同步等着的，
+            //    不过别的路径 —— 比如广播副屏 —— 会并发建链路）。
+            //    多加一道判断的代价是零，收益是"绝不给未认证的对端发一帧画面"。
+            if (_link.State != LinkState.Connected || !_link.IsAuthenticated)
                 throw new IOException($"链路已断开（状态 {_link.State}），重新连接");
 
             // 心跳：**必须放在"有没有画面"之外**。
@@ -2453,8 +2573,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 return;
             }
 
-            await peer.Link.ConnectAsync(addr, peer.Port, cts.Token);
+            // 广播副屏也是**网络链路**，必须认证 ——
+            // 漏掉这里的话广播模式会静默绕过配对（安全漏洞）。
+            ApplyPairing(peer.Link, usb: false);
 
+            await peer.Link.ConnectAsync(addr, peer.Port, cts.Token);
             // 副屏要知道流参数才能解码 —— 把主平板的那份同步过去
             if (_link.PendingStream is not null)
                 await peer.Link.SendStreamConfigAsync(_link.PendingStream, cts.Token);

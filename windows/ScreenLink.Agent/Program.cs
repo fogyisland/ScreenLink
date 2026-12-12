@@ -212,6 +212,11 @@ internal static class Program
             BroadcastMaxPeers = options.BroadcastMaxPeers,
             AndroidPackage = options.AndroidPackage,
             AndroidActivity = options.AndroidActivity,
+
+            // 配对认证（协议 v2）：runner 需要 deviceId + 配对码才能算握手 MAC。
+            // 这两个值由 OptionsStore.Load() 保证非空（缺了就生成并写回磁盘）。
+            PairingCode = options.PairingCode,
+            DeviceIdHex = options.DeviceId,
         };
 
         runner.Log += Log;
@@ -762,6 +767,27 @@ internal static class Program
                 catch (Exception ex) { Log($"切换显示分辨率失败: {ex.Message}"); }
             }
 
+            // 配对码 / 电脑标识（协议 v2）
+            //
+            // ⚠️ 改了配对码**不主动断开**现有链路 —— 那条链路已经认证过了，
+            //    断掉只会让用户"点一下重新生成，画面就没了"。新配对码从**下一次**
+            //    握手开始生效（平板那侧还拿着旧 K，所以重连时会明确报
+            //    「配对码不匹配」，用户必须重新输码 —— 这是设计要求）。
+            if (!string.Equals(now.PairingCode, last.PairingCode, StringComparison.Ordinal))
+            {
+                runner.PairingCode = now.PairingCode;
+                // 旧配对码的失败计数没有意义了，清掉 —— 否则用户刚输对就要等 30 秒退避
+                LinkSession.ResetAuthThrottle();
+                Log($"配置变化：配对码 → {LinkAuth.FormatCode(now.PairingCode)}（已连接的平板不受影响，" +
+                    "但重新连接时需要在平板上输入新码）");
+            }
+            if (!string.Equals(now.DeviceId, last.DeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                runner.DeviceIdHex = now.DeviceId;
+                LinkSession.ResetAuthThrottle();
+                Log("配置变化：电脑标识 → 已更新（所有已配对的平板都需要重新输入配对码）");
+            }
+
             // 把"当前生效值"记下来，下一轮好比较
             last.Fps = now.Fps;
             last.Bitrate = now.Bitrate;
@@ -783,6 +809,15 @@ internal static class Program
             last.DiscoveryPort = now.DiscoveryPort;
             last.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
             last.DisplayMode = now.DisplayMode;
+
+            // ⚠️ 配对凭据的**回写**特别重要：`OptionsStore.Load()` 会在配对码 /
+            //    deviceId 缺失时生成新的并写回磁盘。如果这里不把生成后的值搬进
+            //    `last`，下一轮仍会认为"变了"，于是反复触发上面那段日志、
+            //    不停调用 ResetAuthThrottle()（用户输错码后每次都被"宽恕"，
+            //    退避形同虚设）。
+            last.PairingCode = now.PairingCode;
+            last.DeviceId = now.DeviceId;
+
             // ⚠️ 共享目录要**深拷贝**：last 是同一份加载出来的对象，
             //    直接赋引用的话下一轮比较永远是"相等"，配置改了也发现不了。
             last.SharedFolders = (now.SharedFolders ?? new List<string>()).ToList();

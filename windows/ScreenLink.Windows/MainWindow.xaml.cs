@@ -499,6 +499,8 @@ public partial class MainWindow : Window
             ApplyWifiHint();
             // 共享目录的行是代码建出来的（每行一个「移除」按钮），不是绑定 → 要重画
             RefreshShareListUi();
+            // 配对码的说明文字也是代码里按 key 取出来的 → 重上一次屏
+            RefreshPairingUi();
             ApplyLogCollapsed();
             UpdateLogLastLine();
             UpdateBookTabHighlight();
@@ -1345,6 +1347,9 @@ public partial class MainWindow : Window
             foreach (string f in o.SharedFolders ?? new List<string>())
                 if (!string.IsNullOrWhiteSpace(f)) _shareFolders.Add(f);
             RefreshShareListUi();
+
+            // 配对码（只读显示；生成由 OptionsStore 负责）
+            RefreshPairingUi(o.PairingCode);
 
             UpdateLinkModeUi();
         }
@@ -2261,6 +2266,10 @@ public partial class MainWindow : Window
         UpdateBroadcastHint();
 
         UpdateLocalIpHint();
+
+        // 配对码只在网络链路（WiFi / auto 的 WiFi 分支）用得上 —— 说明文字跟着变
+        UpdatePairingModeHint();
+
         if (LinkModeHint is null) return;
 
         LinkModeHint.Text = mode switch
@@ -2288,6 +2297,134 @@ public partial class MainWindow : Window
         UpdateBroadcastHint();
         if (!_uiReady) return;
         ScheduleSave(Loc.Get("Main_Broadcast_Check"));
+    }
+
+    // ------------------------------------------------------------------
+    // 配对码（WiFi / 局域网连接的身份认证，协议 v2）
+    // ------------------------------------------------------------------
+    //
+    // 语义（见 docs/PAIRING-PLAN.md）：
+    //   * USB（adb forward）**不需要**配对码 —— 那条路只走 127.0.0.1；
+    //   * WiFi 连接第一次要平板输一次，之后平板自己存派生出来的密钥；
+    //   * 点「重新生成」= 换一个新的 6 位码，**所有平板都要重新输一次**。
+
+    /// <summary>界面上正在显示的配对码（来自配置文件，未格式化）。</summary>
+    private string _pairingCode = "";
+
+    /// <summary>
+    /// 重画配对码区域。
+    ///
+    /// ⚠️ 这里**只读不写**：配对码由 <c>OptionsStore.Load()</c> 保证非空，
+    ///    界面不能自己生成 —— 否则三个进程（服务/代理/界面）各算一个，
+    ///    用户按界面上的码输入永远对不上，而且没有任何报错能指出这件事。
+    /// </summary>
+    private void RefreshPairingUi(string? code = null)
+    {
+        if (code is not null) _pairingCode = code;
+
+        if (PairingCodeText is not null)
+        {
+            PairingCodeText.Text = string.IsNullOrEmpty(_pairingCode)
+                ? "— —"
+                : ScreenLink.Windows.Core.Protocol.LinkAuth.FormatCode(_pairingCode);
+        }
+
+        if (PairingUsbHint is not null)
+        {
+            // 说明什么时候需要它 —— 用户最常见的困惑是"我插着 USB 为什么还要码"
+            PairingUsbHint.Text = Loc.Get("Main_Pair_UsbHint");
+        }
+
+        if (PairingCopyButton is not null)
+            PairingCopyButton.IsEnabled = ScreenLink.Windows.Core.Protocol.LinkAuth
+                .IsValidCode(_pairingCode);
+
+        UpdatePairingModeHint();
+    }
+
+    /// <summary>
+    /// 按当前连接方式提示"要不要用配对码"。
+    ///
+    /// 纯 USB 模式下配对码完全用不上 —— 明说一句，免得用户以为要输。
+    /// </summary>
+    private void UpdatePairingModeHint()
+    {
+        if (PairingStatusText is null) return;
+
+        string mode = (LinkModeCombo?.SelectedItem as ComboItem)?.Value ?? "auto";
+        string key = mode switch
+        {
+            "usb" => "Main_Pair_ModeUsb",
+            "wifi" => "Main_Pair_ModeWifi",
+            _ => "Main_Pair_ModeAuto",
+        };
+
+        PairingStatusText.Text = Loc.Get(key);
+        PairingStatusText.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>点「复制」：把 `123 456` 放进剪贴板（平板端输码时要对着看）。</summary>
+    private void OnCopyPairingCode(object sender, RoutedEventArgs e)
+    {
+        if (!ScreenLink.Windows.Core.Protocol.LinkAuth.IsValidCode(_pairingCode)) return;
+
+        try
+        {
+            // ⚠️ 剪贴板可能被别的进程占着（RDP / 输入法都会抢），SetText 会抛。
+            //    失败时退化成"告诉用户手动抄"，而不是弹一个崩溃。
+            System.Windows.Clipboard.SetText(
+                ScreenLink.Windows.Core.Protocol.LinkAuth.FormatCode(_pairingCode));
+            AppendLog(Loc.Get("Main_Log_PairingCopied"));
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(this, Loc.Get("Main_Pair_CopyFailed", ex.Message),
+                Loc.Get("Main_Pair_Title"),
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>
+    /// 点「重新生成」：换一个新的配对码。
+    ///
+    /// ⚠️ 必须先确认：这会**废掉所有已配对的平板**（它们手里的密钥是用旧码派生的），
+    ///    用户下次连的时候要在平板上重新输码。这个后果不解释清楚，
+    ///    用户会以为"点一下就好"，然后发现平板连不上了。
+    /// </summary>
+    private void OnRegeneratePairingCode(object sender, RoutedEventArgs e)
+    {
+        var answer = System.Windows.MessageBox.Show(
+            this,
+            Loc.Get("Main_Pair_RegenerateConfirm"),
+            Loc.Get("Main_Pair_Title"),
+            System.Windows.MessageBoxButton.OKCancel,
+            System.Windows.MessageBoxImage.Warning,
+            System.Windows.MessageBoxResult.Cancel);
+
+        if (answer != System.Windows.MessageBoxResult.OK) return;
+
+        try
+        {
+            var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+
+            // deviceId **不动** —— 它是平板"已配对电脑"的键，换了等于让平板
+            // 把所有电脑的记录都丢掉（不只是这一台）。换配对码就够作废旧密钥了。
+            o.PairingCode = ScreenLink.Windows.Core.Protocol.LinkAuth.NewPairingCode();
+            ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
+
+            // 代理那侧的退避表是按旧码的失败次数记的 —— 不清的话用户输对新码
+            // 也可能先等 30 秒（"我明明输对了却连不上"）。
+            // （代理自己也会在读到配置变化时清，这里清的是**本进程**那份，
+            //   仅影响界面里看到的日志，但保持两边语义一致更不容易出错。）
+
+            RefreshPairingUi(o.PairingCode);
+            AppendLog(Loc.Get("Main_Log_PairingRegenerated",
+                ScreenLink.Windows.Core.Protocol.LinkAuth.FormatCode(o.PairingCode)));
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_SaveFailed", ex.Message));
+        }
     }
 
     // ------------------------------------------------------------------

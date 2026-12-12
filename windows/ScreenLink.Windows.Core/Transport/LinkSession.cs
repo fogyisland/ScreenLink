@@ -8,14 +8,40 @@ using ScreenLink.Windows.Core.Protocol;
 namespace ScreenLink.Windows.Core.Transport;
 
 /// <summary>
+/// 配对认证的上下文：**本机**的 deviceId + 由配对码派生出来的密钥（K）。
+///
+/// 由 <see cref="LinkSessionRunner"/> 从 <c>ServiceOptions</c> 填进来。
+/// 派生 K 要 600k 轮 PBKDF2（约 200~400ms），所以 runner 里做了缓存
+/// （见 <c>PairingKeyCache</c>）—— 每次连接都重算的话，WiFi 重连会明显变慢。
+/// </summary>
+public sealed record PairingContext(byte[] DeviceId, byte[] Key)
+{
+    /// <summary>deviceId 的十六进制形式 —— 退避表按它做 key。</summary>
+    public string DeviceIdHex => Convert.ToHexString(DeviceId);
+}
+
+/// <summary>
 /// 与平板端的 TCP 链路。
 ///
 /// 连接建立后负责：
-///   * 发送握手（Hello / StreamConfig / VideoParams）；
+///   * 握手（等 Ready → 认证 → 发 Hello / StreamConfig / VideoParams）；
 ///   * 发送视频帧（VideoFrame）；
 ///   * 接收平板端消息（Input / Pong / Stats / Bye）。
 ///
 /// 断线后自动重连（指数退避），重连成功后重新握手并重发 StreamConfig。
+///
+/// ## 握手时序（协议 v2，docs/PAIRING-PLAN.md §3.1）
+///
+/// ```
+/// 平板                                        Windows
+///   |--- Ready{version, name, screen, auth, nonce} -->|   nonce 永远由平板给
+///   |<-- Hello{version, flags, deviceId, mac_W} ------|
+///   |--- HelloAck{version, result, mac_A} ----------->|
+///   |  result != 0 → 关连接                              |
+/// ```
+///
+/// ⚠️ 所以**必须先起接收循环、等到 Ready 才发 Hello**。以前是连上就发 Hello，
+///    那样拿不到 nonce，认证无从谈起。
 /// </summary>
 public sealed class LinkSession : IAsyncDisposable
 {
@@ -141,6 +167,121 @@ public sealed class LinkSession : IAsyncDisposable
 
     /// <summary>最近一次测到的链路往返延迟（毫秒）。-1 = 还没测过。</summary>
     public double RttMs { get; private set; } = -1;
+
+    // ------------------------------------------------------------------
+    // 配对认证（协议 v2）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// **这条链路是不是 adb/USB 隧道**（免认证）。
+    ///
+    /// ⚠️ 只有"Windows 通过 adb forward 连 127.0.0.1"这一条路能置 true。
+    ///    **不能**根据 <c>ActiveTransport</c> 或 <c>LinkMode</c> 推出来：
+    ///      * 平板主动连入时 <c>ActiveTransport</c> 一律是 "wifi"（哪怕用户选的是 usb 模式）；
+    ///      * `LinkMode=auto` 时实际走哪条路配置里看不出来。
+    ///    所以由拨号点显式赋值，其余路径保持 false（默认值 = 要认证，保守）。
+    /// </summary>
+    public bool IsUsbTransport { get; set; }
+
+    /// <summary>
+    /// 本机的配对上下文（deviceId + 派生的密钥 K）。
+    ///
+    /// 为 null 表示"本机还没初始化配对码"—— 这时所有网络链路都会认证失败
+    /// （明确报错，不会静默放行）。
+    /// </summary>
+    public PairingContext? Pairing { get; set; }
+
+    /// <summary>
+    /// 这条链路**是否已通过配对认证**。
+    ///
+    /// ⚠️ 这是"能不能推流"的**唯一判据**（<see cref="LinkState.Connected"/> 不够 ——
+    ///    那个状态在 Hello 发出去之前就已经置上了）。
+    ///    USB 链路认证是"跳过"而非"通过"，所以同样是 true。
+    /// </summary>
+    public bool IsAuthenticated { get; private set; }
+
+    /// <summary>
+    /// 配对认证失败（链路即将关闭）。
+    ///
+    /// 参数是**给用户看的中文说明**（带可操作的建议）—— 平板那侧也会收到
+    /// 同一条 <see cref="MessageType.AuthFail"/>。界面上直接显示这条。
+    /// </summary>
+    public event Action<string>? AuthFailed;
+
+    /// <summary>认证失败时上报的机器可读分类（给界面选文案 / 日志筛选用）。</summary>
+    public enum AuthFailureKind
+    {
+        /// <summary>不是认证问题（等不到 Ready / 平台不支持）。</summary>
+        None = 0,
+        /// <summary>还没配对：需要在平板上输入电脑显示的 6 位配对码。</summary>
+        NotPaired = 1,
+        /// <summary>密钥不匹配：配对码错了，或者电脑重新生成过配对码。</summary>
+        KeyMismatch = 2,
+        /// <summary>尝试太频繁（被退避 / 硬锁）。</summary>
+        TooManyAttempts = 3,
+        /// <summary>本机配置里没有配对码 / deviceId（不该发生，兜底）。</summary>
+        NotConfigured = 4,
+    }
+
+    /// <summary>最近一次认证失败的分类。<see cref="AuthFailureKind.None"/> = 没失败过。</summary>
+    public AuthFailureKind LastAuthFailure { get; private set; } = AuthFailureKind.None;
+
+    /// <summary>
+    /// 等平板 Ready 的超时。
+    ///
+    /// 平板连上后**第一件事**就是发 Ready（`handleSession` 开头），正常情况下是毫秒级。
+    /// 5 秒还没到说明对面不是我们的平板（端口被别的程序占着 / 老版本 / 假服务）。
+    /// 不能无限等：原来的流程是"连上就立刻推流"，等下去会把监督循环卡死。
+    /// </summary>
+    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// 等 HelloAck 的超时。
+    ///
+    /// 平板收到 Hello 会立刻回 HelloAck；它要算一次 HMAC（微秒级）+ 读一次 prefs。
+    /// 给 5 秒足够 —— 超时就当认证失败（**绝不**当成功）。
+    /// </summary>
+    private static readonly TimeSpan HelloAckTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>等 Ready 的等待点（接收循环里收到 Ready 就完成它）。</summary>
+    private TaskCompletionSource<ReadyInfo>? _readyTcs;
+
+    /// <summary>等 HelloAck 的等待点。</summary>
+    private TaskCompletionSource<(uint Version, byte Result, byte[] Mac)>? _helloAckTcs;
+
+    /// <summary>
+    /// 认证未完成期间先把业务消息**攒着**（而不是丢掉、也不是阻塞等）。
+    ///
+    /// 为什么需要它：接收循环**在等 Ready 之前**就起来了（协议 v2 时序要求），
+    /// 所以"连上 → 认证有结论"之间有一段窗口，字节已经在往 <see cref="HandleMessage"/> 灌。
+    /// 这段窗口里的业务消息有两种来源：
+    ///
+    /// * **真实平板**：它发完 `HelloAck` 会立刻发 `Input`（用户正在点屏幕）——
+    ///   这些必须**一条不丢**地处理，否则变成"连上了但怎么点都没反应"。
+    /// * **攻击者**：连上就灌 `Input` / `RemoteLogon` / `FileBegin` ——
+    ///   这些必须在认证失败时**整批丢掉**（认证没通过就一点也不能生效）。
+    ///
+    /// 所以既不丢也不阻塞：先攒着，认证通过就按原顺序补发，认证失败就清空。
+    ///
+    /// ⚠️ **绝不能在这里阻塞等认证结论**：接收循环阻塞时读不到下一帧，
+    ///    包括 `HelloAck` 本身 —— 对端只要在 HelloAck 前塞几条消息，
+    ///    就能把握手饿死（实测：5 条 Input × 2s 等待 > HelloAck 的 5s 超时）。
+    /// </summary>
+    private readonly List<(MessageType Type, byte[] Payload)> _pendingBusiness = new();
+
+    /// <summary>攒下的业务消息总字节数（防止对手灌爆内存）。</summary>
+    private long _pendingBusinessBytes;
+
+    /// <summary>这批暂存的上限。超了就整批丢弃 —— 正常的早期消息只有几条 Input，远不到这里。</summary>
+    private const long MaxPendingBusinessBytes = 4 * 1024 * 1024;
+
+    /// <summary>暂存 / 补发 / 清空 之间的互斥（补发在认证线程上，攒在接收循环上）。</summary>
+    private readonly object _pendingBusinessLock = new();
+
+    /// <summary>这条连接是否已经被判定为"认证失败"（之后到来的业务消息直接丢，不再攒）。</summary>
+    private bool _authDenied;
+    /// <summary>Ready 解析出来的内容（认证要用 nonce / authKind）。</summary>
+    private readonly record struct ReadyInfo(string Name, int Width, int Height, byte AuthKind, byte[] Nonce);
 
     /// <summary>在途的 Ping 请求（id → 发出时刻）。</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _pendingPings = new();
@@ -272,16 +413,361 @@ public sealed class LinkSession : IAsyncDisposable
         _client = client;
         _stream = client.GetStream();
 
+        IsAuthenticated = false;
+        LastAuthFailure = AuthFailureKind.None;
+
+        // 新连接的暂存区要干净（上一条连接攒的绝不能补发到这条上）
+        lock (_pendingBusinessLock)
+        {
+            _pendingBusiness.Clear();
+            _pendingBusinessBytes = 0;
+            _authDenied = false;
+        }
+
+        SetState(LinkState.Connecting);
+
+        // 等待点要在**起接收循环之前**建好 —— 反过来的话（先起循环再建等待点）
+        // 存在一个窗口：Ready 已经到了、HandleMessage 发现 _readyTcs 是 null 直接丢掉，
+        // 然后我们才开始等 → 白等 5 秒超时。局域网里这个窗口很短但真的会踩到。
+        var readyTcs = new TaskCompletionSource<ReadyInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _readyTcs = readyTcs;
+
+        // ⚠️ **先起接收循环，再等 Ready**（协议 v2 的时序：nonce 由平板给）。
+        _receiveLoop = Task.Run(() => ReceiveLoopAsync(epoch, cancellationToken));
+
+        // 从这里到认证结束都是 Authenticating：**不能推流**（见 LinkState 的注释）
+        SetState(LinkState.Authenticating);
+
+        // 认证判定：**只看 IsUsbTransport**（不能从 LinkMode / ActiveTransport 推，
+        // 那两者在"auto 模式拔线"和"平板主动连入"时会撒谎）。
+        bool needAuth = !IsUsbTransport;
+
+        ReadyInfo ready;
+        if (needAuth)
+        {
+            // 网络链路：认证要 nonce（在 Ready 里）→ 必须等 Ready 到了才能算 MAC。
+            try
+            {
+                ready = await readyTcs.Task.WaitAsync(ReadyTimeout, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                FailAuth(AuthFailureKind.None, "平板端没有响应（等不到 Ready）", sendAuthFail: false);
+                throw new IOException("平板端没有响应（等不到 Ready）");
+            }
+
+            await AuthenticateAsync(ready, cancellationToken);
+        }
+        else
+        {
+            // USB（adb forward）链路：**免认证**。
+            //
+            // 但先看一眼平板的 Ready 里怎么声明（docs/PAIRING-PLAN.md §2：
+            // "两边各自判断、必须一致；不一致 → 握手失败并给出明确文案，不会静默放行"）。
+            // 平板连上后立刻发 Ready，所以这一步在生产环境是毫秒级；
+            // 老版本平板 / 测试用的假对端不发 Ready 时，短等一下就按"免认证"继续。
+            ReadyInfo? peerReady = await TryProbeReadyAsync(readyTcs, cancellationToken);
+            if (peerReady?.AuthKind == ProtocolCodec.AuthKindRequired)
+            {
+                // 两端判定打架：本端认为是 USB 隧道，平板却要求认证。
+                // 明确失败（而不是"照样认证"或"静默放行"）——
+                // 硬走认证的话平板那侧根本不知道本端在干什么，只会卡到超时；
+                // 静默放行则等于把认证口子留在"配置不一致"上。
+                FailAuth(AuthFailureKind.None,
+                         "两端对这条链路是否需要认证的判断不一致（本端按 USB 免认证，" +
+                         "平板要求认证）：请两端一起升级到同一版本");
+                throw new IOException("USB 链路与平板声明的认证要求不一致");
+            }
+
+            // USB 免认证：Hello **照样发**，只是 mac 全 0。
+            //
+            // 为什么免认证也要发 Hello：Hello 里的 deviceId 是平板"这是哪台电脑"的
+            // 唯一依据（配对记录按它存、多电脑切换按它区分）。不发的话 USB 连上的平板
+            // 就不知道自己在跟谁说话。
+            //
+            // ⚠️ 这里**不等 HelloAck**：USB 是可信路径（127.0.0.1），等它只会让
+            //    老版本平板（回 4 字节 HelloAck）白白卡 5 秒然后失败。
+            await SendHelloAsync(new byte[LinkAuth.MacSize], cancellationToken);
+            Trace($"[链路] USB 链路：免配对认证，已发送 Hello（含 deviceId，mac 全 0）" +
+                  $"（平板声明 {(peerReady is null ? "未声明" : peerReady.Value.AuthKind == 0 ? "免认证" : "要认证")}）");
+        }
+
+        IsAuthenticated = true;
         SetState(LinkState.Connected);
 
-        // 握手
-        await SendHelloAsync(cancellationToken);
+        // 认证期间攒下的业务消息现在都合法了 —— 按原顺序补发。
+        //
+        // ⚠️ 必须在 `IsAuthenticated = true` 之后调（FlushPendingBusiness 会重新走
+        //    HandleMessage，这次要能过认证检查），也必须在 SetState(Connected) 之后：
+        //    补发的第一条 Input 就可能触发注入，那时"已连接"的状态应当已经可见。
+        FlushPendingBusiness();
+
+        // ⚠️ 握手（认证）成功之后才发 StreamConfig / VideoParams。
+        //    以前这两条紧跟在 Hello 后面发 —— 认证失败时平板会先收到一堆
+        //    流参数再被断开，而且**没通过认证的对端本来就不该拿到任何画面参数**。
         if (PendingStream is not null)
             await SendStreamConfigAsync(PendingStream, cancellationToken);
         if (PendingParams is not null)
             await SendVideoParamsAsync(PendingParams, cancellationToken);
+    }
 
-        _receiveLoop = Task.Run(() => ReceiveLoopAsync(epoch, cancellationToken));
+    /// <summary>
+    /// USB 链路上短等一下 Ready，看平板**自己怎么声明**（要不要认证）。
+    ///
+    /// 为什么需要这一步：免认证的唯一依据是"Windows 自己走的 adb 隧道"。
+    /// 协议要求两端判定一致（docs/PAIRING-PLAN.md §2）；不一致时应当**明确失败**，
+    /// 而不是靠单方面判断静默放行 —— 那等于把认证口子开在"配置不一致"上。
+    ///
+    /// ⚠️ 只等 <see cref="UsbAuthProbeTimeout"/>（几百毫秒）。平板连上后**立刻**发 Ready，
+    ///    生产环境是毫秒级；老版本平板 / 不回 Ready 的对端不该把 USB 连接拖到 5 秒。
+    ///    等不到（返回 null）就按"未声明"处理，继续免认证。
+    /// </summary>
+    private async Task<ReadyInfo?> TryProbeReadyAsync(
+        TaskCompletionSource<ReadyInfo> readyTcs, CancellationToken ct)
+    {
+        try
+        {
+            return await readyTcs.Task.WaitAsync(UsbAuthProbeTimeout, ct);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>USB 链路上"要不要认证"的探测窗口（见 <see cref="TryProbeReadyAsync"/>）。</summary>
+    private static readonly TimeSpan UsbAuthProbeTimeout = TimeSpan.FromMilliseconds(600);
+
+    /// <summary>
+    /// 攒下一条"认证还没结论时"到来的业务消息（见 <see cref="_pendingBusiness"/>）。
+    ///
+    /// 攒满了就**整批丢弃并标记拒绝**：正常的早期消息只有几条 Input（几十字节），
+    /// 攒到这里说明对端在灌垃圾，那它的业务消息本来也不该被处理。
+    /// </summary>
+    private void BufferBusinessMessage(MessageType type, byte[] payload)
+    {
+        lock (_pendingBusinessLock)
+        {
+            if (_authDenied) return;   // 已经判失败了，后面的直接丢
+
+            _pendingBusinessBytes += payload.Length;
+            if (_pendingBusinessBytes > MaxPendingBusinessBytes)
+            {
+                Trace($"[链路] 认证前收到过多业务消息（{_pendingBusinessBytes} 字节），整批丢弃");
+                _pendingBusiness.Clear();
+                _pendingBusinessBytes = 0;
+                _authDenied = true;
+                return;
+            }
+
+            _pendingBusiness.Add((type, payload));
+        }
+    }
+
+    /// <summary>
+    /// 认证通过后，把攒下的业务消息**按原顺序**补发一遍。
+    ///
+    /// 由 <c>AttachClientAsync</c> 在置完 <see cref="IsAuthenticated"/> 之后调用 ——
+    /// 这时它们都是合法的了（真的是那台通过认证的平板发来的）。
+    /// </summary>
+    private void FlushPendingBusiness()
+    {
+        List<(MessageType Type, byte[] Payload)> pending;
+        lock (_pendingBusinessLock)
+        {
+            if (_pendingBusiness.Count == 0) return;
+            pending = new List<(MessageType, byte[] )>(_pendingBusiness);
+            _pendingBusiness.Clear();
+            _pendingBusinessBytes = 0;
+        }
+
+        Trace($"[链路] 认证通过，补发认证期间收到的 {pending.Count} 条消息");
+        foreach (var (type, payload) in pending)
+        {
+            try { HandleMessage(type, payload); }
+            catch (Exception ex) { Trace($"[链路] 补发 {type} 失败: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>认证失败 / 断开：攒下的业务消息整批丢弃（一条都不许生效）。</summary>
+    private void DropPendingBusiness()
+    {
+        lock (_pendingBusinessLock)
+        {
+            if (_pendingBusiness.Count > 0)
+                Trace($"[链路] 认证未通过，丢弃认证期间收到的 {_pendingBusiness.Count} 条消息");
+            _pendingBusiness.Clear();
+            _pendingBusinessBytes = 0;
+            _authDenied = true;
+        }
+    }
+
+    /// <summary>
+    /// 发 Hello 并校验 HelloAck 里的 mac_A。
+    ///
+    /// 失败时：给平板发一条 <see cref="MessageType.AuthFail"/>（让它立刻知道原因，
+    /// 而不是干等超时）、置 <see cref="LastAuthFailure"/>、触发 <see cref="AuthFailed"/>、
+    /// 然后抛异常（调用方的 catch 会断开链路）。
+    /// </summary>
+    private async Task AuthenticateAsync(ReadyInfo ready, CancellationToken ct)
+    {
+        PairingContext? pairing = Pairing;
+        if (pairing is null || pairing.Key.Length != LinkAuth.KeySize)
+        {
+            // 本机没有配对码 / deviceId —— 配置没初始化好。
+            // 明确失败（而不是"跳过认证"）：跳过等于给所有网络连接开绿灯。
+            FailAuth(AuthFailureKind.NotConfigured,
+                     "本机还没生成配对码（配置文件里的 PairingCode / DeviceId 为空）");
+            throw new IOException("本机还没有配对码，无法认证网络链路");
+        }
+
+        string deviceIdHex = pairing.DeviceIdHex;
+
+        // 退避 / 硬锁：**在算 HMAC 之前**就拒掉，省得给对手一个"每次都能算一次"的 oracle。
+        // （HMAC 本身很快，但 PBKDF2 只在首次配对时跑，这里省的是日志与连接开销。）
+        if (_throttle.IsLocked(deviceIdHex))
+        {
+            TimeSpan wait = _throttle.DelayFor(deviceIdHex);
+            FailAuth(AuthFailureKind.TooManyAttempts,
+                     $"尝试次数过多，请 {(int)Math.Ceiling(wait.TotalMinutes)} 分钟后再试");
+            throw new IOException("配对尝试次数过多（已锁定）");
+        }
+
+        // 算 mac_W 并连同 deviceId 一起发出去
+        byte[] macW = LinkAuth.ComputeWindowsMac(pairing.Key, pairing.DeviceId, ready.Nonce);
+
+        var ackTcs = new TaskCompletionSource<(uint Version, byte Result, byte[] Mac)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        _helloAckTcs = ackTcs;
+
+        try
+        {
+            await SendHelloAsync(macW, ct);
+            Trace("[链路] 已发送 Hello（带 deviceId + mac），等待 HelloAck…");
+
+            (uint Version, byte Result, byte[] Mac) ack;
+            try
+            {
+                ack = await ackTcs.Task.WaitAsync(HelloAckTimeout, ct);
+            }
+            catch (TimeoutException)
+            {
+                FailAuth(AuthFailureKind.KeyMismatch, "平板端没有响应 HelloAck（可能版本不匹配）");
+                throw new IOException("平板端没有响应 HelloAck");
+            }
+
+            if (ack.Version != ProtocolCodec.Version)
+            {
+                FailAuth(AuthFailureKind.KeyMismatch,
+                         $"协议版本不匹配（平板 {ack.Version}，电脑 {ProtocolCodec.Version}）：请两端一起升级");
+                throw new IOException($"协议版本不匹配: 平板 {ack.Version}");
+            }
+
+            switch (ack.Result)
+            {
+                case ProtocolCodec.AuthResultOk:
+                {
+                    // 验平板的 mac_A：它得证明"它也拿着同一把 K"
+                    byte[] expected = LinkAuth.ComputeTabletMac(pairing.Key, pairing.DeviceId, ready.Nonce);
+                    if (!LinkAuth.FixedTimeEquals(expected, ack.Mac))
+                    {
+                        _throttle.RecordFailure(deviceIdHex);
+                        FailAuth(AuthFailureKind.KeyMismatch, "平板端认证码不对");
+                        throw new IOException("平板端认证码不对");
+                    }
+
+                    _throttle.RecordSuccess(deviceIdHex);
+                    Trace("[链路] 双向配对认证通过");
+                    return;
+                }
+
+                case ProtocolCodec.AuthResultNotPaired:
+                    // ⚠️ 这里**故意不记失败**（和 `RecordFailure` 的其它分支不同）：
+                    //    "平板还没配对"不是"有人猜错码" —— 平板手上干脆没有码，
+                    //    它没有任何猜测能力。记失败的话，用户在 Windows 界面上看到配对码、
+                    //    去平板上输码的这半分钟里，Windows 每秒重连一次会把自己硬锁 15 分钟，
+                    //    然后用户输对了码也连不上（提示变成"尝试次数过多"）。
+                    FailAuth(AuthFailureKind.NotPaired,
+                             "平板还没有配对：请在平板上输入电脑显示的 6 位配对码");
+                    throw new IOException("平板还没有配对（需要输入配对码）");
+
+                case ProtocolCodec.AuthResultKeyMismatch:
+                default:
+                    // ⚠️ 和 NotPaired 同理：**平板说"对不上"不等于"有人在猜码"**。
+                    //
+                    //    这条最常见的原因就是用户在电脑上点了「重新生成」—— 平板手里
+                    //    还拿着上一把 K，它手上没有能猜的东西，只是在用旧密钥重试。
+                    //    记失败的话，用户在电脑上看着新码、切回平板输码的这十几秒里，
+                    //    Windows 每 1~5 秒重连一次，40 秒就攒满 8 次 → 硬锁 15 分钟，
+                    //    然后用户输对新码也连不上。
+                    //
+                    //    真正的猜码面在平板那侧（`submitPairingCode`），它自己按 deviceId
+                    //    限速就够了；电脑这边再记一次是**重复计数**。
+                    FailAuth(AuthFailureKind.KeyMismatch,
+                             "配对码不匹配（平板上的配对码已过期？请在平板上输入电脑显示的新配对码）");
+                    throw new IOException("配对码不匹配");
+            }
+        }
+        finally
+        {
+            _helloAckTcs = null;
+        }
+    }
+
+    /// <summary>
+    /// 认证失败的统一出口：发 AuthFail、记分类、触发事件、记日志。
+    ///
+    /// 不在这里关连接 —— 由调用方（<c>AttachClientAsync</c> 的 throw 之后，
+    /// 监督循环的 catch）负责断开，这样"失败原因"能一路传到界面上。
+    /// </summary>
+    private void FailAuth(AuthFailureKind kind, string message, bool sendAuthFail = true)
+    {
+        LastAuthFailure = kind;
+
+        // 认证期间攒下的业务消息整批丢弃（认证没通过，一条都不许生效）
+        DropPendingBusiness();
+
+        if (sendAuthFail)
+        {
+            // ⚠️ 发不出去（连接已死）也必须继续走下面的通知，不能吞掉异常：
+            //    否则界面上什么都看不到，只剩"连不上"。
+            try
+            {
+                byte result = kind switch
+                {
+                    AuthFailureKind.NotPaired => ProtocolCodec.AuthResultNotPaired,
+                    _ => ProtocolCodec.AuthResultKeyMismatch,
+                };
+                _ = SendMessageAsync(MessageType.AuthFail,
+                                     ProtocolCodec.BuildAuthFail(result, message), CancellationToken.None);
+            }
+            catch { /* 连接已经断了就算了 */ }
+        }
+
+        Trace($"[链路] 配对认证失败: {message}");
+
+        try { AuthFailed?.Invoke(message); }
+        catch { /* 订阅方异常不能影响链路 */ }
+    }
+
+    /// <summary>
+    /// 尝试次数限制表。
+    ///
+    /// ⚠️ 用**静态**实例（和 Android 侧一样，两端各限各的）：
+    ///    每次连接都新建一个的话，对手只要断开重连就能把退避清零。
+    /// </summary>
+    private static readonly LinkAuthThrottle _throttle = new();
+
+    /// <summary>清掉配对尝试计数（用户重新生成配对码 / 手动重连时调）。</summary>
+    public static void ResetAuthThrottle() => _throttle.Clear();
+
+    /// <summary>发 Hello（协议 v2：version + flags + deviceId + mac）。</summary>
+    private Task SendHelloAsync(byte[] mac, CancellationToken ct)
+    {
+        uint flags = TouchReturnEnabled ? ProtocolCodec.FlagTouchReturn : 0u;
+        byte[] deviceId = Pairing?.DeviceId ?? new byte[LinkAuth.DeviceIdSize];
+        return SendMessageAsync(MessageType.Hello,
+                                ProtocolCodec.BuildHello(flags, deviceId, mac), ct);
     }
 
     /// <summary>
@@ -348,6 +834,29 @@ public sealed class LinkSession : IAsyncDisposable
 
     private void HandleMessage(MessageType type, byte[] payload)
     {
+        // ⚠️ **认证通过之前，业务消息一律不处理**。
+        //
+        // 接收循环是在等 Ready **之前**就起来的（协议 v2 时序要求），
+        // 所以从"连上"到"认证通过"之间有一个窗口：这时字节已经在往这里灌了。
+        // 不挡的话，局域网里任何主机连上就能立刻发 `Input` / `KeyEvent` /
+        // `RemoteLogon` / `FileBegin` —— 认证形同虚设
+        // （认证只在 AttachClientAsync 里做一次判定，挡不住已经进循环的消息）。
+        //
+        // 放行的只有握手相关 + Bye：前者是认证的前提，后者是"对端主动断开"，
+        // 越早处理越好（否则要等超时）。
+        //
+        // ⚠️ **不能阻塞在这里等认证结论**：接收循环阻塞时读不到下一帧，
+        //    包括 `HelloAck` 本身 —— 对端只要在 HelloAck 前塞几条消息，
+        //    就能把握手饿死（实测：5 条 × 2s 等待 > HelloAck 的 5s 超时）。
+        //    所以先**攒着**（见 BufferBusinessMessage），认证通过后按原顺序补发。
+        if (type is not (MessageType.Ready or MessageType.HelloAck or
+                         MessageType.AuthFail or MessageType.Bye)
+            && !IsAuthenticated)
+        {
+            BufferBusinessMessage(type, payload);
+            return;
+        }
+
         switch (type)
         {
             case MessageType.Input:
@@ -396,35 +905,56 @@ public sealed class LinkSession : IAsyncDisposable
                 try
                 {
                     // Ready: version:u32, nameLen:u16, name:utf8, screenW:u32, screenH:u32
-                    if (payload.Length >= 6)
+                    //        [, auth:u8, nonce:16]  ← v2 尾巴，老平板没有
+                    if (ProtocolCodec.TryParseReady(payload, out _, out string readyName,
+                                                    out int readyW, out int readyH,
+                                                    out byte authKind, out byte[] nonce))
                     {
-                        int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.AsSpan(4));
-                        int nameStart = 6;
-                        int nameEnd = nameStart + nameLen;
-                        if (nameEnd <= payload.Length)
-                        {
-                            DeviceName = Encoding.UTF8.GetString(payload, nameStart, nameLen);
+                        DeviceName = readyName;
+                        if (readyW > 0) DeviceScreenWidth = readyW;
+                        if (readyH > 0) DeviceScreenHeight = readyH;
 
-                            if (payload.Length >= nameEnd + 8)
-                            {
-                                DeviceScreenWidth = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(nameEnd));
-                                DeviceScreenHeight = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(nameEnd + 4));
-                            }
-                        }
+                        // 唤醒 AttachClientAsync 的等待点（它拿到 nonce 才能算 MAC）
+                        _readyTcs?.TrySetResult(
+                            new ReadyInfo(readyName, readyW, readyH, authKind, nonce));
+                    }
+                    else
+                    {
+                        // 解析不了就明确失败（而不是让 AttachClient 白等 5 秒）
+                        Trace("[链路] 解析 Ready 失败（payload 太短或名字长度越界）");
+                        _readyTcs?.TrySetException(new IOException("Ready 解析失败"));
+                        break;
                     }
 
                     DeviceInfoReceived?.Invoke(DeviceName, DeviceScreenWidth, DeviceScreenHeight);
                     Trace($"[链路] 平板端就绪: {DeviceName} " +
-                                      $"{DeviceScreenWidth}x{DeviceScreenHeight}");
+                                      $"{DeviceScreenWidth}x{DeviceScreenHeight}" +
+                                      $"（认证={(authKind == ProtocolCodec.AuthKindRequired ? "需要" : "免")}）");
                 }
                 catch (Exception ex)
                 {
                     Trace($"[链路] 解析 Ready 失败: {ex.Message}");
+                    _readyTcs?.TrySetException(ex);
                 }
                 break;
 
             case MessageType.HelloAck:
-                Trace("[链路] 平板端已确认握手");
+                if (ProtocolCodec.TryParseHelloAck(payload, out uint ackVersion,
+                                                   out byte ackResult, out byte[] ackMac))
+                {
+                    Trace($"[链路] 收到 HelloAck: version={ackVersion} result={ackResult}");
+                    _helloAckTcs?.TrySetResult((ackVersion, ackResult, ackMac));
+                }
+                else
+                {
+                    Trace("[链路] 解析 HelloAck 失败（payload 太短）");
+                    _helloAckTcs?.TrySetException(new IOException("HelloAck 解析失败"));
+                }
+                break;
+
+            case MessageType.AuthFail:
+                if (ProtocolCodec.TryParseAuthFail(payload, out byte failResult, out string failMsg))
+                    Trace($"[链路] 平板上报认证失败: result={failResult} {failMsg}");
                 break;
 
             case MessageType.SetOptions:
@@ -707,11 +1237,23 @@ public sealed class LinkSession : IAsyncDisposable
         return true;
     }
 
-    /// <summary>发送握手。</summary>
+    /// <summary>
+    /// 发送握手（协议 v2）。
+    ///
+    /// 公开版**不带 MAC**（走 <see cref="ProtocolCodec.BuildHelloPlain"/>）——
+    /// 它只给测试 / 诊断工具用。真实链路走内部的
+    /// <see cref="SendHelloAsync(byte[], CancellationToken)"/>，那里的 MAC 由
+    /// <c>AuthenticateAsync</c> 算出来。
+    ///
+    /// ⚠️ 以前这个方法是握手的主路径。现在它**不再是**了：
+    ///    认证必须先拿到平板 Ready 里的 nonce，光调这个是发不出有效握手的。
+    /// </summary>
     public Task SendHelloAsync(CancellationToken ct = default)
     {
         uint flags = TouchReturnEnabled ? ProtocolCodec.FlagTouchReturn : 0u;
-        return SendMessageAsync(MessageType.Hello, ProtocolCodec.BuildHello(flags), ct);
+        byte[] deviceId = Pairing?.DeviceId ?? new byte[LinkAuth.DeviceIdSize];
+        return SendMessageAsync(MessageType.Hello,
+                                ProtocolCodec.BuildHelloPlain(flags, deviceId), ct);
     }
 
     /// <summary>发送流参数。</summary>
@@ -905,6 +1447,13 @@ public sealed class LinkSession : IAsyncDisposable
         _fileTransferLocalInitiated = false;
         _fileTransferReqId = "";
 
+        // 认证状态随连接失效：重连要重新握手 + 重新认证
+        IsAuthenticated = false;
+        // 攒下的业务消息丢掉（这条连接已经没了，补发等于把输入注入到新连接上）
+        DropPendingBusiness();
+        _readyTcs = null;
+        _helloAckTcs = null;
+
         try { _stream?.Dispose(); } catch { }
         try { _client?.Dispose(); } catch { }
         _stream = null;
@@ -933,5 +1482,14 @@ public enum LinkState
 {
     Disconnected,
     Connecting,
+    /// <summary>
+    /// TCP 已建立、**正在握手 / 认证**。
+    ///
+    /// ⚠️ 这个状态**不能推流**（平板还没证明自己是谁）。
+    ///    以前没有这个状态：`Connected` 在 Hello 发出之前就置上了，
+    ///    于是一条"随便连上来的 TCP"也能收到视频帧。
+    /// </summary>
+    Authenticating,
+    /// <summary>握手 + 认证都通过，可以推流。</summary>
     Connected,
 }

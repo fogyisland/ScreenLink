@@ -70,8 +70,8 @@ internal sealed class TabletPeer
     /// <summary>与这台平板的链路。</summary>
     public LinkSession Link { get; }
 
-    /// <summary>是否已连接。</summary>
-    public bool Connected => Link.State == LinkState.Connected;
+    /// <summary>是否已连接（正在推流）。</summary>
+    public bool Connected => Link.State == LinkState.Connected && Link.IsAuthenticated;
 
     /// <summary>
     /// 是否正在发上一帧（1 = 是）。

@@ -18,7 +18,9 @@ internal static class AutoConnectTest
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
-        // 模拟平板端：接受连接 -> 回 HelloAck -> 保持连接
+        var pairing = TestPairing.Create();
+
+        // 模拟平板端：接受连接 → 协议 v2 握手 → 保持连接
         var listener = new TcpListener(System.Net.IPAddress.Loopback, 5097);
         listener.Start();
         Console.WriteLine("模拟平板端已监听 127.0.0.1:5097");
@@ -30,22 +32,10 @@ internal static class AutoConnectTest
                 using TcpClient c = await listener.AcceptTcpClientAsync();
                 NetworkStream s = c.GetStream();
 
-                byte[] header = new byte[5];
-                await s.ReadExactlyAsync(header);
-                int len = BitConverter.ToInt32(header, 1);
-                byte[] payload = new byte[len];
-                await s.ReadExactlyAsync(payload);
-                Console.WriteLine($"平板端收到: type=0x{header[0]:X2} len={len}");
-
-                // 回 HelloAck
-                byte[] ack = BitConverter.GetBytes(1);
-                byte[] f = new byte[5 + ack.Length];
-                f[0] = (byte)MessageType.HelloAck;
-                BitConverter.GetBytes(ack.Length).CopyTo(f, 1);
-                ack.CopyTo(f, 5);
-                await s.WriteAsync(f);
-                await s.FlushAsync();
-                Console.WriteLine("平板端已回 HelloAck");
+                byte[]? devId = await TestPeerIo.RunTabletHandshakeAsync(s, pairing.Key,
+                                                                        pairing.Context.DeviceId);
+                if (devId is null) { Console.WriteLine("平板端: 握手失败"); return; }
+                Console.WriteLine($"平板端: 握手完成，Windows deviceId={Convert.ToHexString(devId)[..8]}…");
 
                 // 保持连接一小段时间后主动断开，模拟拔线
                 await Task.Delay(1500);
@@ -62,10 +52,8 @@ internal static class AutoConnectTest
         int connectCount = 0;
         var states = new List<LinkState>();
 
-        await using var link = new LinkSession
-        {
-            TouchReturnEnabled = true,
-        };
+        await using var link = TestPairing.NewLink();
+        link.TouchReturnEnabled = true;
         link.StateChanged += s => { states.Add(s); Console.WriteLine($"  → 状态: {s}"); };
 
         bool connected = false;
