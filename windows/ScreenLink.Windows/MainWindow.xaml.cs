@@ -603,6 +603,29 @@ public partial class MainWindow : Window
         ApplyToggleTexts();
     }
 
+    /// <summary>
+    /// 主按钮能不能点。
+    ///
+    /// ⚠️ 以前这个按钮**永远点不了**：六处状态分支全都写 <c>IsEnabled = false</c>，
+    ///    全仓库从来没有一处写成 true（<c>git log -S "ToggleButton.IsEnabled = true"</c>
+    ///    一条记录都没有）。于是 <see cref="OnToggle"/> 里那三段
+    ///    「未安装→装 / 装了没跑→起 / 跑了→提示交给服务」的逻辑成了彻头彻尾的死代码，
+    ///    用户看到一个蓝色大按钮，点它什么都不会发生。
+    ///
+    /// 现在按状态决定：
+    ///   * 服务**未安装** → 可点（点它进安装流程）—— 这是用户唯一能自救的入口
+    ///   * 服务**装了但没跑** → 可点（点它启动服务）
+    ///   * 服务**正在跑（已接管）** → 不可点（界面自己推流会和 Agent 抢设备/
+    ///     抢 5000 端口，必须由服务独占），但**换成中性样式 + 说明原因**，
+    ///     别让人对着一个看起来能点的蓝按钮乱猜
+    /// </summary>
+    private void SetToggleState(bool enabled)
+    {
+        if (ToggleButton is null) return;
+        ToggleButton.IsEnabled = enabled;
+        ToggleButton.Style = (Style)FindResource(enabled ? "PrimaryButton" : "NeutralButton");
+    }
+
     private void ApplyToggleTexts()
     {
         if (ToggleButton is null) return;
@@ -787,8 +810,9 @@ public partial class MainWindow : Window
         {
             AppendLog(Loc.Get("Main_Log_ServiceMissing"));
             SetStatusPill("Main_Pill_NeedInstall", StatusKind.Busy);
-            ToggleButton.IsEnabled = false;
             SetToggleTexts("Main_Btn_InstallServiceFirst", null);
+            // 未安装时按钮**可点**：点了就走下面的安装流程（这是用户唯一能自救的入口）
+            SetToggleState(true);
 
             // ─────────────────────────────────────────────────────
             // 「以后不再询问」：用户勾过之后就别再弹确认窗口，
@@ -830,10 +854,12 @@ public partial class MainWindow : Window
             AppendLog(Loc.Get("Main_Log_ServiceRunningPanel"));
             SetStatusText("Main_Status_ServiceRunning");
             SetToggleTexts("Main_Btn_ServiceTakesOver", "Main_Tip_ServicePanel");
-            ToggleButton.IsEnabled = false;
-            // 禁用的主按钮还是蓝色的，看着像能点 —— 换成中性样式，
-            // 并且说清楚"要改设置得去服务那边"。
-            ToggleButton.Style = (Style)FindResource("NeutralButton");
+
+            // 服务正在跑 → 推流由它独占，界面**不该**再点出一个第二条推流链路
+            // （会和 Agent 抢同一个 USB 隧道 / 监听的 5000 端口）。
+            // 但必须换成中性样式：禁用的蓝色按钮看着仍然像能点（这里是唯一
+            // 真该禁用的状态，另外两种状态都可点，见 SetToggleState 的注释）。
+            SetToggleState(false);
 
             // 顶栏状态胶囊也要跟着变（不然胶囊写着"未连接"、下面写着"服务运行中"）
             SetStatusPill("Main_Pill_ServiceControl", StatusKind.Service);
@@ -848,8 +874,9 @@ public partial class MainWindow : Window
             AppendLog(Loc.Get("Main_Log_ServiceStoppedHint"));
             SetStatusText("Main_Status_ServiceNotRunning");
             SetToggleTexts("Main_Btn_StartService", "Main_Tip_StartService");
-            ToggleButton.IsEnabled = false;
-            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            // 按钮**可点**：点了就真的去启动服务（见 OnToggle）。
+            // 文案已经写成「请启动服务」，如果这里还禁用，那这句话就是纯摆设。
+            SetToggleState(true);
             SetStatusPill("Main_Pill_ServiceNotRunning", StatusKind.Busy);
         }
 
@@ -861,6 +888,9 @@ public partial class MainWindow : Window
         StartStatusPolling();
     }
 
+    /// <summary>当前打开的「安装服务」确认窗口（null = 没开）。用来防止叠出第二个。</summary>
+    private ServiceSetupWindow? _setupWindow;
+
     /// <summary>
     /// 弹出「安装服务」确认窗口，返回是否装好了。
     ///
@@ -869,8 +899,27 @@ public partial class MainWindow : Window
     /// </summary>
     private bool ShowServiceSetup()
     {
+        // ⚠️ 已经在弹一个了就别再弹第二个：
+        //    启动流程会弹一次，用户再点主按钮又会弹一次 ——
+        //    结果是两个一模一样的模态窗口叠着（实测踩到）。
+        if (_setupWindow is not null)
+        {
+            _setupWindow.Activate();
+            return false;
+        }
+
         var win = new ServiceSetupWindow { Owner = App.StartInTray ? null : this };
-        bool ok = win.ShowDialog() == true;
+        _setupWindow = win;
+        bool ok;
+        try
+        {
+            ok = win.ShowDialog() == true;
+        }
+        finally
+        {
+            _setupWindow = null;
+        }
+
         if (ok)
         {
             AppendLog(Loc.Get("Main_Log_ServiceInstalled"));
@@ -940,7 +989,7 @@ public partial class MainWindow : Window
         if (!ServiceInstaller.IsInstalled())
         {
             SetToggleTexts("Main_Btn_InstallServiceFirst", null);
-            ToggleButton.IsEnabled = false;
+            SetToggleState(true);
             SetStatusPill("Main_Pill_NeedInstall", StatusKind.Busy);
             return;
         }
@@ -948,16 +997,14 @@ public partial class MainWindow : Window
         if (running)
         {
             SetToggleTexts("Main_Btn_ServiceTakesOver", "Main_Tip_ServicePanel");
-            ToggleButton.IsEnabled = false;
-            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            SetToggleState(false);
             SetStatusText("Main_Status_ServiceRunning");
             SetStatusPill("Main_Pill_ServiceControl", StatusKind.Service);
         }
         else
         {
             SetToggleTexts("Main_Btn_StartService", "Main_Tip_StartService");
-            ToggleButton.IsEnabled = false;
-            ToggleButton.Style = (Style)FindResource("NeutralButton");
+            SetToggleState(true);
             SetStatusText("Main_Status_ServiceNotRunning");
             SetStatusPill("Main_Pill_ServiceNotRunning", StatusKind.Busy);
         }
@@ -3066,7 +3113,19 @@ public partial class MainWindow : Window
 
         if (!ServiceRunning())
         {
-            AppendLog(Loc.Get("Main_Log_ServiceInstalledNotRunning"));
+            // 「服务装了但没跑」→ 真的去启动它（文案上写的就是「请启动服务」，
+            // 那就得真的启动；以前这里只写一行日志，用户点了什么也没发生）。
+            var start = ServiceInstaller.StartService();
+            if (start.Success)
+                AppendLog(Loc.Get("Main_Log_ServiceStarted"));
+            else if (start.NeedElevation)
+                AppendLog(Loc.Get("Main_Log_ServiceNeedAdmin", start.Message));
+            else
+                AppendLog(Loc.Get("Main_Log_ServiceStartFailed", start.Message));
+
+            // 启动要几秒 —— 这里真问一次（把 10 秒缓存刷掉），
+            // 让按钮立刻反映"已经开始启动了"，剩下的交给 2 秒轮询
+            ServiceRunningFresh();
             RefreshServiceDependentUi();
             return;
         }
