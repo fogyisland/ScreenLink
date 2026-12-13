@@ -2,6 +2,7 @@ using System.Text;
 using ScreenLink.Windows.Core;
 using ScreenLink.Windows.Core.Capture;
 using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Core.Diagnostics;
 using ScreenLink.Windows.Core.Protocol;
 using ScreenLink.Windows.Core.Transport;
 
@@ -19,8 +20,7 @@ namespace ScreenLink.Agent;
 /// </summary>
 internal static class Program
 {
-    private static readonly object _logLock = new();
-    private static StreamWriter? _logWriter;
+    private static LogFileWriter? _logWriter;
 
     /// <summary>
     /// 代理会话里枚举到的显示器（由 runner.DisplaysChanged 更新）。
@@ -70,6 +70,10 @@ internal static class Program
             Log($"读取配置失败: {ex.Message}");
             return 1;
         }
+
+        // 配置损坏被恢复时留痕（详见 ServiceOptions.Load 的注释）
+        if (OptionsStore.LoadWarning.Length > 0)
+            Log(OptionsStore.LoadWarning);
 
         if (!options.Enabled)
         {
@@ -992,11 +996,7 @@ internal static class Program
     /// <summary>用资源管理器打开日志目录。</summary>
     private static void OpenLogFolder(ServiceOptions options)
     {
-        string dir = string.IsNullOrEmpty(options.LogDirectory)
-            ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "ScreenLink", "logs")
-            : options.LogDirectory;
+        string dir = LogPaths.Directory;
 
         try
         {
@@ -1119,18 +1119,12 @@ internal static class Program
     {
         try
         {
-            string dir = Path.Combine(OptionsStore.ConfigDirectory, "logs");
-            string? cfgDir = Path.GetDirectoryName(configPath);
-            if (!string.IsNullOrEmpty(cfgDir))
-            {
-                string alt = Path.Combine(cfgDir, "logs");
-                if (Directory.Exists(alt) || !Directory.Exists(dir)) dir = alt;
-            }
+            string dir = LogPaths.Resolve(configPath);
 
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, $"agent-{DateTime.Now:yyyyMMdd}.log");
-            _logWriter = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
-                                        new UTF8Encoding(false)) { AutoFlush = true };
+            // 服务 / 代理的日志都写同一个目录，所以淘汰时两个前缀一起算
+            // —— 否则各删各的，目录总量仍然是两倍。
+            _logWriter = new LogFileWriter(dir, "agent", new[] { "agent", "screenlink" });
+            _logWriter.Open(diagnostics: msg => Console.Error.WriteLine(msg));
         }
         catch (Exception ex)
         {
@@ -1141,21 +1135,15 @@ internal static class Program
     private static void Log(string message)
     {
         string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
-        lock (_logLock)
-        {
-            try { _logWriter?.WriteLine(line); } catch { }
-        }
+        _logWriter?.Write(line);
         // 代理是 WinExe（没有控制台），这里写不出去也无妨 —— 日志以文件为准。
         try { Console.WriteLine(line); } catch { }
     }
 
     private static void CloseLogging()
     {
-        lock (_logLock)
-        {
-            try { _logWriter?.Flush(); _logWriter?.Dispose(); } catch { }
-            _logWriter = null;
-        }
+        _logWriter?.Close();
+        _logWriter = null;
     }
 
     // ---------- 辅助 ----------

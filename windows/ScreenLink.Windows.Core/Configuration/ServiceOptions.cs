@@ -425,36 +425,150 @@ public static class OptionsStore
     ///
     /// 顺带保证配对凭据（<see cref="ServiceOptions.PairingCode"/> /
     /// <see cref="ServiceOptions.DeviceId"/>）存在 —— 缺了就生成并**立刻写回**。
+    ///
+    /// ⚠️ **损坏的配置文件绝不能静默地变成"全默认"**（实测踩过，代价很高）：
+    ///
+    ///   有次手工编辑配置时没截断文件（内容变短了 → 尾部残留旧字符），
+    ///   JSON 变成不合法的。下一次 <c>Load()</c> 解析失败 → 走原来的
+    ///   <c>catch { new ServiceOptions() }</c> → `EnsurePairingCredentials`
+    ///   生成新配对码 → <c>TrySave</c> 把**整份用户配置覆盖成默认值**：
+    ///   采集源、画质、共享目录、配对码、deviceId 全没了
+    ///   （配对码一变，所有平板都要重新配对）。
+    ///   而且**没有任何一条日志**说明"配置坏了、已被重置" ——
+    ///   用户看到的是"程序开始用另一个显示器 / 平板连不上了"。
+    ///
+    /// 现在的做法：
+    ///   1. 解析失败 → 先把坏文件**改名备份**（<c>screenlink.json.bad-时间戳</c>）；
+    ///   2. 尽最大努力**抢救配对凭据**（正则从原文里抓
+    ///      PairingCode / DeviceId，它们是纯 ASCII，坏掉的 JSON 里也还在）；
+    ///   3. 写一条 <see cref="LoadWarning"/>，让服务/代理/界面都能把它记进日志；
+    ///   4. 只有在**真正没有配置文件**时才用默认值（那是首次启动，正常）。
     /// </summary>
     public static ServiceOptions Load()
     {
         ServiceOptions result;
+        bool recovered = false;
+
+        // 每次 Load 重新算：上一次的警告不能泄漏到这一次（同一个进程里
+        // 服务/代理会多次 Load，测试也会连续 Load）。
+        LoadWarning = "";
 
         try
         {
             if (File.Exists(ConfigPath))
             {
                 string json = File.ReadAllText(ConfigPath);
-                result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions) ?? new ServiceOptions();
+                result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
+                         ?? throw new JsonException("反序列化得到 null");
             }
             else
             {
+                // 首次启动：没有文件是正常的，用默认值并落盘。
                 result = new ServiceOptions();
             }
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"读取配置失败，使用默认值: {ex.Message}");
-            result = new ServiceOptions();
+            // ---- 解析失败：抢救 + 备份，不静默重置 ----
+            result = RecoverFromCorruptConfig(ex);
+            recovered = true;
         }
 
         // ⚠️ 配对凭据必须**落盘**：服务、代理、界面是三个进程，
         //    各自 Load 一次。只在内存里生成的话，代理算出来的 K 和界面上显示的
         //    配对码不是同一个 —— 用户按界面上的码输入永远对不上，而且没有任何
         //    报错能指出"你们看到的不是同一个码"（这种 bug 极难排查）。
-        if (EnsurePairingCredentials(result)) TrySave(result);
+        //
+        // ⚠️ 从损坏配置恢复时**必须无条件写回**：否则目录里只剩一个 .bad 备份、
+        //    没有当前配置 —— 用户看到"设置全丢了"，而下次启动又会当成首次启动
+        //    再生成一套默认值（配对码还得再变一次）。
+        if (recovered || EnsurePairingCredentials(result)) TrySave(result);
 
         return result;
+    }
+
+    /// <summary>
+    /// 上一次 <see cref="Load"/> 是否从**损坏的配置文件**里恢复。
+    ///
+    /// 非空表示有内容被丢弃（原文已备份到 <c>screenlink.json.bad-*</c>），
+    /// 调用方（服务 / 代理 / 界面）应该把它写进日志 —— 否则用户
+    /// 只会看到"设置全变了"而找不到原因。
+    /// </summary>
+    public static string LoadWarning { get; private set; } = "";
+
+    /// <summary>
+    /// 配置文件损坏时的恢复：备份原文件 → 尽量抢救配对凭据 → 返回默认配置。
+    /// </summary>
+    private static ServiceOptions RecoverFromCorruptConfig(Exception ex)
+    {
+        var result = new ServiceOptions();
+        var notes = new System.Text.StringBuilder();
+        notes.Append("配置文件损坏，已恢复默认设置（").Append(ex.GetType().Name);
+
+        string backupPath = "";
+        string raw = "";
+
+        // ① 先读原文（用于抢救凭据），再改名备份。
+        try { raw = File.ReadAllText(ConfigPath); } catch { }
+
+        try
+        {
+            backupPath = ConfigPath + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            File.Move(ConfigPath, backupPath, overwrite: true);
+            notes.Append("；原文件已备份为 ").Append(Path.GetFileName(backupPath));
+        }
+        catch (Exception moveEx)
+        {
+            notes.Append("；备份失败（").Append(moveEx.GetType().Name).Append("）");
+        }
+
+        // ② 抢救配对凭据：它们是纯 ASCII 的固定格式，即使 JSON 结构坏了
+        //    也基本都还在原文里。救回来就不用让所有平板重新配对。
+        if (raw.Length > 0)
+        {
+            var code = FindStringField(raw, "PairingCode");
+            if (code is not null && Protocol.LinkAuth.IsValidCode(code))
+            {
+                result.PairingCode = code;
+                notes.Append("；已抢救配对码");
+            }
+
+            var devId = FindStringField(raw, "DeviceId");
+            if (devId is not null && Protocol.LinkAuth.FromHex(devId, Protocol.LinkAuth.DeviceIdSize) is not null)
+            {
+                result.DeviceId = devId;
+                notes.Append("；已抢救 deviceId");
+            }
+        }
+
+        notes.Append("）");
+        LoadWarning = notes.ToString();
+        return result;
+    }
+
+    /// <summary>
+    /// 从**可能不合法**的 JSON 原文里抓一个字符串字段的值。
+    ///
+    /// 只用于抢救 <c>PairingCode</c> / <c>DeviceId</c> 这种"格式固定、
+    /// 内容简单"的字段 —— 不试图实现一个宽容解析器（那会把坏数据读成怪值）。
+    /// </summary>
+    private static string? FindStringField(string raw, string name)
+    {
+        try
+        {
+            // 形如 "PairingCode": "123456"  /  "DeviceId" : "ABCD..."
+            var m = System.Text.RegularExpressions.Regex.Match(
+                raw,
+                "\"" + System.Text.RegularExpressions.Regex.Escape(name) + "\"\\s*:\\s*\"([^\"]*)\"",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!m.Success) return null;
+            string v = m.Groups[1].Value.Trim();
+            return v.Length > 0 ? v : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -485,14 +599,34 @@ public static class OptionsStore
         return changed;
     }
 
-    /// <summary>保存配置。</summary>
+    /// <summary>
+    /// 保存配置。
+    ///
+    /// ⚠️ **原子写**（先写 .tmp 再改名）：直接 <c>File.WriteAllText</c> 的话，
+    ///    写到一半断电 / 进程被杀 / 磁盘满，就会留下一个**半个 JSON** 的文件 ——
+    ///    下次启动解析失败，用户丢掉全部设置（见 <see cref="Load"/> 的说明）。
+    ///    改名在同一分区上是原子操作，所以要么是旧的完整文件，要么是新的完整文件。
+    ///
+    /// ⚠️ 三个进程（服务 / 代理 / 界面）会**同时**写这个文件（各自 Load → TrySave）。
+    ///    并发改名时后来的会赢，但每个版本都是完整的，不会互相踩成半截。
+    /// </summary>
     public static void TrySave(ServiceOptions options)
     {
         try
         {
             Directory.CreateDirectory(ConfigDirectory);
-            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(options, JsonOptions));
+            string json = JsonSerializer.Serialize(options, JsonOptions);
+            string tmp = ConfigPath + ".tmp";
+            File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            // File.Move(overwrite: true) 在 Windows 上是 MoveFileEx(REPLACE_EXISTING)
+            // —— 单个文件系统操作，不会出现"目标文件短暂不存在"的窗口。
+            File.Move(tmp, ConfigPath, overwrite: true);
         }
-        catch { /* 配置目录不可写时忽略 */ }
+        catch
+        {
+            /* 配置目录不可写时忽略 */
+            try { File.Delete(ConfigPath + ".tmp"); } catch { }
+        }
     }
 }

@@ -371,31 +371,11 @@ public partial class MainWindow : Window
     /// 日志目录（与服务端一致）。
     ///
     /// 直接读配置文件，不走 ServiceOptions（那边在这个工程里同名有二义）。
+    /// ⚠️ 实际解析已挪到 Core 的 <see cref="Core.Diagnostics.LogPaths"/> ——
+    ///    以前服务 / 代理 / 界面各有一份实现，「打开日志目录」按钮可能打开
+    ///    另一个地方（用户会以为日志没写）。
     /// </summary>
-    private static string LogDirectory()
-    {
-        string def = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            "ScreenLink", "logs");
-        try
-        {
-            string cfg = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "ScreenLink", "screenlink.json");
-            if (File.Exists(cfg))
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfg));
-                if (doc.RootElement.TryGetProperty("LogDirectory", out var v) &&
-                    v.ValueKind == System.Text.Json.JsonValueKind.String)
-                {
-                    string s = v.GetString() ?? "";
-                    if (s.Length > 0) return s;
-                }
-            }
-        }
-        catch { }
-        return def;
-    }
+    private static string LogDirectory() => Core.Diagnostics.LogPaths.Directory;
 
     protected override void OnSourceInitialized(EventArgs e)
     {

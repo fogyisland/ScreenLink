@@ -12,5 +12,9 @@
   "Common_Error": "错误",
   "Common_Apply": "应用",
   "Common_Copy": "复制",
-  "Common_Clear": "清空"
+  "Common_Clear": "清空",
+
+  "UI_Crash_Title": "程序出错",
+  "UI_Crash_Message": "界面遇到了一个错误，可以继续使用。\n\n{0}\n\n详细信息已写入日志目录：\n{1}",
+  "UI_Crash_TooMany": "界面连续出错 {0} 次，为安全起见将退出。\n\n详细信息已写入日志目录：\n{1}"
 }

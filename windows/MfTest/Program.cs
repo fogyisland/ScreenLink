@@ -409,6 +409,24 @@ internal static class Program
             return EncoderLoopTest.Run(loops, w, h, pref);
         }
 
+        // 日志保留策略（按天 + 按量淘汰）
+        if (args.Length > 0 && args[0] == "logret")
+        {
+            return LogRetentionTest.Run();
+        }
+
+        // 日志目录体检（只读，不删文件）
+        if (args.Length > 0 && args[0] == "logcheck")
+        {
+            return LogDirReport.Run(args.Length > 1 ? args[1] : null);
+        }
+
+        // 配置损坏恢复（备份 + 抢救配对凭据 + 不让用户静默丢设置）
+        if (args.Length > 0 && args[0] == "cfgcorrupt")
+        {
+            return ConfigCorruptTest.Run();
+        }
+
         Console.WriteLine("=== 可用 H.264 编码器 ===");
         var names = H264Encoder.EnumerateEncoderNames();
         if (names.Count == 0) Console.WriteLine("  (枚举失败或没有编码器)");

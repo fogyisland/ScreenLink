@@ -12,5 +12,9 @@
   "Common_Error": "Error",
   "Common_Apply": "Apply",
   "Common_Copy": "Copy",
-  "Common_Clear": "Clear"
+  "Common_Clear": "Clear",
+
+  "UI_Crash_Title": "Unexpected error",
+  "UI_Crash_Message": "The interface hit an error. You can keep using it.\n\n{0}\n\nDetails were written to the log directory:\n{1}",
+  "UI_Crash_TooMany": "The interface failed {0} times in a row and will exit to stay safe.\n\nDetails were written to the log directory:\n{1}"
 }

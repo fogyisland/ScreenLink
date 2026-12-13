@@ -48,6 +48,11 @@ public partial class App : System.Windows.Application
         // （StartupUri 是在 OnStartup 返回后才建 MainWindow 的，所以放这里正好）
         Loc.Initialize();
 
+        // ---- 全局异常兜底：**必须最先挂上** ----
+        // 以前整个界面没有任何 handler，任何一处异常都是"窗口直接消失、
+        // 进程静默退出、日志一条都没有"。详见 CrashHandler 的说明。
+        CrashHandler.Install(this);
+
         foreach (string arg in e.Args)
         {
             if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))

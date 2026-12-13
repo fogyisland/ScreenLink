@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using ScreenLink.Windows.Core;
 using ScreenLink.Windows.Core.Capture;
 using ScreenLink.Windows.Core.Configuration;
+using ScreenLink.Windows.Core.Diagnostics;
 using ScreenLink.Windows.Core.Protocol;
 using ScreenLink.Windows.Core.Transport;
 
@@ -41,8 +42,7 @@ public sealed class ScreenLinkWorker : BackgroundService
 
     /// <summary>演示窗口的 HWND（目标程序自己知道自己的句柄，最可靠）。</summary>
     private IntPtr _demoHwnd = IntPtr.Zero;
-    private FileStream? _logFile;
-    private StreamWriter? _logWriter;
+    private LogFileWriter? _fileLog;
 
     public ScreenLinkWorker(ServiceOptions options, ILogger<ScreenLinkWorker> logger)
     {
@@ -137,6 +137,11 @@ public sealed class ScreenLinkWorker : BackgroundService
 
         WriteLog($"ScreenLink 服务启动 (Session {Environment.ProcessId})");
         WriteLog($"配置文件: {OptionsStore.ConfigPath}");
+
+        // ⚠️ 配置损坏被恢复时必须留痕：否则用户只会看到"设置全变了"，
+        //    而日志里一条说明都没有（详见 ServiceOptions.Load 的注释）。
+        if (OptionsStore.LoadWarning.Length > 0)
+            WriteLog(OptionsStore.LoadWarning);
 
         // 开启"软件生成 SAS"策略 ——
         // 没有它，SendSAS(FALSE) 返回成功但**没有任何效果**
@@ -541,13 +546,24 @@ public sealed class ScreenLinkWorker : BackgroundService
         try
         {
             string dir = string.IsNullOrWhiteSpace(_options.LogDirectory)
-                ? Path.Combine(OptionsStore.ConfigDirectory, "logs")
+                ? LogPaths.Directory
                 : _options.LogDirectory;
 
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, $"screenlink-{DateTime.Now:yyyyMMdd}.log");
-            _logFile = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            _logWriter = new StreamWriter(_logFile, new UTF8Encoding(false)) { AutoFlush = true };
+            if (_fileLog is null)
+            {
+                // 服务 / 代理的日志都在同一个目录，淘汰时两个前缀一起算。
+                _fileLog = new LogFileWriter(dir, "screenlink", new[] { "agent", "screenlink" });
+            }
+            else if (!string.Equals(_fileLog.CurrentPath is null ? null : Path.GetDirectoryName(_fileLog.CurrentPath), dir,
+                                     StringComparison.OrdinalIgnoreCase))
+            {
+                // 用户改了「日志目录」→ 换地方重开（幂等，不会丢句柄）。
+                _fileLog.Open(force: true, diagnostics: msg => _logger.LogWarning("{Message}", msg));
+            }
+
+            // ⚠️ 幂等：ExecuteAsync 和 RunAsync 都会调这里，以前第二次会把第一次的
+            //    FileStream 直接覆盖掉（没 Dispose）→ 每启动一次丢一个句柄。
+            _fileLog.Open(diagnostics: msg => _logger.LogWarning("{Message}", msg));
         }
         catch (Exception ex)
         {
@@ -559,21 +575,13 @@ public sealed class ScreenLinkWorker : BackgroundService
     {
         string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}";
         _logger.LogInformation("{Message}", message);
-        // 多线程（服务主循环 + 演示窗口线程）会并发写，加锁避免丢行/串行
-        lock (_logLock)
-        {
-            try { _logWriter?.WriteLine(line); } catch { }
-        }
+        // 多线程（服务主循环 + 演示窗口线程）会并发写；LogFileWriter 内部有锁。
+        _fileLog?.Write(line);
     }
-
-    /// <summary>日志写入锁。</summary>
-    private readonly object _logLock = new();
 
     private void CloseFileLog()
     {
-        try { _logWriter?.Flush(); _logWriter?.Dispose(); } catch { }
-        try { _logFile?.Dispose(); } catch { }
-        _logWriter = null;
-        _logFile = null;
+        _fileLog?.Close();
+        _fileLog = null;
     }
 }
