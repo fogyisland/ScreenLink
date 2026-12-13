@@ -62,6 +62,13 @@ namespace ScreenLink.Windows.Core.Interop
         public const int MFT_MESSAGE_NOTIFY_BEGIN_STREAMING = 0x10000000;
         public const int MFT_MESSAGE_NOTIFY_END_STREAMING   = 0x10000001;
         public const int MFT_MESSAGE_NOTIFY_END_OF_STREAM  = 0x10000002;
+        public const int MFT_MESSAGE_NOTIFY_START_OF_STREAM = 0x10000003;
+        /// <summary>
+        /// 让 MFT 停机（释放内部工作线程 / 设备 / 缓冲）。
+        /// ⚠️ 异步 MFT（硬件编码器都是）**必须**发这一条，只 Release 接口指针
+        ///    不会回收它们起的线程和设备 —— 实测每漏一个就是 +36 线程 / +几百句柄。
+        /// </summary>
+        public const int MFT_MESSAGE_SHUTDOWN              = 0x10000004;
         public const int MFT_MESSAGE_NOTIFY_EVENT         = 0x10000006;
 
         // MFT 事件类型（IMFMediaEvent::GetType 的返回值）

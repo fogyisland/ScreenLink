@@ -385,6 +385,30 @@ internal static class Program
             return MemTest.Run(frames, w, h);
         }
 
+        // 把"创建编码器"和"编码帧"分开量（定位 H264Encoder 漏在哪一步）
+        if (args.Length > 0 && args[0] == "encsplit")
+        {
+            return EncoderSplitTest.Run();
+        }
+
+        // 硬件编码器探测路径的泄漏点（enum / act / shut 三段隔离）
+        if (args.Length > 0 && args[0] == "encprobe")
+        {
+            string mode = args.Length > 1 ? args[1] : "act";
+            int loops = args.Length > 2 ? int.Parse(args[2]) : 5;
+            return EncoderLeakProbe.Run(mode, loops);
+        }
+
+        // 编码器重建泄漏（Agent 每重连一轮 +375 句柄的那条嫌疑链）
+        if (args.Length > 0 && args[0] == "encloop")
+        {
+            int loops = args.Length > 1 ? int.Parse(args[1]) : 30;
+            int w = args.Length > 2 ? int.Parse(args[2]) : 1920;
+            int h = args.Length > 3 ? int.Parse(args[3]) : 1072;
+            string pref = args.Length > 4 ? args[4] : "sw";
+            return EncoderLoopTest.Run(loops, w, h, pref);
+        }
+
         Console.WriteLine("=== 可用 H.264 编码器 ===");
         var names = H264Encoder.EnumerateEncoderNames();
         if (names.Count == 0) Console.WriteLine("  (枚举失败或没有编码器)");

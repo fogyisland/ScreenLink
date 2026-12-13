@@ -229,10 +229,19 @@ public sealed class H264Encoder : IDisposable
         foreach (var flags in new[] { MF.MFT_ENUM_FLAG_HARDWARE, 0 })
         {
             if (!TryEnumActivate(MF.MFT_CATEGORY_VIDEO_ENCODER, flags, out var activates)) continue;
-            foreach (var activate in activates)
+            try
             {
-                var name = ReadFriendlyName(activate);
-                if (!string.IsNullOrEmpty(name)) names.Add(name);
+                foreach (var activate in activates)
+                {
+                    var name = ReadFriendlyName(activate);
+                    if (!string.IsNullOrEmpty(name)) names.Add(name);
+                }
+            }
+            finally
+            {
+                // ⚠️ 枚举出来的 IMFActivate 每一位都带一份 AddRef 的引用计数，
+                //    不还回去就算泄漏（硬件 MFT 的激活器还挂着驱动侧的资源）。
+                ReleaseActivates(activates);
             }
         }
         return names.Distinct().ToList();
@@ -288,21 +297,30 @@ public sealed class H264Encoder : IDisposable
         {
             if (!TryEnumActivate(MF.MFT_CATEGORY_VIDEO_ENCODER, flags, out var activates)) continue;
 
-            foreach (var activate in activates)
+            try
             {
-                if (TryCreateTransform(activate, out var transform, out var name))
+                foreach (var activate in activates)
                 {
-                    _transform = transform;
-                    EncoderName = name;
-                    IsHardware = flags != 0;
-                    if (ConfigureTypes())
+                    if (TryCreateTransform(activate, out var transform, out var name))
                     {
-                        ApplyTuning();
-                        return true;
+                        _transform = transform;
+                        EncoderName = name;
+                        IsHardware = flags != 0;
+                        if (ConfigureTypes())
+                        {
+                            ApplyTuning();
+                            return true;
+                        }
+                        ReleaseComObject(_transform);
+                        _transform = null;
                     }
-                    ReleaseComObject(_transform);
-                    _transform = null;
                 }
+            }
+            finally
+            {
+                // ⚠️ 枚举出来的 IMFActivate 必须还回去 —— 尤其硬件那一轮
+                //    （Intel QSV 的激活器背后是驱动侧的资源）。
+                ReleaseActivates(activates);
             }
         }
 
@@ -317,21 +335,46 @@ public sealed class H264Encoder : IDisposable
                              out var activates))
             return false;
 
-        foreach (var activate in activates)
+        try
         {
-            if (!TryCreateTransform(activate, out var transform, out var name)) continue;
-            _transform = transform;
-            EncoderName = name;
-            IsHardware = true;
-            if (ConfigureTypes())
+            foreach (var activate in activates)
             {
-                ApplyTuning();
-                return true;
+                if (!TryCreateTransform(activate, out var transform, out var name)) continue;
+                _transform = transform;
+                EncoderName = name;
+                IsHardware = true;
+                if (ConfigureTypes())
+                {
+                    ApplyTuning();
+                    return true;
+                }
+                ReleaseComObject(_transform);
+                _transform = null;
             }
-            ReleaseComObject(_transform);
-            _transform = null;
+        }
+        finally
+        {
+            ReleaseActivates(activates);
         }
         return false;
+    }
+
+    /// <summary>
+    /// 释放 <see cref="TryEnumActivate"/> 枚举出来的激活器列表。
+    ///
+    /// ⚠️ 这是 Agent 每轮重连 +631 句柄 / +36 线程的主因之一：
+    ///    走 HardwareFirst 时每轮都要枚举一遍硬件 MFT（Intel QSV 那一组），
+    ///    枚举出来的 IMFActivate 从不释放 → 每轮留一整套。
+    /// </summary>
+    private static void ReleaseActivates(List<IMFActivate> activates)
+    {
+        foreach (var activate in activates)
+        {
+            if (activate is null) continue;
+            if (!Marshal.IsComObject(activate)) continue;
+            try { Marshal.FinalReleaseComObject(activate); } catch { }
+        }
+        activates.Clear();
     }
 
     /// <summary>
@@ -501,7 +544,7 @@ public sealed class H264Encoder : IDisposable
             //    代理日志里是「编码器就绪:  1920x1072@30」（名字处空白），
             //    主界面的「编码器」一栏则一直显示「—」。
             var friendlyNameGuid = new Guid("314ffbae-5b41-4c95-9c19-4e7d586face3");
-            return ReadStringAttribute(AsAttributes(activate), friendlyNameGuid);
+            return WithAttributes(activate, attrs => ReadStringAttribute(attrs, friendlyNameGuid));
         }
         catch
         {
@@ -509,11 +552,25 @@ public sealed class H264Encoder : IDisposable
         }
     }
 
-    /// <summary>把 IMFActivate 视图为 IMFAttributes（COM 接口转换走 QueryInterface）。</summary>
-    private static IMFAttributes AsAttributes(IMFActivate activate)
+    /// <summary>
+    /// 把 IMFActivate 视图为 IMFAttributes（走 QueryInterface），用完**必须**释放。
+    ///
+    /// ⚠️ 以前这里是 `AsAttributes()`，`GetIUnknownForObject` 出来的指针**从不 Release** ——
+    ///    每读一个激活器的友好名就漏一份 IUnknown 引用（每次枚举 × 每个硬件 MFT）。
+    /// </summary>
+    private static T WithAttributes<T>(IMFActivate activate, Func<IMFAttributes, T> body)
     {
-        IntPtr unk = Marshal.GetIUnknownForObject(activate);
-        return (IMFAttributes)Marshal.GetTypedObjectForIUnknown(unk, typeof(IMFAttributes));
+        IntPtr unk = IntPtr.Zero;
+        try
+        {
+            unk = Marshal.GetIUnknownForObject(activate);
+            var attrs = (IMFAttributes)Marshal.GetTypedObjectForIUnknown(unk, typeof(IMFAttributes));
+            return body(attrs);
+        }
+        finally
+        {
+            if (unk != IntPtr.Zero) Marshal.Release(unk);
+        }
     }
 
     private static string? ReadStringAttribute(IMFAttributes attrs, Guid key)
@@ -572,11 +629,20 @@ public sealed class H264Encoder : IDisposable
         {
             int h = _transform!.GetOutputAvailableType(0, i, out IntPtr pType);
             if (h != 0 || pType == IntPtr.Zero) return null;
-            var cand = Marshal.GetObjectForIUnknown(pType) as IMFMediaType;
-            if (cand is null) continue;
-            if (cand.GetGUID(MF.MF_MT_SUBTYPE, out Guid sub) != 0) continue;
-            if (sub != wantOutput) continue;
-            return cand;
+            try
+            {
+                var cand = Marshal.GetObjectForIUnknown(pType) as IMFMediaType;
+                if (cand is null) continue;
+                if (cand.GetGUID(MF.MF_MT_SUBTYPE, out Guid sub) != 0) continue;
+                if (sub != wantOutput) continue;
+                return cand;
+            }
+            finally
+            {
+                // ⚠️ GetObjectForIUnknown 会 AddRef；原始那份必须还回去，
+                //    否则每次枚举输出类型都漏一份引用（编码器重建时累积）。
+                Marshal.Release(pType);
+            }
         }
     }
 
@@ -621,7 +687,9 @@ public sealed class H264Encoder : IDisposable
         if (outType is null)
         {
             IntPtr pInFirst = Marshal.GetComInterfaceForObject(inType, typeof(IMFMediaType));
-            int rInFirst = _transform!.SetInputType(0, pInFirst, 0);
+            int rInFirst;
+            try { rInFirst = _transform!.SetInputType(0, pInFirst, 0); }
+            finally { ReleaseComPointer(pInFirst); }
             if (rInFirst != 0)
             {
                 Log($"[MF] 未能枚举到 {wantOutput} 输出类型（先设输入类型也失败 0x{rInFirst:X8}）");
@@ -670,13 +738,23 @@ public sealed class H264Encoder : IDisposable
             IntPtr pIn = Marshal.GetComInterfaceForObject(inType, typeof(IMFMediaType));
             IntPtr pOut = Marshal.GetComInterfaceForObject(outType, typeof(IMFMediaType));
 
-            int r1 = _transform!.SetOutputType(0, pOut, 0);
-            int r2 = _transform.SetInputType(0, pIn, 0);
-
-            // 注意：这里不要 Release(pIn)/Release(pOut)。
-            // GetComInterfaceForObject 会 AddRef，但 MFT 在 SetInputType 之后
-            // 仍会持有对输入类型的引用；提前 Release 会让 MFT 看到已失效的类型，
-            // 表现为后续 ProcessInput 返回 MF_E_TRANSFORM_NOTACCEPTING。
+            int r1, r2;
+            try
+            {
+                r1 = _transform!.SetOutputType(0, pOut, 0);
+                r2 = _transform.SetInputType(0, pIn, 0);
+            }
+            finally
+            {
+                // ⚠️ 这里**必须** Release：GetComInterfaceForObject 每次调用都会 AddRef。
+                //
+                // 以前的注释写"不要 Release，MFT 之后还要用" —— 那是**错的**：
+                // SetInputType/SetOutputType 内部已经自己 AddRef 保存了它需要的那一份，
+                // 调用方的这份必须还回去。不还的话每个编码器实例都多留两份引用，
+                // 表现出来就是 env 里 H264Encoder 反复重建时内存只涨不落。
+                ReleaseComPointer(pIn);
+                ReleaseComPointer(pOut);
+            }
 
             if (r1 == 0 && r2 == 0) break;
 
@@ -915,7 +993,14 @@ public sealed class H264Encoder : IDisposable
             int hr1 = MFPlatform.MFCreateMemoryBuffer(_outputBufferSize, out var ob);
             if (hr1 != 0) return null;
             _outputBuffer = ob;
-            _outputSample.AddBuffer(GetComPointer(ob, typeof(IMFMediaBuffer)));
+
+            // ⚠️ AddBuffer 内部会自己 AddRef，所以这里必须**还回** GetComPointer 那份。
+            //    不还的话，这个 32MB 输出缓冲的引用计数永远多 1，
+            //    Dispose 里 FinalReleaseComObject(_outputBuffer) 放不掉它 ——
+            //    每个编过帧的编码器实例漏 32MB（实测 encsplit：10 个实例 +335MB）。
+            IntPtr pOb = GetComPointer(ob, typeof(IMFMediaBuffer));
+            try { _outputSample.AddBuffer(pOb); }
+            finally { ReleaseComPointer(pOb); }
         }
 
         // 每次取输出前把缓冲长度清零，否则 MF 会认为还有未取走的数据
@@ -1095,6 +1180,20 @@ public sealed class H264Encoder : IDisposable
     /// <summary>释放 COM 资源（可重复调用，用于重建编码器）。</summary>
     private void ReleaseResources()
     {
+        // ⚠️ 释放前先给 MFT 发 SHUTDOWN。
+        //
+        // 硬件 MFT（Intel QSV / NVENC / AMF）是**异步**的：它们内部起工作线程 +
+        // D3D 设备，只有收到 MFT_MESSAGE_SHUTDOWN 才会真正停掉那些线程。
+        // 只 Release 接口指针的话，MFT 对象被销毁了，但它创建的线程/设备
+        // 会留在驱动侧（实测每个实例 +36 个线程 / +几百个句柄，且永不回收）。
+        //
+        // 这也是 Agent「每重连一轮 +36 线程」的直接原因：
+        // 每轮都要重建编码器，每次重建都丢掉一条没 shutdown 的硬件 MFT。
+        if (_transform is not null)
+        {
+            try { _transform.ProcessMessage(MF.MFT_MESSAGE_SHUTDOWN, 0); } catch { }
+        }
+
         if (_outputSamplePtr != IntPtr.Zero)
         {
             ReleaseComPointer(_outputSamplePtr);
@@ -1106,5 +1205,4 @@ public sealed class H264Encoder : IDisposable
         ReleaseComObject(_outputType); _outputType = null;
         ReleaseComObject(_transform); _transform = null;
         _pending.Clear();
-    }
-}
+    }}
