@@ -28,6 +28,15 @@
   "Main_Status_Connected": "Connected",
   "Main_Status_Connecting": "Connecting…",
   "Main_Status_WaitingDevice": "Waiting for device…",
+  "Main_Status_LinkLost": "Link lost",
+  "Main_DisconnectWarn_Body": "{0}\nReconnecting automatically (reopen ScreenLink on the tablet).",
+
+  "Main_Disconnect_PeerBye": "the tablet stopped casting",
+  "Main_Disconnect_PeerClosed": "the tablet dropped the connection (app closed or network lost)",
+  "Main_Disconnect_Network": "network lost (Wi-Fi disconnected or unreachable)",
+  "Main_Disconnect_Protocol": "protocol error (the two versions may not match)",
+  "Main_Disconnect_Local": "disconnected by this PC",
+  "Main_Disconnect_Generic": "link interrupted ({0})",
   "Main_Status_ServiceRunning": "Service running",
   "Main_Status_ServiceNotRunning": "Service not running",
   "Main_On": "On",
@@ -292,5 +301,7 @@
 
   "Main_Tray_ServiceRunning": "Service running (the agent streams)",
   "Main_Tray_NotStarted": "Not started",
+  "Main_Tray_LinkLost": "Link lost, reconnecting…",
+  "Main_Tray_LinkLostReason": "Link lost: {0}",
   "Main_Device_Serial": "Serial {0}"
 }

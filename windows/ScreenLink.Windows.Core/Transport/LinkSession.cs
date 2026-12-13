@@ -80,8 +80,18 @@ public sealed class LinkSession : IAsyncDisposable
     /// <summary>平板端更新了触摸回传开关。</summary>
     public event Action<bool>? OptionsChanged;
 
-    /// <summary>链路断开（会触发自动重连）。</summary>
-    public event Action<string>? Disconnected;
+    /// <summary>
+    /// 链路断开（会触发自动重连）。
+    ///
+    /// 参数 = 断开类别 + 细节（原始异常消息 / 平板端给的原因）。
+    ///
+    /// ⚠️ **为什么要分类**：以前只传一个字符串，而它直接是 .NET 的异常消息 ——
+    ///    界面把它原样上屏就成了
+    ///    「Unable to read data from the transport connection: 远程主机强迫关闭了一个现有的连接。」，
+    ///    中文/英文混杂、用户完全看不懂。分类之后界面能按语言显示
+    ///    「网络中断（Wi-Fi 断开 / 平板离开局域网）」，细节只在需要时附在后面。
+    /// </summary>
+    public event Action<DisconnectKind, string>? Disconnected;
 
     /// <summary>平板端信息就绪（设备名 + 原生屏幕分辨率）。</summary>
     public event Action<string, int, int>? DeviceInfoReceived;
@@ -977,8 +987,34 @@ public sealed class LinkSession : IAsyncDisposable
             // 连接断开（拔线 / 平板端退出 / 网络异常）：
             // 必须把状态置为 Disconnected，否则界面会一直显示"已连接"。
             SetState(LinkState.Disconnected);
-            Disconnected?.Invoke(ex.Message);
+            Disconnected?.Invoke(ClassifyException(ex), ex.Message);
         }
+    }
+
+    /// <summary>
+    /// 把接收循环抛的异常归类成 <see cref="DisconnectKind"/>。
+    ///
+    /// ⚠️ 这里的判断**只看异常本身**，不猜网络环境：
+    ///    "远程主机强迫关闭了一个现有的连接" 既可能是平板退出，也可能是 Wi-Fi 掉了，
+    ///    也可能只是 App 重启 —— 没法分辨，那就统一归成"对端断开"，
+    ///    文案写清"平板关闭了 ScreenLink，或网络中断"，这两种都是真的。
+    /// </summary>
+    private static DisconnectKind ClassifyException(Exception ex)
+    {
+        // 协议层自己抛的这些是我们**已经知道原因**的（帧长度非法 / 负载读到一半）
+        if (ex is IOException)
+        {
+            string m = ex.Message ?? "";
+            if (m.StartsWith("帧长度非法", StringComparison.Ordinal)) return DisconnectKind.ProtocolError;
+            if (m.StartsWith("负载读取中断", StringComparison.Ordinal)) return DisconnectKind.PeerClosed;
+            if (m.StartsWith("流已在读取", StringComparison.Ordinal)) return DisconnectKind.ProtocolError;
+            return DisconnectKind.PeerClosed;
+        }
+
+        if (ex is System.IO.EndOfStreamException) return DisconnectKind.PeerClosed;
+        if (ex is System.Net.Sockets.SocketException) return DisconnectKind.NetworkError;
+        if (ex is ObjectDisposedException) return DisconnectKind.LocalShutdown;
+        return DisconnectKind.Unknown;
     }
 
     private void HandleMessage(MessageType type, byte[] payload)
@@ -1121,7 +1157,7 @@ public sealed class LinkSession : IAsyncDisposable
                 break;
 
             case MessageType.Bye:
-                Disconnected?.Invoke("平板端主动断开");
+                Disconnected?.Invoke(DisconnectKind.PeerBye, "");
                 break;
 
             case MessageType.SelectSession:
@@ -1714,6 +1750,34 @@ public sealed class LinkSession : IAsyncDisposable
         _cts.Dispose();
         _writeLock.Dispose();
     }
+}
+
+/// <summary>
+/// 链路断开的类别（界面据此选本地化文案）。
+///
+/// ⚠️ 不要把这些变成"给人看的字符串"再传出来 —— Core 没有多语言，
+///    传出去的中文会在英文界面下露出来（和 `CaptureTarget.VirtualScreen().Title`
+///    是同一类问题）。Core 只给**类别**，界面自己翻译。
+/// </summary>
+public enum DisconnectKind
+{
+    /// <summary>没分类（理论上不该出现）。</summary>
+    Unknown = 0,
+
+    /// <summary>对端主动 Bye（平板上点了退出 / 切后台）。</summary>
+    PeerBye,
+
+    /// <summary>对端关掉了连接（App 被系统杀 / 平板上点退出 / Wi-Fi 掉了）。</summary>
+    PeerClosed,
+
+    /// <summary>本机的 socket 层报错（网络不可达 / 连接被重置）。</summary>
+    NetworkError,
+
+    /// <summary>协议数据非法（帧长度离谱）—— 通常是对端版本不匹配或字节流串了。</summary>
+    ProtocolError,
+
+    /// <summary>本机主动关的连接（服务停止 / 窗口关闭），不是故障。</summary>
+    LocalShutdown,
 }
 
 /// <summary>链路状态。</summary>

@@ -196,7 +196,6 @@ public static class SessionCatalog
 
         /// <summary>
         /// 当前实际用的链路："usb" / "wifi" / ""（没连）。
-        ///
         /// 用户最容易困惑的是"我拔了线怎么画面还在"——
         /// 显示出来就清楚了（说明自动切到 WiFi 了）。
         /// </summary>
@@ -211,6 +210,25 @@ public static class SessionCatalog
         ///    明确告诉用户"还没连上平板"，而不是让请求默默排队。
         /// </summary>
         public bool LinkConnected { get; set; }
+
+        /// <summary>
+        /// 最近一次链路断开的**类别**（"PeerBye" / "PeerClosed" / "NetworkError" /
+        /// "ProtocolError" / "LocalShutdown" / "Unknown"）。
+        ///
+        /// ⚠️ 存成**枚举名**而不是数字：健康文件是给人看的（排查时直接打开读），
+        ///    数字还得回去翻代码。界面认不出来就退回 <see cref="DisconnectReason"/>。
+        /// </summary>
+        public string DisconnectKind { get; set; } = "";
+
+        /// <summary>
+        /// 最近一次链路**断开的原因**（底层异常消息，诊断用）。
+        ///
+        /// ⚠️ 这是给排查用的原文，**不该直接上屏** —— .NET 的
+        ///    「Unable to read data from the transport connection: 远程主机强迫关闭了一个现有的连接。」
+        ///    在英文界面下会露出中文、在中文界面下会露出英文。界面按
+        ///    <see cref="DisconnectKind"/> 取本地化文案，原文只放日志。
+        /// </summary>
+        public string DisconnectReason { get; set; } = "";
 
         /// <summary>
         /// 控制台会话（物理屏）当前的显示模式，如 "1920x1080@60Hz"。
@@ -293,6 +311,8 @@ public static class SessionCatalog
                                     bool encoderHardware = false,
                                     bool injectionTried = false, bool injectionWorks = false,
                                     bool linkConnected = false,
+                                    string disconnectKind = "",
+                                    string disconnectReason = "",
                                     List<Transport.PeerInfo>? peers = null,
                                     bool broadcastMode = false,
                                     string receiveDirectory = "",
@@ -319,6 +339,8 @@ public static class SessionCatalog
                 InjectionWorks = injectionWorks,
                 Transport = transport ?? "",
                 LinkConnected = linkConnected,
+                DisconnectKind = disconnectKind ?? "",
+                DisconnectReason = disconnectReason ?? "",
                 DisplayMode = displayMode ?? "",
                 DisplayModes = displayModes ?? new List<string>(),
                 EncoderHardware = encoderHardware,

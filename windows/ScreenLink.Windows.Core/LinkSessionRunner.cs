@@ -523,6 +523,26 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     public bool IsLinkConnected => _link.State == LinkState.Connected && _link.IsAuthenticated;
 
+    /// <summary>
+    /// 最近一次链路断开的**类别**（界面据此选本地化文案）。
+    ///
+    /// 为什么要有类别：<see cref="LastDisconnectReason"/> 是底层异常消息
+    /// （`.NET` 的「Unable to read data from the transport connection: 远程主机强迫关闭了一个现有的连接。」），
+    /// 直接上屏用户看不懂、中英文混杂。界面按类别取文案，细节只在需要时附在后面。
+    /// </summary>
+    public DisconnectKind LastDisconnectKind { get; private set; } = DisconnectKind.Unknown;
+
+    /// <summary>
+    /// 最近一次链路断开的原因（底层异常消息 / 对端给的原因）。
+    ///
+    /// ⚠️ 这是**诊断信息**，只该进日志，不该直接上屏（见 <see cref="LastDisconnectKind"/>）。
+    /// 空串 = 这一轮还没断过（或已经重新连上、原因已清）。
+    /// </summary>
+    public string LastDisconnectReason { get; private set; } = "";
+
+    /// <summary>最近一次断开的时间（UTC）；<see cref="DateTime.MinValue"/> = 没断过。</summary>
+    public DateTime LastDisconnectAt { get; private set; } = DateTime.MinValue;
+
     /// <summary>主链路最近一次配对认证失败的分类（None = 没失败过）。</summary>
     public LinkSession.AuthFailureKind LastAuthFailure { get; private set; } = LinkSession.AuthFailureKind.None;
 
@@ -1196,9 +1216,35 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         // 链路级诊断转发到本对象的日志通道 —— Agent 是 WinExe、Service 是 Windows 服务，
         // 两者都没有控制台，以前 LinkSession 里的 Console.WriteLine 全是白写。
         _link.Log += msg => Log?.Invoke(msg);
-        _link.StateChanged += s => StateChanged?.Invoke(s);        _link.StatsReceived += (fps, ms) =>
+        _link.StateChanged += s =>
+        {
+            // 重新连上就把"上次断开的原因"清掉 —— 否则界面会一直挂着一条
+            // 已经过时的故障提示（用户以为现在还有问题）。
+            if (s == LinkState.Connected)
+            {
+                LastDisconnectReason = "";
+                LastDisconnectKind = DisconnectKind.Unknown;
+            }
+            StateChanged?.Invoke(s);
+        };
+        _link.StatsReceived += (fps, ms) =>
         {
             StatsReceived?.Invoke(fps, ms);
+        };
+
+        // ⚠️ **必须订阅 Disconnected**。
+        //
+        // 断线的真正原因（"负载读取中断" / "帧长度非法: 1234" / "平板端主动断开"）
+        // 只在 LinkSession 的这个事件里。不订阅的话它只往 `LinkSession.Log` 里写，
+        // 而推流循环抛的是自己造的那句「链路已断开（状态 Disconnected）」——
+        // 日志里只剩这句话，用户和排查者**永远看不到根因**
+        // （这一轮就吃过亏：查了半小时才发现是协议层帧长度非法）。
+        _link.Disconnected += (kind, detail) =>
+        {
+            LastDisconnectKind = kind;
+            LastDisconnectReason = detail;
+            LastDisconnectAt = DateTime.UtcNow;
+            Log?.Invoke($"链路断开[{kind}]: {detail}");
         };
         _link.PendingFramesReceived += pending => AdjustForPendingFrames(pending);
         _link.OptionsChanged += on => TouchReturnChanged?.Invoke(on);
@@ -1221,7 +1267,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
         // 桌面 attach 的结果变化时记一笔 ——
         // 会话锁屏/解锁时输入桌面会换，抓不到新桌面是最难查的一类问题。
-        Win32.AttachChanged += d => Log?.Invoke($"桌面 attach: {d}");
+        //
+        // ⚠️ `Win32.AttachChanged` 是**静态**事件：匿名 lambda 会把这个 runner
+        //    （连带采集引擎、编码器、链路）永久钉住 —— 界面「停止自动连接」之后
+        //    那些对象还在，下一轮再 new 一个就多一份。所以存下委托，Dispose 时摘掉。
+        _attachChangedHandler = d => Log?.Invoke($"桌面 attach: {d}");
+        Win32.AttachChanged += _attachChangedHandler;
         _link.RttMeasured += rtt => RttMeasured?.Invoke(rtt);
 
         // 配对认证失败 → 往上抛（界面要显示"平板还没配对"这类提示）+
@@ -1253,6 +1304,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public void Start()
     {
         if (_streamTask is not null) return;
+
+        if (_disposed) return;
 
         _cts = new CancellationTokenSource();
         _link.TouchReturnEnabled = TouchReturn;
@@ -2769,6 +2822,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             peer.Name = name.Length > 0 ? name : peer.Name;
             Log?.Invoke($"广播：副屏 {peer.Address} 上报分辨率 {w}x{h}");
         };
+
+        // 副屏掉线必须看得见 —— 以前只有"发帧失败"才记一条，而且那句话
+        // 是 `SendVideoFrameAsync` 抛异常时的消息（常常只剩 "IOException"）。
+        // 平板主动退出 / 网络断的情况根本没声音：用户只看到"那块屏黑了"，
+        // 日志里一片安静，完全查不出什么时候掉的。
+        link.Disconnected += (kind, detail) =>
+            Log?.Invoke($"广播：副屏 {peer.Name}（{peer.Address}）已断开[{kind}]: {detail}");
     }
 
     /// <summary>
@@ -3400,6 +3460,22 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenDesktop(string desktop, uint flags, bool inherit, uint access);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SwitchDesktop(IntPtr hDesktop);
+
+    /// <summary>
+    /// 关闭桌面句柄。
+    ///
+    /// ⚠️ 桌面是 USER 对象，只能用 `CloseDesktop` 释放。
+    ///    `CloseHandle` 对它**永远失败**（err=6）并且**句柄不释放** ——
+    ///    静默泄漏，日志里看不出来（见 Win32.CloseDesktop 的注释）。
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesk);
+
     /// <summary>把输入桌面切回会话的 Default 桌面（登录成功后要切回来）。</summary>
     private void SwitchToDefaultDesktop()
     {
@@ -3409,16 +3485,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             if (desk == IntPtr.Zero) { Log?.Invoke("切回 Default 桌面失败"); return; }
             bool ok = SwitchDesktop(desk);
             Log?.Invoke($"切回 Default 桌面: {ok}");
-            CloseHandle(desk);
+            CloseDesktop(desk);   // ⚠️ 不能用 CloseHandle（桌面句柄会静默泄漏）
         }
         catch (Exception ex) { Log?.Invoke($"切回 Default 桌面异常: {ex.Message}"); }
     }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr OpenDesktop(string desktop, uint flags, bool inherit, uint access);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SwitchDesktop(IntPtr hDesktop);
 
     /// <summary>用 UI Automation 往凭据界面里填密码并回车。</summary>
     private void SubmitCredentialViaUia(string password)
@@ -3816,13 +3886,45 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync();
-        _link.InputReceived -= OnInput;
-        await _link.DisposeAsync();
-        _encoder?.Dispose();
-        _capture.Dispose();
+        // 幂等：界面「停止自动连接」会 StopAsync + DisposeAsync，
+        // 关窗口时又可能再来一次（OnClosed 的兜底清理）——
+        // 第二次进来如果还去 Dispose 同一个编码器/HID 句柄，会抛 ObjectDisposedException。
+        if (_disposed) return;
+        _disposed = true;
+
+        // ⚠️ 每一步都单独 try：任何一步抛异常都不能让后面的释放被跳过
+        //    （以前整段没有 try，StopAsync 一抛 → 采集线程、编码器、HID 句柄全泄漏，
+        //      进程退不掉，或者下次启动抢不到设备）。
+        try { await StopAsync(); } catch (Exception ex) { Log?.Invoke($"停止推流失败: {ex.Message}"); }
+
+        // 静态事件必须摘掉，否则这个 runner（连同采集引擎/编码器）永远不会被回收
+        if (_attachChangedHandler is not null)
+        {
+            try { Win32.AttachChanged -= _attachChangedHandler; } catch { }
+            _attachChangedHandler = null;
+        }
+
+        try { _link.InputReceived -= OnInput; } catch { }
+        try { await _link.DisposeAsync(); } catch (Exception ex) { Log?.Invoke($"释放链路失败: {ex.Message}"); }
+
+        try { _encoder?.Dispose(); } catch (Exception ex) { Log?.Invoke($"释放编码器失败: {ex.Message}"); }
+        _encoder = null;
+
+        try { _capture.Dispose(); } catch (Exception ex) { Log?.Invoke($"释放采集引擎失败: {ex.Message}"); }
 
         // 输入后端可能持有虚拟 HID 设备句柄
-        if (_injector is IDisposable d) d.Dispose();
+        if (_injector is IDisposable d)
+        {
+            try { d.Dispose(); } catch { }
+        }
     }
+
+    /// <summary>是否已经释放（保证 <see cref="DisposeAsync"/> / <see cref="Start"/> 不会在释放后再动资源）。</summary>
+    private bool _disposed;
+
+    /// <summary>
+    /// 挂在 <see cref="Win32.AttachChanged"/>（静态事件）上的委托。
+    /// 必须存下来才能在 Dispose 时摘掉 —— 匿名 lambda 摘不掉。
+    /// </summary>
+    private Action<string>? _attachChangedHandler;
 }

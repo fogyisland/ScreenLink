@@ -157,10 +157,36 @@ public partial class MainWindow : Window
     }
 
     /// <summary>托盘图标的悬停文字（跟随当前语言）。</summary>
+    ///
+    /// 掉线也要在托盘上看得见：用户平时不看主窗口，只把鼠标放到托盘图标上。
+    /// 只写「服务运行中」的话，链路断了（平板退出 / 拔线）他完全察觉不到 ——
+    /// 而这时他正纳闷"为什么平板黑屏"。
     private void ApplyTrayStatus()
-        => _tray?.SetStatus(ServiceRunning()
-            ? Loc.Get("Main_Tray_ServiceRunning")
-            : Loc.Get("Main_Tray_NotStarted"));
+    {
+        if (_tray is null) return;
+
+        if (!ServiceRunning())
+        {
+            _tray.SetStatus(Loc.Get("Main_Tray_NotStarted"));
+            return;
+        }
+
+        if (_trayLinkState == TrayLinkState.Disconnected)
+        {
+            _tray.SetStatus(string.IsNullOrEmpty(_trayDisconnectReason)
+                ? Loc.Get("Main_Tray_LinkLost")
+                : Loc.Get("Main_Tray_LinkLostReason", _trayDisconnectReason));
+            return;
+        }
+
+        _tray.SetStatus(Loc.Get("Main_Tray_ServiceRunning"));
+    }
+
+    /// <summary>托盘上显示的链路状态（由健康文件轮询更新）。</summary>
+    private enum TrayLinkState { Unknown, Connected, Disconnected }
+
+    private TrayLinkState _trayLinkState = TrayLinkState.Unknown;
+    private string _trayDisconnectReason = "";
 
     /// <summary>从托盘拉出主窗口。</summary>
     public void ShowFromTray()
@@ -308,6 +334,38 @@ public partial class MainWindow : Window
 
     /// <summary>ScreenLink 服务是否在跑。</summary>
     private static bool ServiceRunning() => ServiceInstaller.IsRunning();
+
+    /// <summary>
+    /// <see cref="ServiceRunning"/> 的缓存版本。
+    ///
+    /// ⚠️ 必须缓存：<see cref="ServiceInstaller.IsRunning"/> 内部是**启动一个
+    ///    `sc query` 子进程**再读输出。原来只在"服务状态变了"时调，无所谓；
+    ///    现在 2 秒一轮的状态刷新也要问它 —— 每 2 秒起一个进程是纯粹的浪费
+    ///    （而且 `sc` 在低配机器上要 20~30 ms）。缓存 10 秒足够：服务起停
+    ///    是用户手动操作，晚 10 秒反映到这一行上没人会察觉。
+    /// </summary>
+    private static bool ServiceRunningCached()
+    {
+        var now = DateTime.UtcNow;
+        if (now - _serviceRunningAt < TimeSpan.FromSeconds(10)) return _serviceRunningValue;
+        _serviceRunningAt = now;
+        _serviceRunningValue = ServiceRunning();
+        return _serviceRunningValue;
+    }
+
+    /// <summary>强制重新问一次服务状态，并把缓存刷新到最新。</summary>
+    private static bool ServiceRunningFresh()
+    {
+        _serviceRunningAt = DateTime.UtcNow;
+        _serviceRunningValue = ServiceRunning();
+        return _serviceRunningValue;
+    }
+
+    private static DateTime _serviceRunningAt = DateTime.MinValue;
+    private static bool _serviceRunningValue;
+
+    /// <summary>界面当前反映的服务运行状态（用来发现"服务被别人启动/停止了"）。</summary>
+    private bool _serviceRunningShown = true;
 
     /// <summary>
     /// 日志目录（与服务端一致）。
@@ -539,8 +597,14 @@ public partial class MainWindow : Window
         ApplyStatusText();
     }
 
-    private void ApplyStatusText()
-        => SetText(StatusText, Loc.Get(_statusTextKey));
+    /// <summary>
+    /// 按 <see cref="_statusTextKey"/> 上屏「连接」那一行。
+    ///
+    /// ⚠️ 断开原因**不进这一行**：那是个 60px 左右的窄列，写
+    ///    「未连接 · 平板断开了连接（退出 App 或网络中断）」会被撑成 4 行、
+    ///    整张卡顶高、右列直接出滚动条（实测两次）。原因放在下面的提示框里。
+    /// </summary>
+    private void ApplyStatusText() => SetText(StatusText, Loc.Get(_statusTextKey));
 
     /// <summary>主按钮的文案 key + 悬停提示 key（null = 没有提示）。</summary>
     private string _toggleContentKey = "Main_Btn_StartAuto";
@@ -809,6 +873,7 @@ public partial class MainWindow : Window
     private void RefreshServiceDependentUi()
     {
         bool running = ServiceRunning();
+        _serviceRunningShown = running;
         _tray?.SetServiceRunning(running);
         ApplyTrayStatus();
 
@@ -882,6 +947,20 @@ public partial class MainWindow : Window
     /// <summary>从代理写的 health 文件里取实时状态。</summary>
     private void RefreshRemoteStatus()
     {
+        // ⚠️ 服务是**别的进程/别的入口**拉起来的（托盘菜单、services.msc、
+        //    安装器、或者本窗口启动之后才 Start-Service）—— 而
+        //    `RefreshServiceDependentUi` 只在窗口创建 / 链路状态变化时调。
+        //    结果就是：服务已经在跑了，主窗口还写着「服务未运行」、
+        //    按钮还是置灰的「请启动服务」，用户以为程序坏了（实测踩到）。
+        //    所以 2 秒轮询里顺带比对一次服务状态，变了才重刷。
+        //
+        // ⚠️ 用**缓存版**：真问一次要起 `sc query` 子进程，每 2 秒一次太浪费。
+        //    缓存 10 秒 → 服务起停最多 10 秒反映到界面上，够用。
+        if (ServiceRunningCached() != _serviceRunningShown)
+        {
+            RefreshServiceDependentUi();
+        }
+
         // 本窗口自己也在推流 → 用自己的数据（更准）。
         // 但「链路」这一行得自己填 —— 否则用户在本窗口推流时永远看不到走的是 USB 还是 WiFi。
         if (_runner is not null)
@@ -896,6 +975,10 @@ public partial class MainWindow : Window
                 });
             }
             SetText(TouchReturnText, _runner.TouchReturn ? Loc.Get("Main_On") : Loc.Get("Main_Off"));
+
+            // 本窗口自己推流时也要显示断开原因（以前只看代理写的健康文件）
+            ShowDisconnectReason(_runner.IsLinkConnected,
+                _runner.LastDisconnectKind.ToString(), _runner.LastDisconnectReason);
             return;
         }
 
@@ -916,6 +999,16 @@ public partial class MainWindow : Window
                 if (!healthStale)
                 {
                     healthStale = true;
+                    // 代理都不在了 → 没有"断开原因"可显示（它写不出来了）。
+                    // 提示框必须收起来，否则会一直挂着一条早就不成立的故障说明。
+                    if (DisconnectWarnBox is not null)
+                        DisconnectWarnBox.Visibility = Visibility.Collapsed;
+                    if (_trayLinkState != TrayLinkState.Unknown)
+                    {
+                        _trayLinkState = TrayLinkState.Unknown;
+                        _trayDisconnectReason = "";
+                        ApplyTrayStatus();
+                    }
                     SetText(ResolutionText, "—");
                     SetText(EncoderText, "—");
                     SetText(SessionText, "—");
@@ -924,6 +1017,13 @@ public partial class MainWindow : Window
                     SetText(TransportText, "—");
                     SetText(TouchReturnText, "—");
                     if (DisplayModeText is not null) SetText(DisplayModeText, "—");
+
+                    // 代理没了 → 「已连接」也不再成立，退回「等待设备…」
+                    // （服务没跑时 RefreshServiceDependentUi 写的文案不能被覆盖）
+                    if (ServiceRunningCached() && _statusTextKey == "Main_Status_Connected")
+                        SetStatusText("Main_Status_WaitingDevice");
+                    else
+                        ApplyStatusText();
                 }
                 return;
             }
@@ -1009,6 +1109,12 @@ public partial class MainWindow : Window
                 });
             }
 
+            // ---- 掉线可见性 ----
+            //
+            // 「连接」这一行以前只有「已连接 / 等待设备…」，断了就只有「等待设备…」——
+            // 用户看不出**为什么**断的（平板退出？拔线？协议错？）。
+            // 现在把代理报上来的根因直接写在状态行里，并在顶栏胶囊旁边给一条提示。
+            ApplyDisconnectReason(health);
             // 平板名字单独一行（"小米平板 6S Pro"），别和帧率混在一起
             if (!string.IsNullOrEmpty(health.DeviceName))
             {
@@ -1023,6 +1129,92 @@ public partial class MainWindow : Window
     }
 
     private bool healthStale;
+
+    /// <summary>
+    /// 把「最近一次断开的原因」显示出来。
+    ///
+    /// 为什么要单独做：
+    ///   状态行写「等待设备…」时，用户分不清是"没连过"还是"刚断了"；
+    ///   日志又是折叠的（默认只显示最后一行，早就被后续心跳刷掉了）。
+    ///   所以断开原因要**常驻**在状态卡里，直到重新连上为止。
+    /// </summary>
+    private void ApplyDisconnectReason(ScreenLink.Windows.Core.Configuration.SessionCatalog.Health health)
+        => ShowDisconnectReason(health.LinkConnected, health.DisconnectKind, health.DisconnectReason);
+
+    /// <summary>两个来源（本窗口的 runner / 代理写的健康文件）共用同一套上屏逻辑。</summary>
+    private void ShowDisconnectReason(bool connected, string kind, string detail)
+    {
+        // 断线类别 → 本地化文案（Core 只给类别，翻译在这里做：
+        // Core 是多端共用的、没有多语言，写死中文会在英文界面里露出来）
+        string reason = connected ? "" : DisconnectReasonText(kind, detail);
+
+        // 托盘悬停文字也跟着链路状态走（用户平时不看窗口，只看托盘）
+        var state = connected ? TrayLinkState.Connected
+                  : reason.Length == 0 ? TrayLinkState.Unknown
+                  : TrayLinkState.Disconnected;
+        if (state != _trayLinkState
+            || !string.Equals(_trayDisconnectReason, reason, StringComparison.Ordinal))
+        {
+            _trayLinkState = state;
+            _trayDisconnectReason = reason;
+            ApplyTrayStatus();
+        }
+
+        // 代理在推流时，「连接」这一行以前**从来不更新**（只有本窗口推流才由
+        // OnStateChanged 改）→ 实际已连上/已断线，这一行却一直写着「服务运行中」。
+        // 现在按健康文件里的真实链路状态填。
+        //
+        // ⚠️ 只在**服务在跑**（代理在推流）时接管这一行：服务没跑时
+        //    RefreshServiceDependentUi 写的「服务未运行」/「需要安装服务」
+        //    才是用户该看到的，不能被这里覆盖成「等待设备…」。
+        if (ServiceRunningCached())
+        {
+            SetStatusText(connected
+                ? "Main_Status_Connected"
+                : reason.Length > 0 ? "Main_Status_LinkLost" : "Main_Status_WaitingDevice");
+        }
+
+        // 已连接时这条提示没有意义（那说明已经恢复了）
+        bool show = !connected && reason.Length > 0;
+
+        if (DisconnectWarnBox is not null && DisconnectWarnText is not null)
+        {
+            DisconnectWarnBox.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (show)
+            {
+                DisconnectWarnText.Text = Loc.Get("Main_DisconnectWarn_Body", reason);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 断线类别 + 细节 → 一句人能看懂的话。
+    ///
+    /// ⚠️ 细节（.NET 的异常消息）**只在"没分类成功"时才拼进去**：
+    ///    分类成功时它已经没信息量了（"远程主机强迫关闭了一个现有的连接"
+    ///    对所有 PeerClosed 都一样），拼进去只会让文案变长变难读。
+    ///    真要看原文，日志里有。
+    /// </summary>
+    private static string DisconnectReasonText(string kind, string detail)
+    {
+        string key = kind switch
+        {
+            "PeerBye" => "Main_Disconnect_PeerBye",
+            "PeerClosed" => "Main_Disconnect_PeerClosed",
+            "NetworkError" => "Main_Disconnect_Network",
+            "ProtocolError" => "Main_Disconnect_Protocol",
+            "LocalShutdown" => "Main_Disconnect_Local",
+            _ => "",
+        };
+
+        if (key.Length == 0)
+        {
+            // 没分类（老版本代理只会写 DisconnectReason，没有 DisconnectKind）
+            // → 至少给一句通用的话，别让用户看到空串
+            return detail.Length > 0 ? Loc.Get("Main_Disconnect_Generic", detail) : "";
+        }
+        return Loc.Get(key);
+    }
 
     /// <summary>
     /// 只在**值真的变了**的时候才写 TextBlock。

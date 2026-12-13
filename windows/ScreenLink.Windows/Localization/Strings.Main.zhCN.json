@@ -28,6 +28,15 @@
   "Main_Status_Connected": "已连接",
   "Main_Status_Connecting": "连接中…",
   "Main_Status_WaitingDevice": "等待设备…",
+  "Main_Status_LinkLost": "链路已断开",
+  "Main_DisconnectWarn_Body": "{0}\n正在自动重连（重开平板 App 即可）。",
+
+  "Main_Disconnect_PeerBye": "平板端已退出投屏",
+  "Main_Disconnect_PeerClosed": "平板断开了连接（退出 App 或网络中断）",
+  "Main_Disconnect_Network": "网络中断（Wi-Fi 断开或网络不可达）",
+  "Main_Disconnect_Protocol": "协议错误（两端版本可能不匹配）",
+  "Main_Disconnect_Local": "本机主动断开",
+  "Main_Disconnect_Generic": "链路中断（{0}）",
   "Main_Status_ServiceRunning": "服务运行中",
   "Main_Status_ServiceNotRunning": "服务未运行",
   "Main_On": "开",
@@ -292,5 +301,7 @@
 
   "Main_Tray_ServiceRunning": "服务运行中（由代理推流）",
   "Main_Tray_NotStarted": "未启动",
+  "Main_Tray_LinkLost": "链路已断开，正在重连…",
+  "Main_Tray_LinkLostReason": "链路已断开：{0}",
   "Main_Device_Serial": "序列号 {0}"
 }

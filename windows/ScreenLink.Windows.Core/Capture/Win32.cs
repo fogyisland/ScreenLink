@@ -615,6 +615,35 @@ public static class Win32
     private static extern bool CloseHandle(IntPtr handle);
 
     /// <summary>
+    /// 关闭桌面句柄（<see cref="OpenDesktop"/> / <see cref="OpenInputDesktop"/> 的产物）。
+    ///
+    /// ⚠️ **桌面句柄不能用 CloseHandle 关！**（2026-12-13 实测）
+    ///    桌面 / 窗口站是 USER 对象，归 user32 的句柄表管，只能用
+    ///    <c>CloseDesktop</c> / <c>CloseWindowStation</c> 释放。
+    ///    `CloseHandle` 传桌面句柄会返回 **FALSE（err=6 = ERROR_INVALID_HANDLE）**
+    ///    并且**句柄不会被释放** —— 而且是"静默失败"：没有异常、没有日志。
+    ///
+    ///    实测（300 次循环）：
+    ///      * OpenInputDesktop + CloseHandle  → 句柄 +300（**全泄漏**）
+    ///      * OpenInputDesktop + CloseDesktop → 句柄 +0
+    ///
+    ///    这条曾经让 Agent 每秒漏 10 个句柄（2 个采集线程 × 每 200ms 一次
+    ///    `IsSecureDesktop()`），一小时 3.6 万个，长时间推流必然耗尽句柄。
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesk);
+
+    /// <summary>
+    /// 关闭窗口站句柄（<see cref="OpenWindowStation"/> 的产物）。
+    ///
+    /// ⚠️ 同上：必须用这个，不能用 `CloseHandle`。
+    ///    （窗口站句柄在实测里 CloseHandle 恰好也能关掉，但那是未定义行为 ——
+    ///      它本质上是 USER 对象，官方 API 是 CloseWindowStation。）
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseWindowStation(IntPtr hWinSta);
+
+    /// <summary>
     /// 查询会话的连接状态（WTSConnectState）。
     ///
     /// 重要：**RDP 会话一旦断开**，Windows 会把该会话的输入桌面切换到
@@ -686,7 +715,7 @@ public static class Win32
             if (!SetProcessWindowStation(hWinSta))
             {
                 detail = $"SetProcessWindowStation 失败 err={Marshal.GetLastWin32Error()}";
-                CloseHandle(hWinSta);
+                CloseWindowStation(hWinSta);
                 return false;
             }
 
@@ -694,22 +723,22 @@ public static class Win32
             if (hDesk == IntPtr.Zero)
             {
                 detail = $"OpenDesktop(\"{desktop}\") 失败 err={Marshal.GetLastWin32Error()}";
-                CloseHandle(hWinSta);
+                CloseWindowStation(hWinSta);
                 return false;
             }
 
             if (!SetThreadDesktop(hDesk))
             {
                 detail = $"SetThreadDesktop 失败 err={Marshal.GetLastWin32Error()}";
-                CloseHandle(hDesk);
-                CloseHandle(hWinSta);
+                CloseDesktop(hDesk);
+                CloseWindowStation(hWinSta);
                 return false;
             }
 
             detail = $"已绑定到 {station}\\{desktop}" +
                      $"（窗口站 {GetProcessWindowStationName()}）";
-            CloseHandle(hDesk);
-            CloseHandle(hWinSta);
+            CloseDesktop(hDesk);
+            CloseWindowStation(hWinSta);
             return true;
         }
         catch (Exception ex)
@@ -750,7 +779,7 @@ public static class Win32
             if (hDesk == IntPtr.Zero)
             {
                 detail = $"OpenDesktop(\"{desktop}\") 失败 err={Marshal.GetLastWin32Error()}";
-                CloseHandle(hWinSta);
+                CloseWindowStation(hWinSta);
                 return false;
             }
 
@@ -759,8 +788,8 @@ public static class Win32
                 ? $"已切到 {station}\\{desktop}（窗口站 {GetProcessWindowStationName()}）"
                 : $"SetThreadDesktop 失败 err={Marshal.GetLastWin32Error()}";
 
-            CloseHandle(hDesk);
-            CloseHandle(hWinSta);
+            CloseDesktop(hDesk);
+            CloseWindowStation(hWinSta);
             return ok;
         }
         catch (Exception ex)
@@ -837,7 +866,7 @@ public static class Win32
             IntPtr def = OpenDesktop("Default", 0, false, MAXIMUM_ALLOWED);
             if (def == IntPtr.Zero) return false;   // 判不出来
             bool same = h == def;
-            CloseHandle(def);
+            CloseDesktop(def);   // ⚠️ 不能用 CloseHandle（桌面句柄，会静默泄漏）
             isSecure = !same;
             return true;
         }
@@ -848,7 +877,14 @@ public static class Win32
         }
         finally
         {
-            if (h != IntPtr.Zero) CloseHandle(h);
+            // ⚠️ **必须是 CloseDesktop**。
+            //
+            //    这里以前是 `CloseHandle(h)` —— 对桌面句柄**永远失败**（err=6），
+            //    句柄既不释放也不报错。而这个方法在采集线程里**每 200ms 调一次**
+            //    （2 个线程 → 每秒 10 个句柄），实测一小时泄漏 3.6 万个句柄，
+            //    Agent 的 HandleCount 从 3.8k 涨到 17k 只用了十几分钟。
+            //    而 CloseHandle 是静默失败，日志里一点痕迹都没有。
+            if (h != IntPtr.Zero) CloseDesktop(h);
         }
     }
 
@@ -1148,7 +1184,9 @@ public static class Win32
                 detail = $"已切到输入桌面（窗口站 {GetProcessWindowStationName()}，桌面 {GetThreadDesktopName()}）";
             }
 
-            CloseHandle(hDesk);
+            // ⚠️ **必须是 CloseDesktop**：这是桌面句柄，CloseHandle 会静默失败并泄漏。
+            //    这里每次 attach 都会 open 一次，而 attach 在注入路径上是高频调用。
+            CloseDesktop(hDesk);
 
             if (detail != LastAttachDetail)
             {

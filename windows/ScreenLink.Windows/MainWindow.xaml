@@ -406,6 +406,10 @@
         <!-- ==================== 顶栏 ==================== -->
         <Border Grid.Row="0" Background="#1B1E24" BorderBrush="#2C313A" BorderThickness="0,0,0,1" Padding="20,13">
             <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
@@ -452,6 +456,30 @@
                             Margin="0,0,10,0" ToolTip="{loc:Loc Key=Main_Tip_Settings}"/>                    <Button x:Name="ToggleButton" Content="{loc:Loc Key=Main_Btn_StartAuto}"
                             Style="{StaticResource PrimaryButton}" Click="OnToggle"/>
                 </StackPanel>
+
+                <!--
+                    掉线横幅：**通栏**放在顶栏下面一行。
+
+                    ⚠️ 为什么不放在「运行状态」卡里：那一列只有 340px，
+                       写「链路已断开：平板断开了连接（退出 App 或网络中断）」
+                       会被撑成 4 行、把整张卡顶高、右列直接出滚动条（实测两次）。
+                       顶栏这里横向有 1700px，一句话一行就够。
+                -->
+                <Border Grid.Row="1" Grid.ColumnSpan="4" x:Name="DisconnectWarnBox"
+                        Background="#3A2420" BorderBrush="#6B3630" BorderThickness="1"
+                        CornerRadius="8" Padding="11,8" Margin="0,11,0,0"
+                        Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="⚠" Foreground="#E8A99A" FontSize="13"
+                                   VerticalAlignment="Center" Margin="0,0,9,0"/>
+                        <TextBlock Grid.Column="1" x:Name="DisconnectWarnText" Foreground="#E8A99A"
+                                   FontSize="12.5" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    </Grid>
+                </Border>
             </Grid>
         </Border>
 

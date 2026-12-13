@@ -628,6 +628,8 @@ internal static class Program
                         displayModes: disp.Modes,
                         encoderHardware: runner.EncoderIsHardware,
                         linkConnected: runner.IsLinkConnected,
+                        disconnectKind: runner.LastDisconnectKind.ToString(),
+                        disconnectReason: runner.LastDisconnectReason,
                         peers: runner.BroadcastPeers,
                         broadcastMode: runner.BroadcastMode,
                         receiveDirectory: FileTransferChannel.ReceiveDirectory,

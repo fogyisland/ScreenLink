@@ -236,6 +236,10 @@ internal sealed class ThreadedCapture : IDisposable
     {
         lock (_lock)
         {
+            // 已经 Dispose 了就不能再起线程 —— 否则新线程会去用一个已经释放的引擎
+            // （Dispose 之后 TryTakeFrame 仍可能被调用，比如关窗口时的最后几帧）。
+            if (_disposed) return;
+
             int want = Math.Max(1, ThreadCount);
 
             // 死掉的线程要清掉再补 —— 桌面切换时线程会自己退出（见 CaptureLoop）
@@ -398,6 +402,9 @@ internal sealed class ThreadedCapture : IDisposable
         if (srcX < 0 || srcY < 0 || srcX + sw > dxgi.Width || srcY + sh > dxgi.Height)
         {
             DxgiError = "采集区域超出了这块显示器（多显示器跨屏，GDI 才支持）";
+            // ⚠️ 丢掉之前必须 Dispose：DXGI 的设备/上下文/复制接口都是 COM 对象，
+            //    直接 `_dxgi = null` 会让它们活到进程退出（每次切区域漏一整套）。
+            try { dxgi.Dispose(); } catch { }
             _dxgi = null;
             return;
         }
@@ -851,12 +858,61 @@ internal sealed class ThreadedCapture : IDisposable
 
     public void Dispose()
     {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+
         _stop = true;
         try { _captured.CompleteAdding(); } catch { }
         try { _ready.CompleteAdding(); } catch { }
-        foreach (var t in _threads) { try { t.Join(500); } catch { } }
+
+        // ⚠️ 线程 Join 必须**不设上限地等到真的退出**之前先给一个足够长的窗口：
+        //    BitBlt 一帧就要 34 ms，DXGI 的 AcquireNextFrame 最长等 60 ms，
+        //    转换线程一次要 11 ms —— 500 ms 里它们能自己看到 _stop 退出。
+        //    但**不能只 Join 完就返回**：线程如果还在跑，下面把 _dxgi / 位图释放掉，
+        //    它就会拿已释放的指针去 CopyRegion / BitBlt → 访问违例（整进程崩）。
+        //    所以这里先等，等不到就把句柄留下来（宁可泄漏一次，也不崩）。
+        bool allStopped = true;
+        foreach (var t in _threads) { try { if (!t.Join(2000)) allStopped = false; } catch { } }
         _threads.Clear();
-        foreach (var t in _converters) { try { t.Join(500); } catch { } }
+        foreach (var t in _converters) { try { if (!t.Join(2000)) allStopped = false; } catch { } }
         _converters.Clear();
+
+        // 还没被消费的帧（含 _completed 里排队的）全部还回池子，
+        // 否则这些 3 MB 的 NV12 数组要等 GC 才回收（LOH）。
+        lock (_lock)
+        {
+            if (_pendingNv12Return is not null)
+            {
+                _nv12Pool.Add(_pendingNv12Return);
+                _pendingNv12Return = null;
+            }
+            foreach (var f in _completed.Values)
+            {
+                if (f.Nv12 is not null) _nv12Pool.Add(f.Nv12);
+            }
+            _completed.Clear();
+        }
+
+        if (!allStopped)
+        {
+            // 线程还活着 → 绝不能释放它正在用的原生资源。
+            // 采集线程是后台线程，进程退出时会被强杀；泄漏比崩溃好。
+            LastError = "释放采集引擎超时：有采集线程没在 2 秒内退出，DXGI/GDI 资源暂不释放";
+            return;
+        }
+
+        var dxgi = _dxgi;
+        _dxgi = null;
+        try { dxgi?.Dispose(); } catch { }
+
+        var gdi = _dxgiGdi;
+        _dxgiGdi = null;
+        try { gdi?.Dispose(); } catch { }
     }
+
+    /// <summary>已经释放过（防止 TryTakeFrame 里的 EnsureStarted 把线程又拉起来）。</summary>
+    private bool _disposed;
 }
