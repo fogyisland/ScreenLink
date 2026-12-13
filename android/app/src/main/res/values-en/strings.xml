@@ -323,6 +323,14 @@
     <string name="auth_paired_meta">%1$s · paired %2$s</string>
     <string name="auth_usb_hint">USB connections don\'t need a pairing code.</string>
 
+    <!-- ==================== Screen recording ==================== -->
+    <string name="btn_record">Rec</string>
+    <string name="btn_record_stop">● Rec</string>
+    <string name="cd_record">Start or stop screen recording</string>
+    <string name="toast_record_started">Recording tablet screen and input log</string>
+    <string name="toast_record_stopped">Recording stopped: %1$s</string>
+    <string name="toast_record_failed">Recording failed: %1$s</string>
+
 </resources>
 
 

@@ -212,6 +212,31 @@
                 android:contentDescription="@string/cd_fullscreen" />
 
             <!--
+                录屏按钮：把**平板屏幕**录成 mp4 + 一份同名操作日志。
+
+                为什么放在顶栏：这是"我现在要开始盯着看"的开关，
+                随手可点才符合直觉（藏在设置里就等于没有）。
+
+                为什么录平板而不是 Windows 画面：
+                平板屏幕上就是全部线索 —— 画面 + 四宫格 + 提示条（"Windows 停在登录界面"）。
+                录 Windows 原始画面反而漏掉平板这边的操作痕迹。
+
+                录制中按钮变红并显示「● 录」；再点一下停止。
+            -->
+            <Button
+                android:id="@+id/btnRecord"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginRight="4dp"
+                android:background="#33AA3333"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:text="@string/btn_record"
+                android:textColor="#FFE4E6EB"
+                android:textSize="12sp"
+                android:contentDescription="@string/cd_record" />
+
+            <!--
                 文件按钮：打开「文件传递」面板。
                 两个用途：
                   * 浏览**从电脑收到的文件**（App 私有接收目录），点一条就发回电脑；

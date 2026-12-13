@@ -35,6 +35,10 @@ import com.screenlink.android.protocol.AUTH_KIND_NONE
 import com.screenlink.android.protocol.AUTH_KIND_REQUIRED
 import com.screenlink.android.protocol.AuthResult
 import com.screenlink.android.protocol.HelloInfo
+import com.screenlink.android.protocol.MsgType.MOD_ALT
+import com.screenlink.android.protocol.MsgType.MOD_CTRL
+import com.screenlink.android.protocol.MsgType.MOD_SHIFT
+import com.screenlink.android.protocol.MsgType.MOD_WIN
 import com.screenlink.android.protocol.buildAuthFail
 import com.screenlink.android.protocol.buildHelloAck
 import com.screenlink.android.protocol.buildReady
@@ -56,7 +60,11 @@ import com.screenlink.android.protocol.buildRemoteLogonPayload
 import com.screenlink.android.protocol.parseDisplayList
 import com.screenlink.android.protocol.parsePingId
 import com.screenlink.android.protocol.parseSessionList
+import com.screenlink.android.record.KeyNames
+import com.screenlink.android.record.RecorderLogFormat
+import com.screenlink.android.record.RecordSink
 import com.screenlink.android.ui.LinkState
+import com.screenlink.android.ui.UniqueName
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -448,6 +456,20 @@ class ScreenLinkService : Service() {
         return true
     }
 
+    /**
+     * 往操作日志里记一条。
+     *
+     * 没在录制时是**空操作** —— 每个输入事件都会调它，
+     * 不能有判断外的额外开销（触摸 Move 一秒几十条）。
+     *
+     * ⚠️ 日志的**归属方是 Activity 的录制器**（应用内录屏要抓 Activity 窗口，
+     *    服务没有窗口），这里只是通过 [RecordSink]
+     *    这个全局槽位写进去。所以服务本身**不持有**录制对象。
+     */
+    private fun recordOperation(kind: String, detail: String) {
+        RecordSink.write(kind, detail)
+    }
+
     override fun onCreate() {
         super.onCreate()
         deviceName = buildDeviceName()
@@ -777,7 +799,46 @@ class ScreenLinkService : Service() {
 
         val payload = buildKeyEvent(vkCode, unicodeChar, down, modifiers)
         s.sendFrame(MsgType.KEY_EVENT, payload)
+
+        // 操作日志：只记「按下」，抬起和按下是同一个键的两半，
+        // 都记会让日志体积翻倍且毫无信息量。
+        // 文本类输入（unicodeChar）由 sendText 合并成一行，这里跳过。
+        if (down && !loggingTextInput) {
+            recordKeyEvent(vkCode, unicodeChar, modifiers)
+        }
     }
+
+    /**
+     * 把一次按键写进操作日志。
+     *
+     * 有 `unicodeChar` 时说明是**按字符**注入（中文 / 符号），
+     * 日志里直接给字符本身；否则给 VK 名字（A / F5 / Ctrl）。
+     */
+    private fun recordKeyEvent(vkCode: Int, unicodeChar: Int, modifiers: Int) {
+        if (!RecordSink.active) return
+        val mods = KeyNames.modifiers(
+            modifiers,
+            MOD_CTRL,
+            MOD_ALT,
+            MOD_SHIFT,
+            MOD_WIN,
+        )
+        val detail = if (unicodeChar > 0) {
+            "TEXT ${KeyNames.char(unicodeChar)}" +
+                    if (mods.isEmpty()) "" else "（$mods）"
+        } else {
+            "KEY $mods${KeyNames.name(vkCode)}"
+        }
+        recordOperation("IN", detail)
+    }
+
+    /**
+     * `sendText` 正在批量发送字符 → 抑制逐字符日志。
+     *
+     * 不抑制的话，粘一段 200 字的文本会在日志里留下 200 行，
+     * 反而看不出"用户粘了一整段"这件事。
+     */
+    private var loggingTextInput = false
 
     /** 上一个发出去的字符（用于去重）。 */
     private var lastChar: Int = 0
@@ -794,22 +855,34 @@ class ScreenLinkService : Service() {
      */
     fun sendText(text: String) {
         Log.i(TAG, "sendText: ${text.length} 个字符")
-        for (ch in text) {
-            val code = ch.code
-            when {
-                ch == '\n' || ch == '\r' -> {
-                    sendKey(0x0D, 0, true)
-                    sendKey(0x0D, 0, false)
-                }
-                ch == '\t' -> {
-                    sendKey(0x09, 0, true)
-                    sendKey(0x09, 0, false)
-                }
-                code in 0x20..0xFFFD -> {
-                    sendKey(0, code, true)
-                    sendKey(0, code, false)
+
+        // 操作日志：**整段合并成一行**（否则粘贴 200 字就是 200 行日志）。
+        // 换行之类会破坏日志结构的字符由 RecorderLogFormat 转义。
+        if (text.isNotEmpty()) {
+            recordOperation("TEXT", RecorderLogFormat.escape(text))
+        }
+
+        loggingTextInput = true
+        try {
+            for (ch in text) {
+                val code = ch.code
+                when {
+                    ch == '\n' || ch == '\r' -> {
+                        sendKey(0x0D, 0, true)
+                        sendKey(0x0D, 0, false)
+                    }
+                    ch == '\t' -> {
+                        sendKey(0x09, 0, true)
+                        sendKey(0x09, 0, false)
+                    }
+                    code in 0x20..0xFFFD -> {
+                        sendKey(0, code, true)
+                        sendKey(0, code, false)
+                    }
                 }
             }
+        } finally {
+            loggingTextInput = false
         }
     }
 
@@ -825,6 +898,7 @@ class ScreenLinkService : Service() {
         val s = session ?: return
         if (!s.helloAckSent) return
         s.sendFrame(MsgType.CTRL_ALT_DEL, ByteArray(0))
+        recordOperation("CAD", "发送 Ctrl+Alt+Del")
     }
 
     /**
@@ -842,6 +916,18 @@ class ScreenLinkService : Service() {
             Log.w(TAG, "握手未完成，无法远程登录")
             return false
         }
+
+        // ⚠️ 操作日志**绝不记密码**。
+        //    录屏的用途是"回看别人干了什么"，日志文件本身很可能被拷走 / 分享，
+        //    把明文密码写进去就是把凭据散播出去（项目原先就因为明文密码踩过坑 ——
+        //    WriteAutoLogon 往注册表写 DefaultPassword）。
+        //    只记用户名 + "有密码"，足够知道"谁在什么时候登录了"。
+        recordOperation(
+            "LOGON",
+            "远程登录 user=" + RecorderLogFormat.escape(user) +
+                    " password=" + (if (password.isEmpty()) "(空)" else "(已填写，不记录)")
+        )
+
         // payload 布局统一走 Protocol 里的函数（和 C# 端逐字节对齐，
         // 有跨语言断言守着；别在这里手写一份）
         val payload = buildRemoteLogonPayload(user, password)
@@ -880,6 +966,57 @@ class ScreenLinkService : Service() {
             .f32(pressure)
             .toByteArray()
         s.sendFrame(MsgType.INPUT, payload)
+
+        recordTouch(sessionId, kind, x, y)
+    }
+
+    /** 触摸 Move 事件的采样计数（见 [recordTouch]）。 */
+    private var touchMoveLogCounter = 0
+
+    /**
+     * 把触摸写进操作日志。
+     *
+     * 为什么 Move 要采样：一次滑动一秒能产生几十上百条 Move，
+     * 全记下来会把"点了哪个按钮"这种关键信息埋掉。
+     * **Down / Up / RightClick / Scroll 一条不漏**（那才是"做了什么"），
+     * Move 每 20 条留一条（够还原轨迹，又不淹没日志）。
+     */
+    private fun recordTouch(sessionId: Int, kind: Int, x: Float, y: Float) {
+        if (!RecordSink.active) return
+
+        val name = when (kind) {
+            com.screenlink.android.protocol.InputKind.DOWN -> "TOUCH_DOWN"
+            com.screenlink.android.protocol.InputKind.MOVE -> "TOUCH_MOVE"
+            com.screenlink.android.protocol.InputKind.UP -> "TOUCH_UP"
+            com.screenlink.android.protocol.InputKind.CANCEL -> "TOUCH_CANCEL"
+            com.screenlink.android.protocol.InputKind.SCROLL -> "SCROLL"
+            com.screenlink.android.protocol.InputKind.RIGHT_CLICK -> "RIGHT_CLICK"
+            else -> "TOUCH_$kind"
+        }
+
+        if (kind == com.screenlink.android.protocol.InputKind.MOVE) {
+            touchMoveLogCounter++
+            if (touchMoveLogCounter % 20 != 0) return
+        }
+
+        // ⚠️ SCROLL 的 y 是**滚轮格数**（可以为负，负 = 向上），不是归一化坐标 ——
+        //    日志里必须写清单位，否则回看的人会以为"y=0.147"是屏幕位置。
+        val detail = if (kind == com.screenlink.android.protocol.InputKind.SCROLL) {
+            String.format(
+                java.util.Locale.US,
+                "#%d x=%.3f y=%.3f格",
+                sessionId, x, y
+            )
+        } else {
+            // 坐标保留 3 位小数：0.001 相当于 1920 宽画面上的 2px，
+            // 比实际注入精度还高，再多位没有意义。
+            String.format(
+                java.util.Locale.US,
+                "#%d (%.3f, %.3f)",
+                sessionId, x, y
+            )
+        }
+        recordOperation(name, detail)
     }
 
     // ------------------------------------------------------------------
@@ -2858,7 +2995,11 @@ class ScreenLinkService : Service() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // Android 10+ 需要显式指定前台服务类型（dataSync）
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }

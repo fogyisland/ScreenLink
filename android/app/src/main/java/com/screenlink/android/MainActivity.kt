@@ -43,6 +43,7 @@ import com.screenlink.android.protocol.MsgType
 
 import com.screenlink.android.protocol.KeyMap
 import com.screenlink.android.protocol.SessionEntry
+import com.screenlink.android.record.RecordingController
 import com.screenlink.android.ui.ContentRect
 import com.screenlink.android.ui.LinkState
 import com.screenlink.android.ui.VideoGeometry
@@ -209,6 +210,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
     /** 顶栏的 Ctrl+Alt+Del 按钮（测量窗口显示缩放系数时用作参考点）。 */
     private lateinit var btnCad: Button
+
+    /** 顶栏的录屏按钮（空闲显示「录」，录制中变红显示「● 录」）。 */
+    private lateinit var btnRecord: Button
 
     /** 等待连接时的引导提示 */
     private lateinit var waitingHint: android.view.View
@@ -601,6 +605,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         findViewById<Button>(R.id.btnCloseFiles).setOnClickListener {
             filesPanel.visibility = View.GONE
         }
+
+        // 录屏按钮（顶栏「录」）：点一下开始 / 再点一下停止
+        btnRecord = findViewById(R.id.btnRecord)
+        btnRecord.setOnClickListener { toggleRecording() }
         btnTabReceived.setOnClickListener { showFilesTab(0) }
         btnTabLocal.setOnClickListener { showFilesTab(1) }
         btnTabPc.setOnClickListener { showFilesTab(2) }
@@ -917,6 +925,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 重新挂上监听（MIUI 小窗重建 Activity 时旧实例会清空 listener）
         service?.setListener(this@MainActivity)
         startStateRefresh()
+        // 录制状态挂在服务上 → Activity 重建后按钮要跟着恢复（别显示成"没在录"）
+        updateRecordButton()
 
         // 从「所有文件访问」设置页回来时，权限可能刚被打开 ——
         // 文件面板开着的话重刷一遍，不然用户看到还是那句"去授权"。
@@ -982,6 +992,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     applyGridCellLayout()
                 }
                 if (drawerOpen) refreshDrawerCurrent()
+
+                // 录制可能被系统停掉（用户在系统 UI 里点了「停止共享」，
+                // 或者 App 被切到后台太久被回收授权）→ 按钮要跟着变回「录」。
+                updateRecordButton()
             } catch (e: Exception) {
                 Log.w(TAG, "刷新状态失败", e)
             }
@@ -1007,6 +1021,20 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             }
             bound = false
         }
+
+        // ⚠️ 录制挂在 Activity 上（要抓它的窗口），Activity 一销毁就**必须收尾**：
+        //    1. 不收尾的话 mp4 缺 moov box（文件打不开，等于白录）；
+        //    2. `RecordSink.log` 会一直指着一个已失效的日志句柄，
+        //       而服务（活得比 Activity 久）还在往里写 → 日志线程报错 / 丢记录。
+        //    所以无论是不是"配置变化导致的重建"，这里都要停 ——
+        //    重建后的新 Activity 不会自动接着录（那是另一个窗口了）。
+        val rec = recording
+        if (rec != null) {
+            rec.stop(if (isChangingConfigurations) "界面重建" else "关闭界面")
+            com.screenlink.android.record.RecordSink.log = null
+            recording = null
+        }
+
         // 旋转屏幕 / 切换语言导致 Activity 重建时不要停止服务（服务负责持续监听端口）
         if (!isChangingConfigurations && !recreatingForLanguage) {
             stopService(Intent(this, ScreenLinkService::class.java))
@@ -2643,6 +2671,100 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     }
 
     // ------------------------------------------------------------------
+    // 录屏（应用内录屏：录本 App 自己的窗口，不需要系统权限）
+    // ------------------------------------------------------------------
+
+    /** 当前录制控制器（null = 没在录）。 */
+    private var recording: RecordingController? = null
+
+    /**
+     * 点顶栏「录」按钮：没在录就开始，正在录就停止。
+     *
+     * 为什么**不需要**申请系统录屏权限：
+     *   这里录的是 ScreenLink 自己的窗口（PixelCopy 抓 View + SurfaceView 的画面），
+     *   不是整块屏幕。所以既不用 `createScreenCaptureIntent()`（那个 MIUI 还会多问
+     *   一层"共享一个应用 / 整个屏幕"），也不用 Android 14 的 mediaProjection
+     *   前台服务类型 —— 零权限、零系统提示。
+     *
+     * 为什么录的是平板画面而不是 Windows 画面：
+     *   要"了解别人在平板上干了什么"，平板屏幕上恰好就是全部线索 ——
+     *   投过来的画面 + 四宫格 + 设置面板 + 提示条全在里面。
+     */
+    private fun toggleRecording() {
+        val rec = recording
+        if (rec != null && rec.isActive) {
+            val videoName = rec.videoPath().substringAfterLast('/')
+            rec.stop("用户停止")
+            com.screenlink.android.record.RecordSink.log = null
+            recording = null
+            updateRecordButton()
+            Toast.makeText(
+                this,
+                getString(R.string.toast_record_stopped, videoName.ifEmpty { "-" }),
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val dir = getExternalFilesDir(null)
+        if (dir == null) {
+            Toast.makeText(this, getString(R.string.toast_record_failed, "存储不可用"), Toast.LENGTH_LONG)
+                .show()
+            return
+        }
+
+        val cal = java.util.Calendar.getInstance()
+        val hint = com.screenlink.android.record.RecorderSizing.baseName(
+            cal.get(java.util.Calendar.YEAR),
+            cal.get(java.util.Calendar.MONTH) + 1,
+            cal.get(java.util.Calendar.DAY_OF_MONTH),
+            cal.get(java.util.Calendar.HOUR_OF_DAY),
+            cal.get(java.util.Calendar.MINUTE),
+            cal.get(java.util.Calendar.SECOND),
+        )
+
+        val ctl = RecordingController(
+            activity = this,
+            outputDir = dir,
+            onError = { msg ->
+                Log.w(TAG, "录制出错: $msg")
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.toast_record_failed, msg),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+        )
+
+        val err = ctl.start(hint)
+        if (err != null) {
+            Toast.makeText(this, getString(R.string.toast_record_failed, err), Toast.LENGTH_LONG).show()
+            return
+        }
+
+        recording = ctl
+        // 操作日志的写入点全在服务里 → 把句柄挂到全局槽位
+        com.screenlink.android.record.RecordSink.log = ctl.operationLog
+        updateRecordButton()
+        Toast.makeText(this, getString(R.string.toast_record_started), Toast.LENGTH_SHORT).show()
+        Log.i(TAG, "开始录制: ${ctl.videoPath()}")
+    }
+
+    /**
+     * 按实际录制状态刷按钮样式。
+     *
+     * 必须在三处调：onResume（Activity 重建后要跟上）、点按钮之后、状态轮询。
+     */
+    private fun updateRecordButton() {
+        if (!::btnRecord.isInitialized) return
+        val isRec = recording?.isActive == true
+        btnRecord.text = getString(if (isRec) R.string.btn_record_stop else R.string.btn_record)
+        btnRecord.setBackgroundColor(if (isRec) 0xCCAA2222.toInt() else 0x33AA3333)
+        btnRecord.setTextColor(0xFFE4E6EB.toInt())
+    }
+
+    // ------------------------------------------------------------------
     // 文件传递面板（顶栏「文件」按钮）
     //
     // 三个页签：
@@ -2654,6 +2776,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     // ⚠️ 为什么「手机上的」用 SAF、而「电脑上的」只能看共享目录：
     //    SAF 是平板自己给出去的授权，用户选哪个文件夹都行（不受分区存储限制）；
     //    反过来平板**没有**办法列电脑的盘符 —— 那需要 computer 端配合，
+    //    见 README 的「反向浏览」一节。
     //    所以只能由用户在 PC 设置里显式列出共享目录（SharedFolders）。
     //    这样语义清晰，也不需要给平板任何"读整台电脑"的能力。
     // ------------------------------------------------------------------

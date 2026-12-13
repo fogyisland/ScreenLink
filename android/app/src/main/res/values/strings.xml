@@ -337,6 +337,14 @@
     <string name="auth_paired_meta">%1$s · 配对于 %2$s</string>
     <string name="auth_usb_hint">USB 连接不需要配对码。</string>
 
+    <!-- ==================== 录屏 ==================== -->
+    <string name="btn_record">录</string>
+    <string name="btn_record_stop">● 录</string>
+    <string name="cd_record">开始或停止录屏</string>
+    <string name="toast_record_started">开始录屏（平板屏幕 + 操作日志）</string>
+    <string name="toast_record_stopped">录屏已停止：%1$s</string>
+    <string name="toast_record_failed">录屏失败：%1$s</string>
+
 </resources>
 
 
