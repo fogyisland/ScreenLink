@@ -134,7 +134,8 @@ public partial class MainWindow : Window
         _tray.FileTransferRequested += ShowFileTransfer;
         _tray.OpenLogFolderRequested += OpenLogFolder;
         _tray.ToggleServiceRequested += ToggleService;
-        // 托盘里点「安装服务…」→ 同样弹确认窗口
+        // 托盘里点「安装服务…」→ 弹确认窗口（用户已经在菜单里主动点了，
+        // 这里不该因为「以后不再询问」而跳过 —— 他就是想看清楚装什么）
         _tray.InstallServiceRequested += () =>
         {
             if (ShowServiceSetup())
@@ -264,8 +265,10 @@ public partial class MainWindow : Window
     /// ⚠️ 旧实现直接把 sc 的返回码丢掉、无条件写「已启动」，
     ///    服务没装或者被拒绝访问时用户看到的还是"成功"。现在看返回码。
     /// ⚠️ 服务未安装时不能只报错 —— 应该引导去装（弹安装窗口）。
+    /// ⚠️ 和启动流程保持同一套语义：勾过「以后不再询问」就自动装，
+    ///    否则弹确认窗口（见 <see cref="AutoInstallServiceAsync"/>）。
     /// </summary>
-    private void ToggleService(bool start)
+    private async void ToggleService(bool start)
     {
         try
         {
@@ -274,7 +277,10 @@ public partial class MainWindow : Window
                 if (!ServiceInstaller.IsInstalled())
                 {
                     AppendLog(Loc.Get("Main_Log_ServiceNotInstalled"));
-                    ShowServiceSetup();
+                    if (ServiceInstaller.SkipPrompt)
+                        await AutoInstallServiceAsync();
+                    else
+                        ShowServiceSetup();
                     return;
                 }
 
@@ -714,7 +720,7 @@ public partial class MainWindow : Window
         SetText(WifiHint, _wifiHintKey.Length == 0 ? "" : Loc.Get(_wifiHintKey, _wifiHintArgs));
     }
 
-    private void OnLoaded(object sender, RoutedEventArgs e)
+    private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         _uiReady = true;
 
@@ -784,14 +790,38 @@ public partial class MainWindow : Window
             ToggleButton.IsEnabled = false;
             SetToggleTexts("Main_Btn_InstallServiceFirst", null);
 
-            // 装完之后重新跑一遍启动流程（装好了就别再问）
-            bool installed = ShowServiceSetup();
-            if (!installed)
+            // ─────────────────────────────────────────────────────
+            // 「以后不再询问」：用户勾过之后就别再弹确认窗口，
+            // 直接装（仍然会弹 UAC —— 那是系统级的，跳不过）。
+            //
+            // ⚠️ 以前这个标记**只写不读**：安装窗口的勾选框会把它存进注册表，
+            //    但启动流程从来不查 —— 用户勾了「以后不再询问（自动安装）」，
+            //    下次启动照样弹一个确认窗口，等于这个勾选框完全没有作用。
+            //
+            // ⚠️ 自动装失败要**恢复成每次询问**：否则用户每次启动都静默失败一次、
+            //    连安装窗口都看不到，只剩一行日志 —— 那是更难查的状态。
+            // ─────────────────────────────────────────────────────
+            if (ServiceInstaller.SkipPrompt)
             {
-                AppendLog(Loc.Get("Main_Log_ServiceNotInstalledRetry"));
-                if (App.StartInTray) Hide();
-                StartStatusPolling();
-                return;
+                bool installed = await AutoInstallServiceAsync();
+                if (!installed)
+                {
+                    if (App.StartInTray) Hide();
+                    StartStatusPolling();
+                    return;
+                }
+            }
+            else
+            {
+                // 装完之后重新跑一遍启动流程（装好了就别再问）
+                bool installed = ShowServiceSetup();
+                if (!installed)
+                {
+                    AppendLog(Loc.Get("Main_Log_ServiceNotInstalledRetry"));
+                    if (App.StartInTray) Hide();
+                    StartStatusPolling();
+                    return;
+                }
             }
         }
 
@@ -847,6 +877,56 @@ public partial class MainWindow : Window
             RefreshServiceDependentUi();
         }
         return ok;
+    }
+
+    /// <summary>
+    /// 用户勾过「以后不再询问」时的自动安装：**不弹确认窗口**，直接装。
+    ///
+    /// 仍然会弹 UAC —— 装服务必须提权，那是系统行为，跳不过
+    /// （<see cref="ServiceInstaller.InstallAsync"/> 里没提权就拉起 runas 子进程）。
+    ///
+    /// 失败时必须**清掉那个标记**：否则用户每次启动都静默失败一次、
+    /// 连安装窗口都看不到（只剩一行日志），比"每次问一次"更糟。
+    /// </summary>
+    private async Task<bool> AutoInstallServiceAsync()
+    {
+        // 程序目录不完整时根本没得装 —— 直接恢复成"每次询问"，
+        // 让用户下次能看到安装窗口里的具体缺什么。
+        string serviceExe = Path.Combine(AppContext.BaseDirectory.TrimEnd('\\'), "ScreenLink.Service.exe");
+        if (!File.Exists(serviceExe))
+        {
+            AppendLog(Loc.Get("Main_Log_AutoInstallNoExe"));
+            ServiceInstaller.SkipPrompt = false;
+            return false;
+        }
+
+        AppendLog(Loc.Get("Main_Log_AutoInstallStart"));
+        try
+        {
+            // ⚠️ 不能用 .GetAwaiter().GetResult()：安装要几十秒（UAC + sc 几次），
+            //    同步等待会把 UI 线程卡死 —— 窗口白掉、进度一行都刷不出来。
+            var progress = new Progress<string>(AppendLog);
+            var result = await ServiceInstaller.InstallAsync(progress);
+
+            // ⚠️ 装好了还得**真的在跑**才算成功：sc create 成功、start 失败的话
+            //    IsInstalled() 也是 true，但用户什么都投不了。
+            if (result.Success && ServiceInstaller.IsInstalled())
+            {
+                AppendLog(Loc.Get("Main_Log_ServiceInstalled"));
+                RefreshServiceDependentUi();
+                return true;
+            }
+
+            AppendLog(Loc.Get("Main_Log_AutoInstallFailed", result.Message));
+            ServiceInstaller.SkipPrompt = false;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_AutoInstallFailed", ex.Message));
+            ServiceInstaller.SkipPrompt = false;
+            return false;
+        }
     }
 
     /// <summary>服务状态变了之后，把主按钮/胶囊/托盘同步一遍。</summary>
@@ -2975,7 +3055,12 @@ public partial class MainWindow : Window
         if (!ServiceInstaller.IsInstalled())
         {
             AppendLog(Loc.Get("Main_Log_ServiceNotInstalled"));
-            ShowServiceSetup();
+
+            // 「以后不再询问」→ 直接装；否则弹确认窗口（和启动流程同一套语义）
+            if (ServiceInstaller.SkipPrompt)
+                await AutoInstallServiceAsync();
+            else
+                ShowServiceSetup();
             return;
         }
 

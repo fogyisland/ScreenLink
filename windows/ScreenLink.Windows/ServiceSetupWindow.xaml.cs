@@ -99,8 +99,9 @@ public partial class ServiceSetupWindow : Window
 
             if (result.Success)
             {
-                if (ChkDontAsk.IsChecked == true)
-                    ServiceInstaller.SkipPrompt = true;
+                // ⚠️ 两个方向都要写：用户可能**取消勾选**（以前只在勾上时写 true，
+                //    取消勾选后那个标记永远留着 → 下次启动还是自动装，用户改不回来）。
+                ServiceInstaller.SkipPrompt = ChkDontAsk.IsChecked == true;
 
                 ProgressTitle.Text = Loc.Get("Setup_Progress_Done");
                 ProgressLog.Text += "\n\n" + Loc.Get("Setup_Log_ServiceStarted");
