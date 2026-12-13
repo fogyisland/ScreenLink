@@ -85,7 +85,9 @@ public sealed class LogFileWriter : IDisposable
                     AutoFlush = true,
                 };
 
-                PurgeInner();
+                // ⚠️ PurgeInner 会往 _writer 里写淘汰记录（见那里的注释），
+                //    所以必须放在 _writer 就绪之后。
+                PurgeInner(diagnostics);
             }
             catch (Exception ex)
             {
@@ -133,7 +135,7 @@ public sealed class LogFileWriter : IDisposable
     }
 
     /// <summary>调用方必须已持有 <see cref="_lock"/>。</summary>
-    private void PurgeInner()
+    private void PurgeInner(Action<string>? diagnostics)
     {
         // 每 6 小时最多跑一次（目录扫描是 I/O，别每写一行都扫）。
         if (_lastPurge != DateTime.MinValue && DateTime.Now - _lastPurge < TimeSpan.FromHours(6)) return;
@@ -146,11 +148,23 @@ public sealed class LogFileWriter : IDisposable
                 _purgePrefixes,
                 _maxAge,
                 _maxTotalBytes,
-                keepPath: _path);
+                keepPath: _path,
+                log: msg =>
+                {
+                    // 淘汰结果**必须写进日志**：否则用户某天发现"日志少了几份"，
+                    // 而日志里一条说明都没有（正是这类"静默删除"最难排查）。
+                    // 这里已经持有 _lock 且 _writer 已就绪，直接写即可；
+                    // 写不进文件时才退回 diagnostics（避免同一句话记两遍）。
+                    bool wrote = false;
+                    try { _writer?.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {msg}"); wrote = _writer is not null; }
+                    catch { }
+                    if (!wrote) diagnostics?.Invoke(msg);
+                });
         }
-        catch
+        catch (Exception ex)
         {
             // 淘汰失败不影响写日志
+            diagnostics?.Invoke($"日志淘汰失败: {ex.Message}");
         }
     }
 }
