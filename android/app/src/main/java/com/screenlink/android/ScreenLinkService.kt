@@ -213,7 +213,7 @@ class ScreenLinkService : Service() {
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
 
-    /** 局域网自动发现（UDP 5001）。WiFi 模式下 Windows 靠它找到平板。 */
+    /** 局域网自动发现（UDP，见 ProtocolPorts.DISCOVERY）。WiFi 模式下 Windows 靠它找到平板。 */
     private val discovery = com.screenlink.android.net.LanDiscoveryResponder(
         PORT,
         { deviceName },
@@ -3285,8 +3285,15 @@ class ScreenLinkService : Service() {
     companion object {
         private const val TAG = "ScreenLinkService"
 
-        /** 协议约定的服务端端口 */
-        const val PORT = 5000
+        /**
+         * 协议约定的服务端端口（= 平板主动连 Windows 时的默认目标端口）。
+         *
+         * ⚠️ 数字只在 [com.screenlink.android.protocol.ProtocolPorts] 里写一次。
+         *    以前这里有 `5000`、`5001` 两个字面量，和 `HostPort` / `HistoryEntry` /
+         *    `SessionSummary` 里的各写一份 —— 改端口时漏一处就会「连得上但界面显示
+         *    另一个端口」。现在一律引那份常量。
+         */
+        const val PORT = com.screenlink.android.protocol.ProtocolPorts.TCP
 
         /**
          * 局域网自动发现的 UDP 端口（Windows 广播探测，平板回应）。
@@ -3294,7 +3301,7 @@ class ScreenLinkService : Service() {
          * 必须和 Windows 端 ScreenLink.Windows.Core 里
          * ServiceOptions.DiscoveryPort 的默认值一致。
          */
-        const val DISCOVERY_PORT = 5001
+        const val DISCOVERY_PORT = com.screenlink.android.protocol.ProtocolPorts.DISCOVERY
 
         /** accept 后 20 秒内没收到 Hello 就断开 */
         private const val HELLO_TIMEOUT_MS = 20_000

@@ -1,6 +1,7 @@
 package com.screenlink.android.net
 
 import android.util.Log
+import com.screenlink.android.protocol.ProtocolPorts
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -11,14 +12,14 @@ import java.net.SocketException
  *
  * 为什么需要
  * ----------
- * WiFi 模式下 **Windows 是客户端、平板是服务端**（平板在 5000 端口 listen）。
+ * WiFi 模式下 **Windows 是客户端、平板是服务端**（平板在 [ProtocolPorts.TCP] 端口 listen）。
  * 但 Windows 得先知道平板的 IP —— 而平板的 IP 是 DHCP 发的，
  * 重启一次就可能从 192.168.31.103 变成 .117。
  * 让用户每次去平板上抄 IP 是不现实的，所以平板要能"喊一声我在哪"。
  *
  * 协议
  * ----
- *   Windows → 广播 255.255.255.255:5001（以及每块网卡的定向广播）
+ *   Windows → 广播 255.255.255.255:[ProtocolPorts.DISCOVERY]（以及每块网卡的定向广播）
  *       负载：`SCREENLINK-DISCOVER/1\n`
  *
  *   平板 → 单播回 Windows 的源地址

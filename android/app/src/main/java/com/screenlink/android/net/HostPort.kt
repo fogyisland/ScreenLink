@@ -1,12 +1,14 @@
 package com.screenlink.android.net
 
+import com.screenlink.android.protocol.ProtocolPorts
+
 /**
  * 解析用户手填的「地址」，允许带端口。
  *
  * 为什么需要
  * ----------
  * 跨网段时常常做端口转发（路由器 / 跳板机 / 云主机安全组），转发后的目标端口
- * **不是 5000**。以前只认 IP、端口写死 5000，用户明明转发对了也连不上。
+ * **不是** [ProtocolPorts.TCP]。以前只认 IP、端口写死，用户明明转发对了也连不上。
  *
  * 支持的写法
  * ----------
@@ -31,7 +33,8 @@ object HostPort {
         val s = input?.trim() ?: ""
         if (s.isEmpty()) return null
 
-        val fallback = if (defaultPort in 1..65535) defaultPort else 5000
+        // 默认端口不合法时退回协议端口（唯一出处 ProtocolPorts.TCP）。
+        val fallback = if (defaultPort in 1..65535) defaultPort else ProtocolPorts.TCP
 
         // IPv6 带方括号：[::1]:6000 或 [::1]
         if (s.startsWith("[")) {

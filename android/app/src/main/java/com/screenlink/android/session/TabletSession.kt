@@ -27,7 +27,7 @@ class TabletSession(
     /** 这条链路连的是哪台 Windows（显示用）。空 = 由 Windows 连进来（未知）。 */
     val host: String = "",
 
-    /** 目标端口（跨网段时可能不是 5000）。 */
+    /** 目标端口（跨网段时可能不是默认端口，见 ProtocolPorts.TCP）。 */
     val port: Int = 0,
 ) {
     /** 日志里用的标签，如 `[#2 192.168.31.193]`。 */

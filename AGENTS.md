@@ -767,6 +767,12 @@ python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept �
   - `tools/port-forward-test.py <平板IP> [中继端口]` 可造一个非 5000 的中继做端到端验证
     （已实测：`WifiHost=127.0.0.1:7000` + `adb forward tcp:7000 tcp:5000`
     → Agent 日志「开始推流（WiFi 127.0.0.1:7000）」）
+- **端口常量只写一处**：`android/.../protocol/Ports.kt` 的 `ProtocolPorts.TCP`（5000）
+  / `.DISCOVERY`（5001）。Android 端以前 `5000` 散在 4 个文件里
+  （`ScreenLinkService.PORT` / `HostPort` 的兜底 / `HistoryEntry.display()` 默认参数 /
+  `SessionSummary.address`），改端口漏一处 → 「连得上但界面显示另一个端口」。
+  现在这些位置全部引 `ProtocolPorts`（`PortsTest.kt` 钉死数字）。
+  ⚠️ 必须和 Windows 端 `ServiceOptions.WifiPort` / `.DiscoveryPort` 一致 —— 两端没有共享代码。
 - **文件传输（2026-12-09 上线）**：`FileBegin(0x1F)` / `FileChunk(0x20)` / `FileEnd(0x21)` / `FileAck(0x22)`，
   payload 布局：`FileBegin = nameLen:u16 + name:utf8 + totalSize:u32`（无填充）；
   `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。

@@ -1,5 +1,7 @@
 package com.screenlink.android.session
 
+import com.screenlink.android.protocol.ProtocolPorts
+
 /**
  * 一条"历史连接"记录。
  *
@@ -14,7 +16,7 @@ data class HistoryEntry(
     /** 主机名或 IP。 */
     val host: String,
 
-    /** 端口（跨网段做了端口转发时可能不是 5000）。 */
+    /** 端口（跨网段做了端口转发时可能不是 [ProtocolPorts.TCP]）。 */
     val port: Int,
 
     /** 最后一次连接成功的时间戳（毫秒）。 */
@@ -24,7 +26,7 @@ data class HistoryEntry(
     val title: String = "",
 ) {
     /** 显示用：主机 + 端口（端口是默认端口时就不重复写出来）。 */
-    fun display(defaultPort: Int = 5000): String =
+    fun display(defaultPort: Int = ProtocolPorts.TCP): String =
         if (port == defaultPort) host else "$host:$port"
 }
 

@@ -51,7 +51,7 @@ data class LinkState(
         /** 未启动 */
         IDLE,
 
-        /** 正在监听 5000 端口，等待 Windows 连接 */
+        /** 正在监听协议端口（ProtocolPorts.TCP），等待 Windows 连接 */
         LISTENING,
 
         /** 平板正在主动连接 Windows（手动连接） */

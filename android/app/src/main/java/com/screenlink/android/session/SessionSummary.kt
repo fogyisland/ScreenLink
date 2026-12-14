@@ -1,5 +1,7 @@
 package com.screenlink.android.session
 
+import com.screenlink.android.protocol.ProtocolPorts
+
 /**
  * 一路连接的**对外快照**（给界面渲染列表用）。
  *
@@ -15,7 +17,7 @@ data class SessionSummary(
     /** 连的是哪台 Windows（IP 或主机名）。空 = 由 Windows 连进来的。 */
     val host: String = "",
 
-    /** 目标端口（跨网段转发时可能不是 5000）。0 = 未知（Windows 连进来的）。 */
+    /** 目标端口（跨网段转发时可能不是 [ProtocolPorts.TCP]）。0 = 未知（Windows 连进来的）。 */
     val port: Int = 0,
 
     /** 采集源标题（Windows 报来的窗口/会话名）。 */
@@ -41,7 +43,7 @@ data class SessionSummary(
         get() = when {
             host.isEmpty() -> ""
             port <= 0 -> host
-            port == 5000 -> host
+            port == ProtocolPorts.TCP -> host
             else -> "$host:$port"
         }
 }
