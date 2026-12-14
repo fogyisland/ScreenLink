@@ -588,7 +588,7 @@
                                                 <TextBlock Grid.Row="2" Grid.Column="2" Text="{loc:Loc Key=Main_Ov_Display}" Style="{StaticResource OvKey}"/>
                                                 <TextBlock Grid.Row="2" Grid.Column="3" x:Name="OvDisplayMode" Text="—" Style="{StaticResource StatusValue}"/>
 
-                                                <TextBlock Grid.Row="3" Grid.Column="0" Text="{loc:Loc Key=Main_Ov_WindowTitle}" Style="{StaticResource OvKey}"/>
+                                                <TextBlock Grid.Row="3" Grid.Column="0" x:Name="OvWindowTitleLabel" Text="{loc:Loc Key=Main_Ov_WindowTitle}" Style="{StaticResource OvKey}"/>
                                                 <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" x:Name="OvWindowTitle" Text="—" Style="{StaticResource StatusValue}"/>
                                             </Grid>
                                         </StackPanel>

@@ -3938,9 +3938,14 @@ public partial class MainWindow : Window
         string dm = SelectedDisplayMode();
         SetText(OvDisplayMode, dm.Length == 0 ? Loc.Get("Main_Ov_DisplayNoTakeover") : dm);
 
-        // 窗口标题（只有投窗口时才有意义）
+        // 窗口标题（只有投窗口时才有意义）—— 非窗口模式整行隐藏，
+        // 免得 overview 里出现一行没信息量的「窗口标题 —」。
         var wi = WindowList.SelectedItem as WindowItem;
-        SetText(OvWindowTitle, wi is null ? "—" : wi.Info.Title);
+        bool showTitle = RbWindow.IsChecked == true && wi is not null;
+        Visibility titleVisibility = showTitle ? Visibility.Visible : Visibility.Collapsed;
+        OvWindowTitleLabel.Visibility = titleVisibility;
+        OvWindowTitle.Visibility = titleVisibility;
+        if (showTitle) SetText(OvWindowTitle, wi!.Info.Title);
     }
 
     /// <summary>连接方式的短名（总览页空间小，长名塞不下）。</summary>
