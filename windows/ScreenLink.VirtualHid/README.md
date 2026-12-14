@@ -1,4 +1,15 @@
-# ScreenLink 虚拟 HID 键盘驱动
+# ScreenLink 虚拟 HID 键盘驱动（⚠️ 已废弃，仅作历史）
+
+> **本项目已不再使用这个驱动。** 这条 KMDF + VHF 内核路线在 2026-12-14 正式废弃：
+> 本机开了 HVCI（内存完整性），test-signed 内核镜像在 `MiVerifyImageHeader` 就被拒
+> （487 / `0xC000026C`），压根进不了 `DriverEntry`；即使换了机器，内核驱动也需要 WHQL 签名，
+> 不具备通用分发能力。
+>
+> **现在的实现**是微软官方的 **UMDF HID miniport**（`MsHidUmdf.sys` + 我们自己的
+> `ScreenLinkHidUmdf.dll`），跑在用户态，HVCI 管不到、崩了只重启宿主、不可能蓝屏。
+> 详见 `../ScreenLink.VirtualHidUmdf/README.md` 和 `../../AGENTS.md` 第五节。
+>
+> 下面保留的是 12-04 时的 VHF 方案记录，用来说明"为什么放弃了这条路"，**不要照着做**。
 
 ## 它解决什么
 

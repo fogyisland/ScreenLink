@@ -53,7 +53,7 @@ ScreenLink.Service.exe   （Session 0，LocalSystem，常驻）
 
 `WTSGetActiveConsoleSessionId()` 返回的是**物理控制台**会话。
 在 RDP 场景下它指向一个没人登录的会话（state=1 `WTSDisconnected`），
-而真正的使用者��在 RDP 会话里（state=0 `WTSActive`）。
+而真正的使用者在 RDP 会话里（state=0 `WTSActive`）。
 
 正确做法：遍历所有会话，挑**能拿到用户令牌**的那个。
 
@@ -1137,27 +1137,31 @@ windows/ScreenLink.Windows.Core/Input/
   HidKeyboardMap.cs       VK/Unicode → HID 用法（美式布局降维）
   InputInjectorFactory.cs  按配置选后端
 
-windows/ScreenLink.VirtualHid/    内核驱动（KMDF + VHF 虚拟 HID 键盘）
+windows/ScreenLink.VirtualHid/         旧的内核驱动（KMDF + VHF）—— **已废弃**
+windows/ScreenLink.VirtualHidUmdf/    现在的驱动：UMDF HID miniport（MsHidUmdf + ScreenLinkHidUmdf.dll）
+                                      构建脚本 build-umdf.ps1，装/卸走 VirtualHidDriverInstaller
 ```
 
 `LinkSessionRunner` 只认 `IInputInjector` 接口，切换后端不用改业务代码。
 
 **注入通道用的是 HID 的 feature 报告**（不是自定义 IOCTL）：
-驱动暴露一个标准 HID 键盘（**没有 Report ID**，否则 kbdhid 不认）+
-一个厂商自定义的 feature 报告（8 字节，Report ID = 0），
-用户态用 `HidD_SetFeature` 把"当前按下的键"送进去。
-原因：自定义 IOCTL 需要设备接口，而定义 `WDF_DEVICE_INTERFACE_CONFIG` 的那个头文件
-**不在 NuGet 版 WDK 里**（见 `windows/ScreenLink.VirtualHid/README.md`）。
+驱动暴露一个标准 HID 键盘 + 一个厂商自定义的 feature 报告，
+用户态用 `HidD_SetFeature` 把"当前按下的键"送进去，能在安全桌面（登录界面 / UAC）打字。
 
-⚠️ **找 HID 设备不能走"枚举 GUID_DEVINTERFACE_HID 设备接口"那条路**：
-本机（Windows 11 build 26300）上 `SetupDiGetDeviceInterfaceDetail` 一律返回
-`ERROR_INVALID_USER_BUFFER(1784)`，一条路径都拿不到。
-改走 **HIDClass 类枚举 + 由实例 ID 拼路径**：
-`SetupDiGetClassDevs(HIDClass)` → 取实例 ID（形如 `HID\VID_534C&PID_0001\...`）
-→ 拼成 `\\?\HID#VID_534C&PID_0001#...#{4D1E55B2-F16F-11CF-88CB-001111000030}`
-→ `CreateFile` + `HidD_GetAttributes` 确认 VID/PID。
+⚠️ **所有报告都带 1 字节 report ID 前缀**：Input 9 / Feature 9 / Output 2 字节。
+`HidD_SetFeature` 必须传 **9 字节**（传 8 → `err=87`）。
+旧文档曾写"没有 Report ID / 8 字节"，那是废弃的 KMDF+VHF 路线，不要照着做。
 
-（顺便记一笔：`GUID_DEVINTERFACE_HID` 是 `{4D1E55B2-**F16F**-11CF-...}`，
+⚠️ **找设备必须走接口 GUID + `DIGCF_DEVICEINTERFACE`（0x12）**：
+本机（Windows 11 build 26300）上曾出现过 `SetupDiGetDeviceInterfaceDetail`
+一律返回 `ERROR_INVALID_USER_BUFFER(1784)` 的情况，于是改走 HIDClass 类枚举 +
+实例 ID 拼路径。后来查明是 `SP_DEVICE_INTERFACE_DETAIL_DATA.cbSize` 没设对。
+现在走接口枚举，设备实例 ID 形如 `HID\HIDCLASS\1&<hash>&<n>&0000`，
+**不含 VID/PID**（mshidumdf 路线不再生成 `HID\VID_534C&PID_0001\`），
+按实例 ID 字符串找设备的代码一律失效；VID/PID 只能靠 `HidD_GetAttributes` 确认。
+打开设备用 `GENERIC_WRITE`（`GENERIC_READ` / `READ|WRITE` 一律 `err=5 ACCESS_DENIED`）。
+
+（顺带记一笔：`GUID_DEVINTERFACE_HID` 是 `{4D1E55B2-**F16F**-11CF-...}`，
 写成 `F16D` 就一条 HID 设备都找不到 —— 这个坑踩过一次了。）
 
 ### 自动降级 / 自动升级
@@ -1186,20 +1190,29 @@ windows/ScreenLink.VirtualHid/    内核驱动（KMDF + VHF 虚拟 HID 键盘）
 
 ### 当前进度（2026-12-03）
 
-| 部分 | 状态 |
-|---|---|
-| 抽象层（两种后端 + 配置 + 自动降级/升级） | ✅ 完成并验证 |
-| HID 键位映射（VK/Unicode → HID 用法） | ✅ 完成，36 条映射自检全对（`MfTest hidmap`） |
-| 用户态客户端（找设备 + `HidD_SetFeature`） | ✅ 完成（驱动不在时自动退回 SendInput）；**修了两个真 bug**：① `GUID_DEVINTERFACE_HID` 写成了 `F16D`（正确是 `F16F`），② `SetupDiGetDeviceInterfaceDetail` 在本机一律返回 1784，改走 HIDClass 类枚举 + 实例 ID 拼路径 |
-| 内核驱动源码 | ✅ 改成 **KMDF + VHF**（比 KMDF HID minidriver 简单得多：`vhf.h` 在 Windows SDK 里，`vhfkm.lib` 在 WDK 里，不用写 HID minidriver 那一套） |
-| 编译出 `.sys` | ✅ **完成**（33 KB）。NuGet 的 `Microsoft.Windows.SDK.CPP` + `Microsoft.Windows.WDK.x64` + Zig 自带的 `zig cc`，`build.ps1` 全自动（下载 → 打补丁 → 编译 → 链接 → 自签名） |
-| 签名 + 装驱动包 | ✅ 完成（`Inf2Cat` 生成 catalog + `signtool` 签名 + `pnputil /add-driver`，装成 `oem51.inf`） |
-| 设备节点（`root\ScreenLinkVirtualHid`） | ⏳ **还差一步：需要重启 Windows**。root 枚举的软件设备由开机时的 root 枚举器创建；本机（build 26300）上 `SetupDiCreateDeviceInfo`（devcon 用的那个 API）被系统挡住了，所有参数组合都返回 `0xE0000201`，`pnputil /add-driver` 也只报 "Unable to find any matching devices" |
-| 运行时验证（安全桌面能打字） | ⏳ 等设备节点出来之后才能验 |
+### 历史：KMDF + VHF 路线（2026-12-14 已废弃）
 
-> 也就是说：**代码、编译、签名、安装全通了**，只剩"重启一次让 Windows 把设备建出来"。
-> 驱动没装之前，行为完全不受影响（自动走 SendInput）。
-> 重启之后：代理 10 秒内自动切到虚拟 HID，日志会出现「输入注入方式: 虚拟 HID 驱动」。
+> 下表是 12-04 时的进度快照。**内核驱动路线已废弃**：本机开着 HVCI（内存完整性），
+> test-signed 内核镜像在 `MiVerifyImageHeader` 被拒（487 / `0xC000026C`），压根到不了 `DriverEntry`；
+> 而 UMDF 上层过滤器 + `vhf.sys` 又因 VHF 句柄过 IPC 回绕成 `0x00000000` 走不通。
+> 现在改走**微软官方 UMDF HID miniport**（`MsHidUmdf.sys` + 我们的 `ScreenLinkHidUmdf.dll`）。
+> 保留此表是为了说明"为什么放弃了这条路"；现状见 `windows/ScreenLink.VirtualHidUmdf/README.md`
+> 和 `AGENTS.md` 第五节。
+
+| 部分 | 当时状态 | 现在 |
+|---|---|---|
+| 抽象层（两种后端 + 配置 + 自动降级/升级） | ✅ 完成并验证 | ✅ 保留 |
+| HID 键位映射（VK/Unicode → HID 用法） | ✅ 完成，36 条映射自检全对（`MfTest hidmap`） | ✅ 保留 |
+| 用户态客户端（找设备 + `HidD_SetFeature`） | ⚠️ 当时走 HIDClass 类枚举 + 实例 ID 拼路径 | ✅ 改走接口 GUID + `DIGCF_DEVICEINTERFACE`；报告 9 字节（含 report ID） |
+| 内核驱动源码 | ✅ KMDF + VHF（比 KMDF HID minidriver 简单） | ❌ **已废弃**，改走 UMDF HID miniport |
+| 编译出 `.sys` | ✅ 完成（33 KB，NuGet WDK + Zig cc） | ✅ 改成 `build-umdf.ps1` 编用户态 DLL（cl + WDK 头文件） |
+| 签名 + 装驱动包 | ✅ `Inf2Cat` + `signtool` + `pnputil /add-driver`（`oem51.inf`） | ✅ `New-FileCatalog` + `signtool`；装/卸走 `VirtualHidDriverInstaller`（不用 pnputil / devcon） |
+| 设备节点（`root\ScreenLinkVirtualHid`） | ⏳ 当时需要重启（`SetupDiCreateDeviceInfo` 返回 `0xE0000201`） | ✅ 已修：自己实现 devcon 的两步（`DIF_REGISTERDEVICE` + `UpdateDriverForPlugAndPlayDevices`），设备改为 `Root\ScreenLinkHid`，无需重启 |
+| 运行时验证（安全桌面能打字） | ⏳ 等设备节点出来之后才能验 | ✅ `MfTest.exe hidkey` 端到端通过（NumLock LED 回传 3 次翻转） |
+
+**现在的验收信号**：驱动日志 `LED 状态回传 0x00000001` ↔ `0x00000000` 交替出现 ——
+跨会话、跨安全桌面都成立。本 shell 在 RDP 会话，`GetAsyncKeyState` 看不到按键，
+LED 回传是唯一可靠的跨会话验证。
 
 ## 平板端的显示问题排查
 
@@ -1720,7 +1733,7 @@ XAML 这类界面（Windows 登录界面就是）来得太快会把字符合并�
 | 方案 | 做法 | 需要什么 | 备注 |
 |---|---|---|---|
 | **A. 控制台自动登录**（推荐，最省事） | 注册表 `AutoAdminLogon` + 重启 | 一次性配置 | 会话一直有用户 → **登录界面根本不出现** → 投屏+交互全部正常 |
-| **B. 内核虚拟 HID 驱动** | VHF/UMDF 虚拟键盘鼠标 | **WDK + 驱动签名**（测试签名要开 `bcdedit /set testsigning on` 并重启） | 输入被内核当成真硬件，**唯一能进安全桌面**的路。ToDesk/向日葵/AnyDesk/RustDesk 都带这种驱动 |
+| **B. 虚拟 HID 驱动（UMDF 用户态）** | `MsHidUmdf.sys` + 我们的 `ScreenLinkHidUmdf.dll`（UMDF HID miniport） | **不需要 WDK 编译内核镜像、不需要开 testsigning**（HVCI 管不到用户态；正式分发仍需 attestation 签名） | 输入被系统当成真硬件，**唯一能进安全桌面**的路。ToDesk/向日葵/AnyDesk/RustDesk 都带这种驱动。旧的内核态 VHF 路线已废弃（HVCI 拒签），见 `AGENTS.md` 第五节 |
 | **C. 凭据提供程序** | 注册一个 Credential Provider DLL，让 LogonUI 在安全桌面上加载它、由它提交凭据 | 只需注册表注册（**不需要驱动、不需要签名**） | 不写密码框（XAML 的 UIA 设不了值），直接提交凭据 |
 
 我们已经把 **B 之外的所有准备工作**做完了：
@@ -2457,15 +2470,18 @@ android.widget.Button` → **一打开就崩、不断重启**。
 `.NET 8` 有 `CopyWithPrivateKey()` 能正确挂上私钥 ——
 所以证书生成改由 `MfTest.exe cert`（.NET 8）来做。
 
-还有：**别自己调 SetupAPI 建 root 设备** —— Windows 11 build 26300 一律返回
-`0xE0000205`（类未知）。用 **WDK 自带的 `devcon.exe`** 一次就成功：
-`devcon install ScreenLinkVirtualHid.inf root\ScreenLinkVirtualHid`
-→ "Device node created. Install is complete when drivers are installed..."
+> **历史记录（已废弃）**：2026-12-04 时发现"别自己调 SetupAPI 建 root 设备 ——
+> Windows 11 build 26300 一律返回 `0xE0000205`（类未知）。用 WDK 自带的 `devcon.exe` 一次就成功：
+> `devcon install ScreenLinkVirtualHid.inf root\ScreenLinkVirtualHid`。"
+> 现在**不再依赖 devcon**（非系统自带、再分发授权受限、绿色版里也没有），
+> 并且上面的 `0xE0000205` 结论后来被推翻 —— 真正原因是 `SetupDiCreateDeviceInfo`
+> 的 `DeviceName` 参数必须是 INF 里的 ClassName，不是硬件 ID；参数错位时报
+> `0xE0000201 ERROR_DEVINST_ALREADY_EXISTS`（极具误导性）。
+> 现在由 `VirtualHidDriverInstaller` 自己走 `DIF_REGISTERDEVICE` +
+> `UpdateDriverForPlugAndPlayDevices` 两步建 `Root\ScreenLinkHid`，见 AGENTS.md 第五节。
 
-最后还差一步：Windows 11 24H2+ 拒绝 2021-07-29 之后新签发的自签名内核驱动
-（除非开测试签名模式 `bcdedit /set testsigning on`）。开了之后
-"file hash could not be found" 消失，驱动变成 `CM_PROB_DRIVER_FAILED_LOAD`
-（另一个原因，见下）。
+> 同样是历史问题：Windows 11 24H2+ 拒绝 2021-07-29 之后新签发的自签名**内核**驱动
+> （除非开 `bcdedit /set testsigning on`）—— 这正是放弃内核驱动、改走 UMDF 用户态的原因之一。
 
 ### `SP_DEVINFO_DATA` 的坑
 
@@ -2553,9 +2569,15 @@ Windows → 广播 255.255.255.255:5001 + 每块网卡的定向广播
 
 ---
 
-## 虚拟 HID 驱动加载失败（487 / 0xC000026C）—— 2026-12-04 定位
+## 虚拟 HID 驱动加载失败（487 / 0xC000026C）—— 2026-12-04 定位（旧内核路线，已绕开）
 
-已排除：签名（`signtool verify /pa` → 0 错误，无 CodeIntegrity 事件）、
+> ⚠️ 这是**已废弃的内核驱动路线**的排查记录，保留作历史。
+> 根因是本机 HVCI（内存完整性）= 1，test-signed 内核镜像在 `MiVerifyImageHeader`
+> 就被拒，压根不进 `DriverEntry` —— 内核路线在这台机器上无解。
+> **现在的解法**：改走 UMDF 用户态 HID miniport（`MsHidUmdf.sys` + 我们的 DLL），
+> HVCI 管不到用户态驱动，已端到端跑通（见 AGENTS.md 第五节）。
+
+当时的排查过程：已排除签名（`signtool verify /pa` → 0 错误，无 CodeIntegrity 事件）、
 Secure Boot（关）、测试签名模式、KMDF 版本（1.33 与 1.35 都试过）、
 VHF 依赖（**不含 VHF 的最小 KMDF 驱动同样 487**）、用户态 DLL 混入
 （导入表只有 `ntoskrnl.exe` + `WDFLDR.SYS`）、`sc start` 误测 PnP 驱动

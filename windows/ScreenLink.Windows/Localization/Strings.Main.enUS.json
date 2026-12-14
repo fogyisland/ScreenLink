@@ -197,7 +197,7 @@
   "Main_Status_Title": "Status",
   "Main_SecureWarn_Title": "⚠ Tablet taps aren't reaching Windows",
   "Main_SecureWarn_Default": "Input injection failed (the cursor moves but clicks don't register).",
-  "Main_SecureWarn_Body": "Input injection failed: taps on the tablet aren't reaching Windows (the cursor moves but clicks don't register).\nThis usually happens on the Windows sign-in screen or the UAC secure desktop, where the SAS filter drops injected keystrokes.\nTo click on the sign-in screen you need the virtual HID driver (Windows side → ScreenLink\\Virtual HID driver).",
+  "Main_SecureWarn_Body": "Input injection failed: taps on the tablet aren't reaching Windows (the cursor moves but clicks don't register).\nThis usually happens on the Windows sign-in screen or the UAC secure desktop, where the SAS filter drops injected keystrokes.\nTo click on the sign-in screen you need the virtual HID driver (Windows main window → \"Input injection\" card → \"Install driver\").",
   "Main_Status_Conn": "Connection",
   "Main_Status_Transport": "Link",
   "Main_Status_Tablet": "Tablet",

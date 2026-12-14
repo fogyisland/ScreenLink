@@ -197,7 +197,7 @@
   "Main_Status_Title": "运行状态",
   "Main_SecureWarn_Title": "⚠ 平板点击没有传到 Windows",
   "Main_SecureWarn_Default": "检测到输入注入失败（鼠标能移动但点不动）。",
-  "Main_SecureWarn_Body": "检测到输入注入失败：平板上的点击没有传到 Windows（鼠标能移动但点不动）。\n这通常发生在 Windows 登录界面 / UAC 安全桌面上，SAS 过滤器会丢掉注入的按键。\n要能点登录界面，需要安装虚拟 HID 驱动（Windows 端 → ScreenLink\\虚拟 HID 驱动）。",
+  "Main_SecureWarn_Body": "检测到输入注入失败：平板上的点击没有传到 Windows（鼠标能移动但点不动）。\n这通常发生在 Windows 登录界面 / UAC 安全桌面上，SAS 过滤器会丢掉注入的按键。\n要能点登录界面，需要安装虚拟 HID 驱动（Windows 主界面 →「输入注入」卡片 →「安装驱动」）。",
   "Main_Status_Conn": "连接",
   "Main_Status_Transport": "链路",
   "Main_Status_Tablet": "平板",

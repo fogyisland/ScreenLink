@@ -138,7 +138,7 @@
   "Help_Faq_Pair_Body": "先在电脑「连接方式」页核对「配对码」卡片里的 6 位数字，在平板上照着输一遍。如果电脑上点过「重新生成」，旧码已经作废 —— 所有走 WiFi 的平板都要重新输一次（USB 不受影响）。",
   "Help_Faq_Pair_Body2": "提示「尝试次数太多」是被临时限速了（输错多次会逐次延迟），等一会儿再输即可。USB 线连接根本不需要配对码：如果 USB 也弹了配对框，说明那条链路被当成了网络链路，检查平板是不是开着「网络模式」。",
   "Help_Faq_NoClick_Title": "能移动但点不动",
-  "Help_Faq_NoClick_Body": "如果出现在 Windows 登录界面或 UAC 弹窗上：需要装虚拟 HID 驱动（Windows 端 → ScreenLink\\虚拟 HID 驱动）。",
+  "Help_Faq_NoClick_Body": "如果出现在 Windows 登录界面或 UAC 弹窗上：需要装虚拟 HID 驱动 —— 在 Windows 主界面的「输入注入」卡片里点「安装驱动」（会弹 UAC，需要管理员权限）。没装时会自动降级到 SendInput，普通桌面仍能操作。",
   "Help_Faq_NoClick_Body2": "如果出现在普通桌面上：先看平板端「触摸回传」是不是开着，再检查触摸校准有没有被调歪。",
   "Help_Faq_Offset_Title": "点了但位置偏",
   "Help_Faq_Offset_Body": "用平板端的「触摸校准」微调。两个滑块分别管横向和纵向，范围 ±5%。",

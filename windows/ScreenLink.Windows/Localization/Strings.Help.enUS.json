@@ -138,7 +138,7 @@
   "Help_Faq_Pair_Body": "Compare the 6 digits on the \"Pairing code\" card of the Windows Connection page with what you typed. If you pressed \"Regenerate\" on the PC the old code is void — every tablet that used WiFi must enter the new one (USB is unaffected).",
   "Help_Faq_Pair_Body2": "\"Too many attempts\" means you're temporarily throttled (repeated wrong entries get delayed more and more); wait a bit and try again. USB never needs a code at all, so if a pairing dialog shows up over USB, the link was treated as a network one — check whether the tablet has \"Network mode\" turned on.",
   "Help_Faq_NoClick_Title": "The cursor moves but clicks don't register",
-  "Help_Faq_NoClick_Body": "If it happens on the Windows sign-in screen or a UAC prompt: you need the virtual HID driver (Windows side → ScreenLink\\Virtual HID driver).",
+  "Help_Faq_NoClick_Body": "If it happens on the Windows sign-in screen or a UAC prompt: you need the virtual HID driver - in the Windows main window, open the \"Input injection\" card and click \"Install driver\" (a UAC prompt appears; admin rights required). Without it the app falls back to SendInput, which still works on the normal desktop.",
   "Help_Faq_NoClick_Body2": "If it happens on the normal desktop: check that \"Touch forwarding\" is on in the tablet app, then make sure touch calibration hasn't been knocked off.",
   "Help_Faq_Offset_Title": "Taps land in the wrong place",
   "Help_Faq_Offset_Body": "Fine-tune with \"Touch calibration\" on the tablet. Two sliders, horizontal and vertical, ±5% each.",
