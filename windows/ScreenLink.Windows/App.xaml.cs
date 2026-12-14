@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using ScreenLink.Windows.Core.Input;
 using ScreenLink.Windows.Localization;
 
 namespace ScreenLink.Windows;
@@ -73,6 +74,16 @@ public partial class App : System.Windows.Application
         if (e.Args.Any(a => string.Equals(a, InstallWorkerArg, StringComparison.OrdinalIgnoreCase)))
         {
             Environment.Exit(ServiceInstaller.RunWorker(e.Args));
+            return;
+        }
+
+        // ---- 提权子进程（装 / 卸虚拟 HID 驱动）----
+        // 和上面同一个理由：必须在单实例检查之前，跑完就退出，不建窗口。
+        // 界面点「安装驱动」时未提权会拉起这个分支（见 VirtualHidDriverInstaller）。
+        if (e.Args.Any(a => string.Equals(a, VirtualHidDriverInstaller.WorkerArg,
+                                          StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.Exit(VirtualHidDriverInstaller.RunWorker(e.Args));
             return;
         }
 

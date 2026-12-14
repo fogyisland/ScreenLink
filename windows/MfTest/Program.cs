@@ -288,6 +288,16 @@ internal static class Program
             return HidListTest.Run();
         }
 
+        if (args.Length > 0 && args[0] == "hidkey")
+        {
+            return HidKeyTest.Run(args);
+        }
+
+        if (args.Length > 0 && args[0] == "hiddrv")
+        {
+            return HidDriverTest.Run(args);
+        }
+
         if (args.Length > 0 && args[0] == "imgcmp")
         {
             return ImgCmp.Run(args.Skip(1).ToArray());

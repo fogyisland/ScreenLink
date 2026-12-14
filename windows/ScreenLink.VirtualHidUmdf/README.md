@@ -1,157 +1,170 @@
-# UMDF2 + VHF 虚拟 HID 驱动 —— 进展与续做指引
+# 虚拟 HID 键盘驱动（UMDF 2.0 HID miniport）
 
-> 目标：在**开着 HVCI（内存完整性）**的机器上也能用虚拟 HID 键盘
-> （登录界面 / UAC 里打字），而且**绝不可能蓝屏**。
->
-> 关键性质：**UMDF 2.0 驱动跑在用户态**（`WUDFHost.exe`）→
-> 驱动崩了只重启宿主进程，内核不受影响；HVCI 的内核代码完整性也管不到它。
-> （这正是老内核态 KMDF 驱动 `ScreenLinkVirtualHid.sys` 装不上的原因：
-> HVCI 只认正式签名，test-signed 的内核镜像在 `MiVerifyImageHeader` 就被拒，
->  返回 487 / 0xC000026C，压根走不到 DriverEntry。）
+> 用途：把平板的按键注入到 Windows，**包括登录界面 / UAC 安全桌面**
+> （那时 `SendInput` 打不进去，只有真正的 HID 设备才行）。
+
+## 为什么是 UMDF + `MsHidUmdf.sys`
+
+两条历史路线都废了，别回头：
+
+| 路线 | 为什么不行 |
+|---|---|
+| **内核态 KMDF + VHF** | 本机开着 **HVCI**（内存完整性），只认正式签名。test-signed 的内核镜像在 `MiVerifyImageHeader` 就被拒（487 / `0xC000026C`），压根走不到 `DriverEntry`。 |
+| **UMDF 上层过滤器 + `vhf.sys` 当功能驱动** | `vhf.sys` 要求连接句柄**由内核侧持有**。UMDF 进程里拿到的 `VHF_HANDLE` 过一轮 IPC 就回绕成 `0x00000000`，调用一律 `STATUS_INVALID_HANDLE`。试了两轮都撞在同一处。 |
+
+现在走的是**微软官方的 UMDF HID miniport**（和 WDK 里的
+`hid\vhidmini2\driver\umdf2` 完全一致）：`MsHidUmdf.sys` 不需要任何句柄 ——
+hidclass 的 IOCTL 由它直接转成 `DEVICE_CONTROL` 交给我们，**我们自己就是设备**。
+
+```
+Root\ScreenLinkHid              root 枚举的软件设备（Class=HIDClass）
+  |- hidclass.sys               上层：HID 类驱动，向 miniport 要描述符
+  |- MsHidUmdf.sys              功能驱动：把 hidclass 的 IOCTL 转成 DEVICE_CONTROL
+  |- WUDFRd                     下层过滤器：宿主 WUDFHost.exe，加载我们的 DLL
+  \- PDO
+     => 系统里出现 HID 键盘子设备（Class=Keyboard），实例 ID 形如
+        HID\HIDCLASS\1&<hash>&<n>&0000（**不含 VID/PID**）
+```
 
 ## 目录
 
-- `ScreenLinkVhfUmdf.c` —— 驱动源码
-- `screenlinkvhfumdf.inf` —— 安装信息（**文件名必须全小写**，见下）
-- `ScreenLinkVhfUmdf.rgs` —— makecat 的清单（**必须纯 ASCII**）
-- `build-umdf.ps1` —— 编译（MSVC + WDK）
-- `install-umdf.ps1` —— 签名 / 打包 / 安装
-
-## 2026-12-05 的进展
-
-**已经验证可行的：**
-
-1. ✅ 驱动**编译链接通过**（MSVC 14.44 + WDK，`/utf-8 /Od /GS-`，
-   链 `WdfDriverStubUm.lib` + `VhfUm.lib` + `ntdll.lib kernel32.lib`）
-2. ✅ 驱动包能装上（`pnputil` / `devcon`），设备能枚举出来
-   （`ScreenLink Virtual HID Keyboard`，`ROOT\SYSTEM\xxxx`）
-3. ✅ **DLL 被 `WUDFHost.exe` 加载过**（用户态宿主确实起来了 —— 架构验证通过）
-   ⚠️ 注意：**"加载了"不等于"跑起来了"** —— 它是在加载后**立刻崩**的（见下）。
-   之前把这条当成"架构验证通过"是乐观了：崩溃点在 `FxDriverEntryUm` 里绑 WDF 函数表的地方，
-   说明宿主确实找到了 DLL、也调了入口，但 WDF 那一层没接上。
-4. ✅ 报告描述符与老内核驱动**逐字节一致**（8 字节：修饰键 + 保留 + 6 键位），
-   将来换注入器时上层代码不用改
-
-**还没通的：**
-
-- ❌ **`WUDFHost.exe` 加载我们的 DLL 后崩溃**（用户态访问违例 `0xC0000005`）
-  - 故障模块：`screenlinkvhfumdf.dll`，异常偏移 **`0x2362`**
-  - `C:\ProgramData\Microsoft\Windows\WER\ReportArchive\AppCrash_WUDFHost.exe_*` 下有 8 份报告
-    （12:34 / 12:36 / 12:38 三批），`Sig[3]=screenlinkvhfumdf.dll`、`Sig[6]=c0000005`
-  - 反汇编 `0x2362` 是一条 `call qword ptr [r9+rax]`：
-    `r9` 来自 `.data` 里的 `WdfFunctions_02035` 指针槽，`rax = 索引 × 0xC0`
-    → **典型的"WDF 函数表没绑定/版本对不上 → 调到空指针"**
-  - 结果是设备启动失败：problem `0x1f`（`CM_PROB_FAILED_ADD`）、status `0xC0000701`，
-    重试 5 次后 Windows 放弃（系统日志事件 `10115/10116/10120`）
-- ❌ 符号链接 `\\.\ScreenLinkVhf` 建不出来（`WdfDeviceCreateSymbolicLink` 没成功）
-- ❌ 因此**还没验证过真正的按键注入**（打开设备 → 发报告 → 目标窗口收到字符）
-
-### ⚠️ 更正：UMDF 服务键**是建起来了的**
-
-之前这里写的是"UMDF 服务键没建起来（`HKLM\SYSTEM\CurrentControlSet\Services\ScreenLinkVhfUmdf`
-不存在）"—— **这个结论是错的，因为查错了地方的**。
-
-UMDF 驱动的服务键在 **WUDF 自己的分支**下，不在 `Services` 下
-（`Services` 下只有 `WUDFRd` 这个反射器、和 `vhf` 这种内核服务）：
-
-```
-HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\<服务名>
-```
-
-本机正常工作的 UMDF 驱动都是这么放的，比如 `RdpIdd` / `IddCx0102` / `HidCfu`。
-
-**证据**（`C:\Windows\INF\setupapi.dev.log` 第 63621-63623 行）：
-
-```
-inf:  AddReg: HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ScreenLinkVhfUmdf\WdfMajorVersion
-inf:  AddReg: HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ScreenLinkVhfUmdf\WdfMinorVersion
-inf:  AddReg: HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ScreenLinkVhfUmdf\ImagePath
-```
-
-说明 INF 的 `.Wdf` 段**确实被执行了**、键确实写进去了
-（后来 `pnputil /delete-driver` 时又被 Unconfigure 删掉，所以现在查不到）。
-"服务键没建 → 宿主找不到 DLL"这条推理链是错的：
-宿主**明明把 DLL 加载起来了**（否则不会有 `dll` 当故障模块的崩溃报告），
-崩在更后面的地方。
-
-### 现在的头号嫌疑：INF 声明 WDF 2.35，本机只认 2.23
-
-setupapi 日志里反复出现这条**警告**（不是错误，所以容易被忽略）：
-
-```
-! inf:  Using WDF schema version 2.23 when section requires version 2.35.
-        Section = [ScreenLinkVhf_Install.Wdf]
-```
-
-交叉对照本机所有 UMDF INF 声明的版本（`UmdfLibraryVersion`）：
-
-| 版本 | 谁在用 |
+| 文件 | 作用 |
 |---|---|
-| 1.9 / 1.11 | 一票老驱动（wpdmtp / tpmvsc / sensors…）|
-| 2.0 | miradisp / usbccid |
-| **2.15** | 绝大多数（rdpidd / hidi3c / hidbthle / hidscanner…）|
-| 2.23 | usbxhci |
-| 2.25 | hidcfu / storfwupdate / usbncmum |
-| **2.35** | **只有我们（oem31.inf）** |
+| `ScreenLinkHidUmdf.c` | 驱动源码（UMDF2 HID miniport，入口 `DllMain`） |
+| `screenlinkhidumdf.inf` | 安装信息（**文件名必须全小写**，见下） |
+| `build-umdf.ps1` | 编译 + 签名 + 打包到 `out\`（每次构建自动递增 `DriverVer`） |
+| `install-umdf.ps1` | 安装 / 卸载 / 查询的**转发脚本**（真实现见下） |
+| `out\` | 产物：`ScreenLinkHidUmdf.dll` + `.cat` + `screenlinkhidumdf.inf` |
 
-也就是说 **2.35 在这台机器上是独一份**，而 USB xHCI 这种核心驱动都只写 2.23。
-再叠加"崩溃点正是 WDF 函数表间接调用"这一条，最合理的解释是：
+## 怎么装
 
-> INF 声明 2.35 → 但本机 WDF 的 **INF 解析 schema 只到 2.23**，
-> 于是写进注册表的 `WdfMinorVersion` 跟 DLL 实际想要的
-> `WdfFunctions_02035` 对不上 → 宿主给的函数表槽位错位 → 调到空指针 → 崩。
+**不要再手动 `devcon install`**。驱动包由产品代码自己装，三个入口调的是同一份代码：
 
-（`Wdf01000.sys` 本身是 1.35、`WUDFx02000.dll` 也在，
-所以**内核平台**够新；卡的是 **INF 声明 / 函数表版本三者不一致**。）
+```powershell
+# 1) 编译 + 签名（产物在 out\）
+powershell -ExecutionPolicy Bypass -File build-umdf.ps1
 
-**所以下一步不是"把服务键建起来"，而是把三处版本统一：**
+# 2) 安装（会弹 UAC）/ 查询 / 卸载 / 一条龙自检
+powershell -ExecutionPolicy Bypass -File install-umdf.ps1 install
+powershell -ExecutionPolicy Bypass -File install-umdf.ps1 status
+powershell -ExecutionPolicy Bypass -File install-umdf.ps1 remove
+powershell -ExecutionPolicy Bypass -File install-umdf.ps1 cycle
+```
 
-1. `build-umdf.ps1` 里选 UMDF 头文件 + `WdfDriverStubUm.lib` 的版本（现在是取最大 → 2.35）
-2. INF 的 `UmdfLibraryVersion`（现在写死 2.35）
-3. 编译宏 `/DUMDF_VERSION_MINOR`（现在跟着头文件版本走）
+产品里的三个入口（都走 `windows\ScreenLink.Windows.Core\Input\VirtualHidDriverInstaller.cs`）：
 
-三者必须**完全一致**，且落到本机支持的档位上 —— 建议先试 **2.23**（xHCI 在用，最有把握），
-不行再试 2.25。改完重编 → 重装 → 立刻读一下
-`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ScreenLinkVhfUmdf\WdfMinorVersion`
-看写进去的到底是不是你要的值（这一步能直接证伪上面的推断）。
+| 入口 | 怎么调 |
+|---|---|
+| 界面「输入注入」卡片 | 「安装驱动」/「卸载驱动」按钮 |
+| 安装器（Inno Setup） | `ScreenLink.exe --install-hid-worker [--remove]` |
+| 诊断工具 | `MfTest.exe hiddrv install\|remove\|status\|cycle` |
 
-## 踩过的坑（省得再踩一遍）
+## 注入链路（已验证到端到端）
 
-| 现象 | 原因 | 解法 |
+| 环节 | 实现 |
+|---|---|
+| 用户态发键 | `VirtualHidInjector.SendKey` → `HidD_SetFeature(handle, buf, **9**)` |
+| 设备打开 | `GENERIC_WRITE (0x40000000)`。`GENERIC_READ` / `READ\|WRITE` 一律 `err=5` |
+| 设备路径 | 接口枚举（`DIGCF_PRESENT\|DIGCF_DEVICEINTERFACE`），路径**末尾带 `\kbd`** |
+| 驱动收 | `IOCTL_UMDF_HID_SET_FEATURE`，`GetXferPacketToWrite(Request, **OutputBufferLength**, &packet)` |
+| 投递 | `WdfRequestRetrieveOutputMemory` 拿 9 字节 → 写 `[0]=ID 0` + 8 字节报告 |
+| 系统处理 | win32k 收到按键 → 翻转 NumLock → 把新 LED 状态经 `SET_OUTPUT_REPORT` 发回 |
+| **验收信号** | 驱动日志 `LED 状态回传 0x00000001` ↔ `0x00000000`（跨会话、跨安全桌面都成立）|
+
+**为什么用 LED 回传做判据**：本机的 shell 在 RDP 会话，虚拟 HID 的输入进的是
+活动控制台会话 —— `GetAsyncKeyState` / `GetLastInputInfo` 看不到按键。
+LED 回传来自 win32k，是**系统侧**的确认，比"我们自己收到了请求"强得多。
+
+## 自检
+
+```powershell
+MfTest.exe hiddrv status    # 节点在不在 / 驱动加载了没 / 注入通道通不通
+MfTest.exe hidkey 3         # 按 3 次 NumLock，看驱动日志的 LED 往返
+MfTest.exe hiddrv cycle     # 卸 → 装 → hidkey，一条命令跑完
+```
+
+## 坑（都以头文件和实测为准）
+
+### 编译 / 打包
+
+- 必须 `#include <windows.h>` 在 `<wdf.h>` 之前；**不能** include `<ntddk.h>`
+- `EvtDeviceAdd` 返回 **NTSTATUS**，签名 `(WDFDRIVER, PWDFDEVICE_INIT)`
+- `WdfDriverCreate` 是 **5 参数**；`WdfDeviceInitSetFileObjectConfig` 返回 **void**
+- 没有 `DeviceGetContext` 宏 → 用全局结构体
+- **入口点必须是 `DllMain`**（UMDF2 是主机进程加载的 DLL）
+- 导入库：`WdfDriverStubUm.lib` + **`ntdll.lib kernel32.lib`**（没有 CRT）
+- 编译 `/utf-8 /Od /GS-`，**`/OUT:` 必须放在 `/link` 后面**（cl 自己会吞掉它）
+- 自己实现 `memset`/`memcpy`（本机 WDK 缺 `api-ms-win-crt-runtime-l1-1-0.lib`），
+  记得 `#pragma function(memset, memcpy)` 防止循环被优化成对自己的递归调用
+- **UMDF 版本必须钉 2.23**：本机 INF schema 只到 2.23（WDK 装了 2.35 不算数）。
+  写高了 → `WUDFHost` 加载 DLL 后立刻 `0xC0000005`，设备报 `CM_PROB_FAILED_ADD` /
+  `0xC0000701`。`setupapi.dev.log` 里 `! Using WDF schema version 2.23 when section
+  requires version 2.35` 是**警告**，极易忽略。
+- `inf2cat` / `makecat` 在本机都是坏的 → 用 `New-FileCatalog -CatalogVersion 2`
+  + `signtool /pa`
+- INF 文件名**全小写**；`Include` / `Needs` 是**单值键**，多值要写成一行逗号分隔
+- **INF 必须纯 ASCII + CRLF**（中文注释 + LF 会让 SetupAPI 报 `0xE0000228`）
+- **`DriverVer` 不递增 = 静默装不上**：`UpdateDriverForPlugAndPlayDevices` 打印成功，
+  但 DriverStore 里留着旧 DLL。`build-umdf.ps1` 每次构建自动递增。
+
+### INF 的四个 UMDF 策略（少一个 MsHidUmdf 的请求就到不了我们）
+
+| 策略 | 为什么必须 |
+|---|---|
+| `UmdfKernelModeClientPolicy=AllowKernelModeClients` | MsHidUmdf 是**内核**驱动，它的请求默认被框架拒掉 |
+| `UmdfMethodNeitherAction=Copy` | HID 的 IOCTL 全是 `METHOD_NEITHER`；这也是 `WdfRequestRetrieveInput/OutputMemory` 能拿到真实副本的前提 |
+| `UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects` | 从 hidclass / MsHidUmdf 转发来的请求可能**没有** WDFFILEOBJECT |
+| `UmdfFsContextUsePolicy=CanUseFsContext2` | 同上，file object 上下文 |
+
+### 设备 / IOCTL
+
+- **`IOCTL_UMDF_HID_READ_REPORT` 不存在**：MsHidUmdf 只转换带内嵌指针的那几个
+  （GET/SET_FEATURE、SET_OUTPUT_REPORT、GET_INPUT_REPORT），`READ_REPORT` 原样透传
+  → 只 `case IOCTL_HID_READ_REPORT`
+- **SET_FEATURE 的 report id 在 `OutputBufferLength` 里**（UMDF 不允许读输出缓冲区）；
+  用 `WdfRequestRetrieveOutputMemory` 取它必然 `0xC0000023 STATUS_BUFFER_TOO_SMALL`
+- **所有报告都带 1 字节 report ID 前缀**（描述符里没有 Report ID 指令也一样）：
+  Input 9 / Feature 9 / Output 2。所以 `HidD_SetFeature` 必须传 **9** 字节
+  （传 8 → `err=87`），驱动投递时也要在 `[0]` 写 ID 0、报告从 `[1]` 开始
+- **描述符里 `0x19,0xE0,0x00` / `0x29,0xE7,0x00` 多写那两个 `0x00` 会被当成独立
+  main item** → hidclass 解析出的 `FeatureReportByteLength` 变成 **0**，
+  `SetFeature` 直接被拒 `err=1`
+- `.rgs` 必须纯 ASCII
+- **UMDF 服务键的位置**：`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\<名>`，
+  **不在** `HKLM\SYSTEM\CurrentControlSet\Services` 下
+
+### 调试
+
+**查 UMDF 驱动的崩溃，先看 WER 的 `Report.wer`**，别只看事件日志：
+
+```
+%PROGRAMDATA%\Microsoft\Windows\WER\ReportArchive\AppCrash_WUDFHost.exe_*\Report.wer
+```
+
+里面的 `Sig[3]`（故障模块）+ `Sig[7]`（异常偏移）直接给出崩在哪一行反汇编
+（`dumpbin /disasm` 对着偏移一看就知道是哪次间接调用），比任何日志都准。
+
+驱动日志：`C:\ProgramData\ScreenLink\logs\hid-driver.log`
+
+**正常情况几乎不写日志**：只记 LED 回传（它本来就很少 —— 系统只在指示灯真的变了
+才发输出报告）和异常路径。要全量调试就把源码里的 `SL_LOG_VERBOSE_REPORT` /
+`SL_LOG_VERBOSE_IOCTL` 打开重编。
+
+### 卸载的四个坑
+
+| 坑 | 症状 | 修法 |
 |---|---|---|
-| 编译报莫名其妙的 "p 未声明" | MSVC 默认按代码页 936 读源文件，中文注释里汉字的**次字节是 0x5C（反斜杠）** → 被当续行符，把下一行吞进注释 | 编译加 **`/utf-8`** |
-| `.rgs` 里 `[CatalogFiles]` 段"消失"、条目被忽略 | 同上（makecat 是 ANSI 程序，中文注释把段头吞了） | `.rgs` **只写 ASCII** |
-| `No matching drivers found in single INF` | `[Manufacturer]` 的平台列表带了版本号（`NT$ARCH$.10.0.26300`），新版本 Windows 匹配不到 | 写成不带版本号的 `NTx86, ntamd64, ntarm64.10.0...22000` |
-| `No associated service.` | INF 缺 `[模型.NT]` 段（模型专属的 OS 段） | 每个 NT 版本的段都要挂在模型名下 |
-| coinstaller 报 **Error 87** | `UmdfLibraryVersion = $UMDFVERSION$` 是 inf2cat 的占位符，这机器的 inf2cat 坏了没人替换 | **写死版本号**（但别写成本机不认的版本，见下） |
-| `WUDFHost.exe` 一加载 DLL 就崩（`c0000005` @ `0x2362`，`call [r9+rax]`）| INF 声明 `UmdfLibraryVersion = 2.35`，本机 INF schema 只到 2.23 → WDF 函数表没绑定 → 调到空指针。日志里只有一条 `! Using WDF schema version 2.23 when section requires version 2.35` 的**警告**，极易忽略 | 三处版本统一到本机支持的档位（先试 2.23），见「现在的头号嫌疑」 |
-| `0xE000024B INF file hash is not present in catalog` | Windows 把 INF 发布到驱动库时**全小写**，catalog 成员名对不上 | INF 文件名改成全小写 `screenlinkvhfumdf.inf` |
-| `inf2cat` 任何参数都报 "Parameter format not correct" | 这机器上的 inf2cat 是坏的 | 改用 **`makecat`**（`.rgs` 清单） |
-| makecat 忽略"同一路径的第二个成员" | `[CatalogFiles]` 是 `成员名=路径`，同路径只处理一次 | 靠改 INF 文件名大小写来区分成员名 |
-| `CreateFile("\\.\ScreenLinkVhf")` → win32=2 | `WdfDeviceCreateSymbolicLink` 要 **DOS 路径** `\DosDevices\Global\...` | 别传 `\Device\...` |
-| `/OUT:` 无效、产物落到当前目录 | cl 把 `/OUT:` 当成废弃的 `/o` 选项 | 写成 `/link /OUT:...` |
-| 链接报 `memcpy`/`memset` 未解析 | 这机器的 WDK 缺 `api-ms-win-crt-runtime-l1-1-0.lib` | 驱动里自己实现这两个（配 `#pragma function` 防递归） |
+| DIF_REMOVE 前没设参数 | `0xE0000231`，看着像"设备不可移除" | 先 `SetupDiSetClassInstallParams(SP_REMOVEDEVICE_PARAMS)`，`Scope=DICS_FLAG_GLOBAL` |
+| 父设备上有 HID 子设备 | 对 `ROOT\HIDCLASS\0000` 调 DIF_REMOVE 被 PnP 否决 | **先删 `HID\HIDCLASS\1&xx&0`，再删父设备** |
+| `pnputil /delete-driver <原始名>` | "指定的文件不是安装的 OEM INF" | 它只认**发布名** `oemXX.inf` → 用 `SetupUninstallOEMInfW` |
+| `Remove()` 无条件返回成功 | 界面说"已卸载"、设备还在跑 | 结束前重新探测 `IsDevicePresent()` |
 
-## 下一步（建议按这个顺序）
+### 安装时 `0xE0000201`（`ERROR_DEVINST_ALREADY_EXISTS`）
 
-1. **统一 WDF 版本（2.35 → 2.23 或 2.25）** —— 现在真正的卡点，见上面
-   「现在的头号嫌疑」一节。三处要一起改：
-   `build-umdf.ps1` 选的 UMDF 头文件/导入库版本、INF 的 `UmdfLibraryVersion`、
-   编译宏 `/DUMDF_VERSION_MINOR`。改完重装后**先读一次
-   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ScreenLinkVhfUmdf`
-   里的 `WdfMajorVersion`/`WdfMinorVersion`/`ImagePath`** —— 这三个值对了才说明
-   版本对上了；不对的话后面全是白忙。
-2. 版本对上之后，`WUDFHost` 就能正常进 `EvtDeviceAdd` → 驱动日志
-   （`C:\ProgramData\ScreenLink\logs\vhf-driver.log`）能看到输出。
-   如果还崩，去 `%PROGRAMDATA%\Microsoft\Windows\WER\ReportArchive\AppCrash_WUDFHost.exe_*`
-   看 `Report.wer` 里的 `Sig[3]`（故障模块）和 `Sig[7]`（异常偏移）——
-   **这两个值比任何日志都准**（本节的结论就是这么拿到的）。
-3. 符号链接出来了 → 写个小客户端打开 `\\.\ScreenLinkVhf`，
-   发 `IOCTL 0x0022A000`（`CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x800, METHOD_BUFFERED, FILE_WRITE_DATA)`）
-   带 8 字节键盘报告，验证目标窗口能收到字符。
-4. 全通了之后，再把老内核驱动 `ScreenLinkVirtualHid` 换成这个（或者两条都留：
-   非 HVCI 机器用内核版，HVCI 机器用 UMDF 版）。
+`SetupDiCreateDeviceInfo` 的参数顺序是
+`(HDEVINFO, DeviceName, ClassGuid*, Description, hwndParent, flags, SP_DEVINFO_DATA*)`
+—— `DeviceName` 是 **INF 里的 ClassName**，**不是**硬件 ID；硬件 ID 是下一步
+`SetupDiSetDeviceRegistryProperty(SPDRP_HARDWAREID)` 才设的。
 
-> ⚠️ **建议在测试机/虚拟机上做剩下的接线工作**。
-> 现在这台是用户的日常机器，别拿它做内核态实验。
-> UMDF 是用户态的，理论上不会蓝屏，但 PnP/驱动安装路径仍然值得在测试机上先趟一遍。
+参数错位时错误码极具误导性，而且只有"设备节点已存在 → 走 update 分支"的机器
+才掩盖得住 —— **干净的机器第一次装必挂**。

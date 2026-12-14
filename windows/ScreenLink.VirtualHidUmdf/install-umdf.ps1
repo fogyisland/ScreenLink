@@ -1,85 +1,63 @@
-﻿# install-umdf.ps1 —— 签名 + 打包 + 安装 UMDF2+VHF 虚拟 HID 驱动
+﻿# install-umdf.ps1 —— 安装 / 卸载 / 查询虚拟 HID 驱动
+#
+# ⚠️ 这个脚本现在只是**转发**。真正的实现在产品代码里：
+#      windows\ScreenLink.Windows.Core\Input\VirtualHidDriverInstaller.cs
+#
+# 为什么转发而不是自己干
+# ----------------------
+# 以前这个脚本用 devcon + inf2cat + pnputil 拼了一套安装流程，但：
+#   * inf2cat 在这台机器上是坏的（任何参数都报 "Parameter format not correct"）
+#   * devcon 不是系统自带工具，绿色版（UP\Windows）里根本没有
+#   * 界面上点「安装驱动」时走的又是另一条路径 → 两套逻辑必然漂移
+#     （实测就漂移过：脚本装得好好的，界面装完是黄叹号）
+#
+# 现在界面 / 安装器 / 这个脚本**都调同一份代码**（MfTest.exe hiddrv 或
+# ScreenLink.exe --install-hid-worker），所以行为不可能不一致。
 #
 # 用法：
-#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1
-#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1 -Uninstall
+#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1 status    查状态
+#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1 install   安装
+#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1 remove    卸载
+#   powershell -ExecutionPolicy Bypass -File install-umdf.ps1 cycle     卸→装→按键自检
 #
-# ⚠️ 签名用的是仓库里的**测试证书**（自签名 + test mode）。
-#    正式分发必须换成 attestation 签名（微软合作伙伴中心）——
-#    见 docs/GENERALIZATION-PLAN.md「驱动分发」一节。
+# 需要先跑过 build-umdf.ps1（它会产出 out\ScreenLinkHidUmdf.dll + .cat + inf）。
+
 param(
-    [switch] $Uninstall,
-    [string] $CertPfx = "..\ScreenLink.VirtualHid\out\ScreenLinkVirtualHid.pfx",
-    [string] $CertPwd = "screenlink"
+    [ValidateSet("status", "install", "remove", "cycle")]
+    [string] $Action = "status"
 )
 
 $ErrorActionPreference = "Continue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$Root     = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Out      = Join-Path $Root "out"
-$KitsRoot = "C:\Program Files (x86)\Windows Kits\10"
-$Inf      = Join-Path $Out "ScreenLinkVhfUmdf.inf"
-$Dll      = Join-Path $Out "ScreenLinkVhfUmdf.dll"
-$Cat      = Join-Path $Out "ScreenLinkVhfUmdf.cat"
-$Devcon   = Get-ChildItem "$KitsRoot\Tools" -Recurse -Filter "devcon.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-$Inf2Cat  = Get-ChildItem "$KitsRoot\bin" -Recurse -Filter "inf2cat.exe" -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-$Signtool = Get-ChildItem "$KitsRoot\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Repo = Split-Path -Parent (Split-Path -Parent $Root)
 
-function Say($m) { Write-Host $m }
-
-# ---------- 卸载 ----------
-if ($Uninstall) {
-    Say "== 卸载 =="
-    if ($Devcon) {
-        & $Devcon.FullName remove "ScreenLinkVhf" 2>&1 | ForEach-Object { "  $_" }
-        & $Devcon.FullName remove "@Root\ScreenLinkVhf" 2>&1 | ForEach-Object { "  $_" }
-    }
-    pnputil /delete-driver ScreenLinkVhfUmdf.inf /uninstall /force 2>&1 |
-        Select-Object -First 4 | ForEach-Object { "  $($_.ToString().Trim())" }
-    Say "完成"
-    return
+# MfTest 是诊断工具集，它带着 hiddrv 子命令（走产品代码路径）
+$MfTest = Join-Path $Repo "windows\MfTest\bin\Release\net8.0-windows\win-x64\MfTest.exe"
+if (-not (Test-Path $MfTest)) {
+    Write-Host "找不到 MfTest.exe：$MfTest"
+    Write-Host "先编译诊断工具："
+    Write-Host "  cd $Repo\windows"
+    Write-Host "  dotnet build MfTest\MfTest.csproj -c Release"
+    exit 1
 }
 
-# ---------- 1) 编译 ----------
-Say "== 1) 编译 =="
-& (Join-Path $Root "build-umdf.ps1") -NoSign 2>&1 | Select-String "产物|error|LNK" |
-    ForEach-Object { "  $($_.Line.Trim())" }
-if (-not (Test-Path $Dll)) { Say "没有 $Dll，先编译"; exit 1 }
+# MfTest 从 <exe>\vhf\ 里找驱动包 → 把刚构建的产物放过去
+$MfDir = Split-Path -Parent $MfTest
+$MfVhf = Join-Path $MfDir "vhf"
+$Out   = Join-Path $Root "out"
 
-# ---------- 2) 签名 ----------
-Say "== 2) 签名 =="
-$pfxPath = if ([System.IO.Path]::IsPathRooted($CertPfx)) { $CertPfx } else { Join-Path $Root $CertPfx }
-if (-not (Test-Path $pfxPath)) { Say "找不到证书 $pfxPath"; exit 1 }
-& $Signtool.FullName sign /fd sha256 /f $pfxPath /p $CertPwd /a $Dll 2>&1 |
-    Select-Object -Last 3 | ForEach-Object { "  $($_.ToString().Trim())" }
-if ($LASTEXITCODE -ne 0) { Say "签名失败"; exit 1 }
+if (Test-Path $Out) {
+    New-Item -ItemType Directory -Force -Path $MfVhf | Out-Null
+    Copy-Item (Join-Path $Out "*") $MfVhf -Force -ErrorAction SilentlyContinue
+}
 
-# ---------- 3) inf2cat ----------
-Say "== 3) 生成 .cat =="
-Copy-Item $Inf (Join-Path $Out "ScreenLinkVhfUmdf.inf") -Force -ErrorAction SilentlyContinue
-Push-Location $Out
-& $Inf2Cat.FullName /driver:. /os:10_19H1_X64,10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64 "ScreenLinkVhfUmdf.inf" 2>&1 |
-    Select-Object -Last 6 | ForEach-Object { "  $($_.ToString().Trim())" }
-Pop-Location
-if (-not (Test-Path $Cat)) { Say "没有生成 $Cat"; exit 1 }
-Say ("  {0}  {1} 字节" -f (Split-Path $Cat -Leaf), (Get-Item $Cat).Length)
+Write-Host "== 虚拟 HID 驱动：$Action =="
+Write-Host ""
 
-# ---------- 4) 安装（root 枚举设备） ----------
-Say "== 4) 安装 =="
-Say "  devcon: $($Devcon.FullName)"
-& $Devcon.FullName install "ScreenLinkVhfUmdf.inf" "Root\ScreenLinkVhf" 2>&1 |
-    Select-Object -Last 8 | ForEach-Object { "  $($_.ToString().Trim())" }
-
-Say "== 5) 结果 =="
-Get-PnpDevice -ErrorAction SilentlyContinue |
-    Where-Object { $_.InstanceId -like "*ScreenLinkVhf*" -or $_.FriendlyName -match "ScreenLink" } |
-    ForEach-Object { "  设备: $($_.FriendlyName)  状态=$($_.Status)  问题=$($_.Problem)  Id=$($_.InstanceId)" }
-
-Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-DriverFrameworks-UserMode/Operational'; StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue |
-    Select-Object -First 6 | ForEach-Object { "  事件[$($_.Id)]: " + (($_.Message -split "`n" | Select-Object -First 1)) }
-
-Say "完成"
+# 注意：install / remove / cycle 都要管理员。没提权时
+# VirtualHidDriverInstaller 会弹 UAC 拉起自己的 --install-hid-worker 子进程，
+# 所以这个脚本本身**不需要**在管理员 shell 里跑。
+& $MfTest hiddrv $Action
+exit $LASTEXITCODE

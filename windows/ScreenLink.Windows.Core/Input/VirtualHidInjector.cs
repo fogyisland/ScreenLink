@@ -45,26 +45,39 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
     private const ushort ProductId = 0x0001;
 
     /// <summary>
-    /// 注入通道的 feature 报告 ID。
-    ///
-    /// 驱动用的报告描述符是**标准启动键盘**（不能带 Report ID，
-    /// 带了就不是 boot keyboard，Windows 的 kbdhid 不认），
-    /// 所以整份描述符里都没有 Report ID，feature 报告的 ID 就是 0。
-    ///
-    /// ⚠️ 只是**语义上**的 0：HidD_SetFeature 没有 reportId 参数，
-    ///    见 <see cref="SendFeature"/>。
-    /// </summary>
-    private const ushort ControlReportId = 0;
-
-    /// <summary>
     /// HID 设备接口的 GUID（拼路径时要用）。
     ///
     /// ⚠️ 是 <c>F16F</c>，不是 F16D —— 写错了就一条 HID 设备都找不到。
     /// </summary>
     private const string HidInterfaceGuid = "4d1e55b2-f16f-11cf-88cb-001111000030";
 
-    /// <summary>键盘报告长度：1 修饰 + 1 保留 + 6 键码。</summary>
+    /// <summary>
+    /// 键盘报告长度：1 修饰 + 1 保留 + 6 键码。
+    /// </summary>
     private const int KeyReportSize = 8;
+
+    /// <summary>
+    /// 送给 <c>HidD_SetFeature</c> 的缓冲区长度 = <see cref="KeyReportSize"/> + 1。
+    ///
+    /// # 为什么必须多 1 个字节
+    ///
+    /// 报告描述符里**没有** <c>Report ID</c> 指令（启动键盘不能有，有了 kbdhid 就不认），
+    /// 但 Windows 的 HID 栈照样**在每条报告前面保留 1 字节**当 report ID 位：
+    ///
+    ///     HidP_GetCaps 实测（MfTest / hid-diag）：
+    ///       InputReportByteLength   = 9   （8 字节键盘报告 + 1）
+    ///       FeatureReportByteLength = 9   （8 字节注入报告 + 1）
+    ///       OutputReportByteLength  = 2   （1 字节 LED     + 1）
+    ///
+    /// 所以 <c>HidD_SetFeature</c> 必须收 <b>9</b> 字节，首字节 = report ID = 0：
+    ///
+    ///     HidD_SetFeature(h, buf, 8)  → False, err=87  ERROR_INVALID_PARAMETER
+    ///     HidD_SetFeature(h, buf, 9)  → True
+    ///
+    /// ⚠️ 这个错**极难从现象上看出来**：驱动那边一行日志都没有（请求在 hidclass
+    ///    就被拒了），于是表现为"驱动装好了、IsAvailable=true、但按键完全没反应"。
+    /// </summary>
+    private const int FeatureReportSize = KeyReportSize + 1;
 
     public string Name => "虚拟HID";
 
@@ -78,6 +91,15 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
             return _available;
         }
     }
+
+    /// <summary>
+    /// 诊断用：上一次成功打开的设备路径（未探测过 / 没装驱动时为 null）。
+    ///
+    /// <c>MfTest.exe hidkey</c> 会把它打出来 —— 出问题时
+    /// "路径到底长什么样" 是最关键的一条信息
+    /// （mshidumdf 的路径末尾带 <c>\kbd</c>，跟普通 HID 设备不一样）。
+    /// </summary>
+    public static string? DevicePathForDiagnostics { get; private set; }
 
     // ------------------------------------------------------------------
     // 状态
@@ -140,11 +162,12 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
                 _pressed.Remove(usage);
             }
 
-            var report = new byte[KeyReportSize];
-            report[0] = mod;                 // 修饰键
-            report[1] = 0;                  // 保留
+            var report = new byte[FeatureReportSize];
+            report[0] = 0;                   // report ID（描述符里没有 ID 指令，恒为 0）
+            report[1] = mod;                 // 修饰键
+            report[2] = 0;                   // 保留
             for (int i = 0; i < _pressed.Count && i < 6; i++)
-                report[2 + i] = _pressed[i]; // 6 个同时按下的键
+                report[3 + i] = _pressed[i]; // 6 个同时按下的键
 
             return SendFeature(report);
         }
@@ -166,7 +189,7 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
         return SendInputFallback.SendScroll(delta);
     }
 
-    /// <summary>把 8 字节的键盘报告送进驱动的 feature 报告。</summary>
+    /// <summary>把键盘报告送进驱动的 feature 报告。</summary>
     private bool SendFeature(byte[] report)
     {
         try
@@ -178,9 +201,11 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
             //                           PVOID  ReportBuffer,
             //                           ULONG  ReportBufferLength);
             //
-            // 以前这里传的是 ControlReportId（= 0），等于把长度写成 0，
-            // 调用必然失败 → _available 被置 false → 永远退回 SendInput，
-            // 虚拟 HID 通道一次都没真正通过。
+            //   以前这里传的是 ControlReportId（= 0），等于把长度写成 0，
+            //   调用必然失败 → _available 被置 false → 永远退回 SendInput，
+            //   虚拟 HID 通道一次都没真正通过。
+            //
+            // 长度必须是 FeatureReportSize（9），见那个常量的注释。
             //
             bool ok = HidD_SetFeature(_device!, report, (uint)report.Length);
             if (!ok)
@@ -220,8 +245,23 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
                 return;
             }
 
+            //
+            // ⚠️ 只能用 GENERIC_WRITE 打开。
+            //
+            //    INF 里 Security 给的是 "D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)"，
+            //    GA = 全权限，但实测：
+            //      desiredAccess = 0              → 能打开
+            //      GENERIC_WRITE (0x40000000)     → 能打开 ← 用它
+            //      GENERIC_READ  (0x80000000)     → err=5 ACCESS_DENIED
+            //      READ|WRITE    (0xC0000000)     → err=5 ACCESS_DENIED
+            //
+            //    hidclass 对"启动键盘"的 collection 只放行写访问（读要
+            //    INJECT_EVENTS 那类特权）。HidD_SetFeature 只需要写，
+            //    所以 GENERIC_WRITE 足够 —— 用 READ|WRITE 会直接打不开，
+            //    _available 永远 false。
+            //
             var h = CreateFile(path,
-                               0xC0000000 /* GENERIC_READ | GENERIC_WRITE */,
+                               0x40000000 /* GENERIC_WRITE */,
                                3 /* FILE_SHARE_READ | FILE_SHARE_WRITE */,
                                IntPtr.Zero, 3 /* OPEN_EXISTING */,
                                0, IntPtr.Zero);
@@ -233,6 +273,7 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
             }
             _device = h;
             _available = true;
+            DevicePathForDiagnostics = path;
             _nextProbeAt = DateTime.MinValue;
         }
         catch (Exception)
@@ -246,57 +287,82 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
     /// <summary>
     /// 找到我们的虚拟 HID 键盘设备（按 VID/PID 匹配）。
     ///
-    /// ⚠️ 这里**不能**用"枚举 GUID_DEVINTERFACE_HID 设备接口"那条路：
-    ///    在 Windows 11 上 <c>SetupDiGetDeviceInterfaceDetail</c> 会返回
-    ///    ERROR_INVALID_USER_BUFFER（1784），一条路径都拿不到。
+    /// # 为什么必须走「设备接口」枚举，不能走「类枚举」
     ///
-    ///    改走**HIDClass 类枚举 + 由实例 ID 拼路径**：
-    ///    <list type="bullet">
-    ///    <item><description><c>SetupDiGetClassDevs(HIDClass)</c> 拿到 HID 类设备</description></item>
-    ///    <item><description>逐个取实例 ID（形如 <c>HID\VID_534C&amp;PID_0001\...</c>）</description></item>
-    ///    <item><description>把实例 ID 变成 HID 设备路径
-    ///        <c>\\?\HID#VID_534C&amp;PID_0001#...#{4D1E55B2-...}</c></description></item>
-    ///    <item><description>用 <c>HidD_GetAttributes</c> 确认 VID/PID 对得上</description></item>
-    ///    </list>
+    /// 这条路上踩过两个坑，改了两次才走通：
+    ///
+    /// **坑 1：`SetupDiGetClassDevs(HIDClass)` + `SetupDiGetDeviceInstanceId` 找不到设备。**
+    ///   `mshidumdf` 路线（UMDF HID miniport）生成的**子设备**实例 ID 是
+    ///   <c>HID\HIDCLASS\1&amp;2D595CA7&amp;5&amp;0000</c> —— 里面**没有 VID/PID**！
+    ///   VID/PID 只在 <c>HidD_GetAttributes</c> 里拿得到，
+    ///   硬件 ID 里是 <c>HID\VID_534C&amp;UP:0001_U:0006</c>（带用法页，不是 PID）。
+    ///   所以任何"按实例 ID 字符串找 vid_/pid_"的代码都会匹配到 0 个设备
+    ///   → <see cref="IsAvailable"/> 永远 false → 永远退回 SendInput，
+    ///   虚拟 HID 装了也等于没装（安全桌面照样打不了字）。
+    ///
+    /// **坑 2：`SetupDiGetClassDevs(接口 GUID, DIGCF_PRESENT|DIGCF_DEVICEINTERFACE)` 才对。**
+    ///   漏了 <c>DIGCF_DEVICEINTERFACE</c>（0x10）只传 0x2 时，
+    ///   <c>SetupDiGetDeviceInterfaceDetail</c> 会返回
+    ///   <c>ERROR_INVALID_USER_BUFFER (1784)</c>，一条路径都拿不到。
+    ///
+    /// # 顺手解决的两个细节
+    ///
+    /// * 路径末尾带 <c>\kbd</c>（键盘 collection 后缀）。这是 hidclass 为
+    ///   "启动键盘"子 collection 单独建的接口，**必须原样用**，
+    ///   自己拼 <c>\\?\HID#...</c> 拼不出来。
+    /// * 打开权限必须是 <c>GENERIC_WRITE</c>（0x40000000）。
+    ///   INF 里的 Security 只给了 GA（全权限）给 BA/SY/UD，但实测
+    ///   <c>GENERIC_READ</c>/<c>READ|WRITE</c> 一律 <c>err=5 ACCESS_DENIED</c>，
+    ///   而 <c>GENERIC_WRITE</c> 和 <c>desiredAccess=0</c> 都能打开。
+    ///   `HidD_SetFeature` 只需要写权限，所以用 GENERIC_WRITE。
     /// </summary>
     private static string? FindHidDevicePath()
     {
-        Guid hidClass = new("745a17a0-74d3-11d0-b6fe-00a0c90f57da");
+        Guid hidInterface = new(HidInterfaceGuid);
         IntPtr devInfo = IntPtr.Zero;
         try
         {
-            devInfo = SetupDiGetClassDevsW(ref hidClass, IntPtr.Zero, IntPtr.Zero, 0x2 /* DIGCF_PRESENT */);
+            // DIGCF_PRESENT(0x2) | DIGCF_DEVICEINTERFACE(0x10) —— 缺一不可
+            devInfo = SetupDiGetClassDevsW(ref hidInterface, IntPtr.Zero, IntPtr.Zero, 0x12);
             if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1)) return null;
 
-            for (uint d = 0; ; d++)
+            for (uint i = 0; ; i++)
             {
-                var info = new SP_DEVINFO_DATA { cbSize = Marshal.SizeOf<SP_DEVINFO_DATA>() };
+                var ifd = new SP_DEVICE_INTERFACE_DATA
+                {
+                    cbSize = Marshal.SizeOf<SP_DEVICE_INTERFACE_DATA>()
+                };
 
-                if (!SetupDiEnumDeviceInfo(devInfo, d, ref info)) return null;
+                if (!SetupDiEnumDeviceInterfaces(devInfo, IntPtr.Zero, ref hidInterface, i, ref ifd))
+                    break;   // ERROR_NO_MORE_ITEMS
 
-                var idb = new StringBuilder(300);
-                uint need;
-                if (!SetupDiGetDeviceInstanceIdW(devInfo, ref info, idb, (uint)idb.Capacity, out need))
-                    continue;
+                // 第一次调用只为拿所需长度（会返回 false + 1784，正常）
+                uint required = 0;
+                SetupDiGetDeviceInterfaceDetailW(devInfo, ref ifd, IntPtr.Zero, 0, out required, IntPtr.Zero);
+                if (required == 0) continue;
 
-                string instanceId = idb.ToString();
-                if (!instanceId.Contains("vid_" + VendorId.ToString("x4"), StringComparison.OrdinalIgnoreCase)
-                    || !instanceId.Contains("pid_" + ProductId.ToString("x4"), StringComparison.OrdinalIgnoreCase))
-                    continue;
+                IntPtr buf = Marshal.AllocHGlobal((int)required);
+                try
+                {
+                    // SP_DEVICE_INTERFACE_DETAIL_DATA.cbSize：
+                    //   x64 = 8（DWORD + 4 字节对齐余量），x86 = 6（DWORD + 2 字节 wchar）
+                    Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
 
-                string? path = BuildHidPath(instanceId);
-                if (path is null) continue;
+                    uint got;
+                    if (!SetupDiGetDeviceInterfaceDetailW(devInfo, ref ifd, buf, required, out got, IntPtr.Zero))
+                        continue;
 
-                // 打开确认一下：路径对不对、是不是我们的设备
-                using var probe = CreateFile(path, 0xC0000000, 3 /* FILE_SHARE_READ|WRITE */,
-                                           IntPtr.Zero, 3, 0, IntPtr.Zero);
-                if (probe.IsInvalid) continue;
+                    // 路径从偏移 4 开始（cbSize 后面紧跟 wchar 数组）
+                    string? path = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                    if (string.IsNullOrEmpty(path)) continue;
 
-                var attr = new HIDD_ATTRIBUTES { Size = Marshal.SizeOf<HIDD_ATTRIBUTES>() };
-                if (!HidD_GetAttributes(probe, ref attr)) continue;
-                if (attr.VendorID != VendorId || attr.ProductID != ProductId) continue;
-
-                return path;
+                    if (IsOurDevice(path))
+                        return path;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
             }
         }
         catch (Exception)
@@ -308,23 +374,26 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
             if (devInfo != IntPtr.Zero && devInfo != new IntPtr(-1))
                 SetupDiDestroyDeviceInfoList(devInfo);
         }
+
+        return null;
     }
 
     /// <summary>
-    /// 由设备实例 ID 拼出 HID 设备路径。
+    /// 打开一次 + <c>HidD_GetAttributes</c>，确认 VID/PID 是我们的。
     ///
-    /// 例：<c>USB\VID_0573&amp;PID_1573&amp;MI_03\6&amp;23293061&amp;0&amp;0003</c>
-    ///   → <c>\\?\HID#VID_0573&amp;PID_1573&amp;MI_03#6&amp;23293061&amp;0&amp;0003#{4D1E55B2-...}</c>
+    /// 这是**唯一可靠**的判定方式：mshidumdf 生成的实例 ID 里没有 VID/PID。
     /// </summary>
-    private static string? BuildHidPath(string instanceId)
+    private static bool IsOurDevice(string path)
     {
-        int slash = instanceId.IndexOf('\\');
-        if (slash < 0) return null;
+        using var probe = CreateFile(path, 0x40000000u /* GENERIC_WRITE */,
+                                    3 /* FILE_SHARE_READ|WRITE */,
+                                    IntPtr.Zero, 3 /* OPEN_EXISTING */, 0, IntPtr.Zero);
+        if (probe.IsInvalid) return false;
 
-        string rest = instanceId[(slash + 1)..].Replace('\\', '#');
-        if (rest.Length == 0) return null;
+        var attr = new HIDD_ATTRIBUTES { Size = Marshal.SizeOf<HIDD_ATTRIBUTES>() };
+        if (!HidD_GetAttributes(probe, ref attr)) return false;
 
-        return $@"\\?\HID#{rest}#{{{HidInterfaceGuid}}}";
+        return attr.VendorID == VendorId && attr.ProductID == ProductId;
     }
 
     private void CloseDevice()
@@ -353,11 +422,11 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
     // ------------------------------------------------------------------
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct SP_DEVINFO_DATA
+    private struct SP_DEVICE_INTERFACE_DATA
     {
         public int cbSize;
-        public Guid ClassGuid;
-        public uint DevInst;
+        public Guid InterfaceClassGuid;
+        public int Flags;
         public IntPtr Reserved;
     }
 
@@ -374,16 +443,18 @@ public sealed class VirtualHidInjector : IInputInjector, IDisposable
     private static extern IntPtr SetupDiGetClassDevsW(
         ref Guid classGuid, IntPtr enumerator, IntPtr hwnd, uint flags);
 
-    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiEnumDeviceInfo", ExactSpelling = true)]
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiEnumDeviceInterfaces")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetupDiEnumDeviceInfo(
-        IntPtr deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);
+    private static extern bool SetupDiEnumDeviceInterfaces(
+        IntPtr deviceInfoSet, IntPtr deviceInfoData, ref Guid interfaceClassGuid,
+        uint memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
 
-    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiGetDeviceInstanceIdW")]
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetupDiGetDeviceInstanceIdW(
-        IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData,
-        StringBuilder deviceInstanceId, uint deviceInstanceIdSize, out uint requiredSize);
+    private static extern bool SetupDiGetDeviceInterfaceDetailW(
+        IntPtr deviceInfoSet, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData,
+        IntPtr deviceInterfaceDetailData, uint deviceInterfaceDetailDataSize,
+        out uint requiredSize, IntPtr deviceInfoData);
 
     [DllImport("setupapi.dll", SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

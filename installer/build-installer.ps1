@@ -67,11 +67,21 @@ if (-not $SkipPublish) {
     $icon = Join-Path $repo 'windows\ScreenLink.Windows.Core\Assets\screenlink.ico'
     if (Test-Path $icon) { Copy-Item $icon (Join-Path $stage 'screenlink.ico') -Force }
 
-    # 可选：虚拟 HID 驱动包（UMDF2+VHF，还在接线中，装不上也没关系）
-    $vhf = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
-    if (Test-Path (Join-Path $vhf 'screenlinkvhfumdf.inf')) {
+    # 可选：虚拟 HID 驱动包（UMDF 2.0 HID miniport / mshidumdf 路线）
+    #
+    # 产物目录里有：ScreenLinkHidUmdf.dll + screenlinkhidumdf.inf + ScreenLinkHidUmdf.cat
+    # （三个都必须带上：.cat 是签名清单，缺了 SetupAPI 拒绝安装）。
+    #
+    # ⚠️ 目录名保持 vhf 是历史包袱（ScreenLink.iss 里 Tasks/Files/Check
+    #    都写死 staging\vhf），但它现在已经**不是 VHF 驱动**了 ——
+    #    是 MsHidUmdf + 我们的 UMDF miniport。改目录名要同步改 .iss。
+    $hid = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
+    if (Test-Path (Join-Path $hid 'screenlinkhidumdf.inf')) {
         Say "复制虚拟 HID 驱动包（可选组件）..."
-        Copy-Item $vhf (Join-Path $stage 'vhf') -Recurse -Force
+        Copy-Item $hid (Join-Path $stage 'vhf') -Recurse -Force
+    }
+    else {
+        Warn "虚拟 HID 驱动包还没构建（windows\ScreenLink.VirtualHidUmdf\build-umdf.ps1）"
     }
 }
 

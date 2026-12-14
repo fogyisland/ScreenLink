@@ -76,9 +76,87 @@ Type: filesandordirs; Name: "{app}"
 var
   ServiceInstalled: Boolean;
 
+(* [Files] 段里的 Check：驱动包在 staging 里就复制，没有就跳过。 *)
 function VhfFilesExist: Boolean;
 begin
-  Result := FileExists(ExpandConstant('{src}\staging\vhf\screenlinkvhfumdf.inf'));
+  Result := FileExists(ExpandConstant('{src}\staging\vhf\screenlinkhidumdf.inf'));
+end;
+
+(* 安装虚拟 HID 驱动。
+
+  ⚠️ 必须**真的调用安装逻辑**，不能只复制文件：
+     mshidumdf 路线的驱动要进 DriverStore 并生成 Root\ScreenLinkHid 设备节点，
+     只把 .dll/.inf/.cat 拷到应用目录的 vhf 子目录什么也不会发生
+     （旧版本就是这样，所以虚拟 HID 永远"装了但不生效"）。
+
+  这里调的是**程序自己的安装入口**（ScreenLink.exe --install-hid-worker）：
+     * 不用 devcon —— 它不是系统自带工具，要为它单独再分发 1 MB，
+       而且 WDK 授权对再分发有限制；
+     * 安装器本来就在管理员身份下跑，所以直接调 worker 分支，
+       不会再弹一次 UAC（那一整套适配在 VirtualHidDriverInstaller 里）。
+     详见 windows\ScreenLink.Windows.Core\Input\VirtualHidDriverInstaller.cs 的注释。
+
+  worker 把结果写进临时文件（第一行 OK / FAIL），这里只读回来记进安装日志。 *)
+procedure InstallHidDriver;
+var
+  Res: Integer;
+  Exe: String;
+  OutFile: String;
+  ResultText: AnsiString;
+begin
+  Exe := ExpandConstant('{app}\ScreenLink.exe');
+  if not FileExists(Exe) then
+  begin
+    Log('虚拟 HID：找不到 ScreenLink.exe，跳过安装');
+    Exit;
+  end;
+
+  OutFile := ExpandConstant('{tmp}\screenlink-hid-install.txt');
+  DeleteFile(OutFile);
+
+  Res := 0;
+  Exec(Exe, '--install-hid-worker --out "' + OutFile + '"',
+       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Res);
+
+  if FileExists(OutFile) then
+  begin
+    ResultText := '';
+    if not LoadStringFromFile(OutFile, ResultText) then
+      ResultText := '(读取结果文件失败)';
+    Log('虚拟 HID：安装结果 = ' + ResultText);
+    DeleteFile(OutFile);
+  end
+  else
+    Log('虚拟 HID：安装退出码 = ' + IntToStr(Res) + '（没有结果文件）');
+end;
+
+(* 卸载虚拟 HID 设备 + 驱动包。
+
+  同样交给程序自己的入口（--install-hid-worker --remove）：
+  它会先删设备节点、再循环删 DriverStore 里的每一份驱动包。
+  pnputil 直接被这里调用的话，--remove-device 在某些机器上会
+  报 "Cannot disable critical system device"，SetupAPI 路线不会。 *)
+procedure RemoveHidDriver;
+var
+  Res: Integer;
+  Exe: String;
+  OutFile: String;
+begin
+  Exe := ExpandConstant('{app}\ScreenLink.exe');
+  if not FileExists(Exe) then
+  begin
+    Log('虚拟 HID：找不到 ScreenLink.exe，跳过卸载');
+    Exit;
+  end;
+
+  OutFile := ExpandConstant('{tmp}\screenlink-hid-remove.txt');
+  DeleteFile(OutFile);
+
+  Res := 0;
+  Exec(Exe, '--install-hid-worker --remove --out "' + OutFile + '"',
+       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Res);
+  Log('虚拟 HID：卸载退出码 = ' + IntToStr(Res));
+  DeleteFile(OutFile);
 end;
 
 { 安装完：注册服务（自动启动 + 失败重启）并启动它 }
@@ -122,6 +200,11 @@ begin
     ServiceInstalled := True;
     Exec(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', '', SW_HIDE,
          ewWaitUntilTerminated, Res);
+
+    { 用户勾了"安装虚拟 HID 驱动"才装（默认不勾 —— 它需要签名，
+      没签名过的驱动在某些机器上会被 HVCI / Secure Boot 拦下） }
+    if WizardIsTaskSelected('hiddriver') then
+      InstallHidDriver;
   end;
 end;
 
@@ -145,6 +228,13 @@ begin
     Sleep(1000);
     Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE,
          ewWaitUntilTerminated, Res);
+
+    (* 装了虚拟 HID 的话一并清掉（先删设备再删驱动包，顺序不能反）。
+
+       ⚠️ 这一步必须在应用目录里的文件还在的时候做 ——
+          usUninstall 阶段文件尚未删除（Inno 在 usUninstall 之后才清目录），
+          所以 ScreenLink.exe 还能调。RemoveHidDriver 里已有 FileExists 兜底。 *)
+    RemoveHidDriver;
   end;
 end;
 

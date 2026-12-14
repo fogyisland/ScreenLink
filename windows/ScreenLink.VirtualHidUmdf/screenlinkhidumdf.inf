@@ -1,0 +1,167 @@
+;
+; screenlinkhidumdf.inf - Virtual HID keyboard (UMDF 2.0 HID miniport)
+;
+; Device stack (this is the official Microsoft shape for a UMDF virtual HID;
+; copied from hid\vhidmini2\driver\umdf2\VhidminiUm.inx -- do not change):
+;
+;     Root\ScreenLinkHid      root-enumerated software device (Class=HIDClass)
+;       |- hidclass.sys        UPPER filter: HID class driver, asks the
+;       |                      miniport for descriptors
+;       |- MsHidUmdf.sys       FUNCTION driver: converts hidclass's
+;       |                      INTERNAL_DEVICE_CONTROL into plain
+;       |                      DEVICE_CONTROL before passing it down
+;       |- WUDFRd              LOWER filter: hosts WUDFHost.exe, which loads
+;       |                      our DLL
+;       \- PDO
+;
+;       => the system gets HID\VID_534C&PID_0001 (created by hidclass from our
+;          HID_DESCRIPTOR + HID_DEVICE_ATTRIBUTES)
+;
+; Why not VHF
+; -----------
+; This directory used to be "UMDF upper filter + vhf.sys as function driver".
+; That path has a dead end under UMDF: VHF_CONFIG.FileHandle needs a file
+; handle on vhf.sys's device object, but a UMDF driver can only get a handle
+; on its OWN lower device -- in that stack it loops back to our own queue, so
+; vhf.sys rejects it with STATUS_FILE_CLOSED (0xC0000128).
+;
+; MsHidUmdf needs no handle plumbing at all: hidclass's IOCTLs are converted
+; in place into IOCTL_UMDF_HID_* and delivered straight to our
+; EvtIoDeviceControl.
+;
+; Notes that cost a lot of time:
+;
+;   1) Section names must be [xxx.NT] / [xxx.NT.hw] / [xxx.NT.Services] /
+;      [xxx.NT.Filters] / [xxx.NT.Wdf]. The install section carries the .NT
+;      decoration, so each sub-section must carry the same one -- mixing in
+;      e.g. [xxx.hw] silently drops that section (symptom: the service
+;      installs but the filter never enters the stack).
+;
+;   2) Include / Needs are SINGLE-VALUE keys: multiple INFs go on ONE line,
+;      comma separated. Writing two Include= lines keeps only the last one
+;      (setupapi.dev.log then shows fewer "Included INFs = ..." entries).
+;
+;   3) WUDFRd must be the LOWER filter, not upper. As upper it would sit above
+;      hidclass, our driver would never see the HID IOCTLs, and no keyboard
+;      would appear.
+;
+;   4) This file must be pure ASCII with CRLF line endings. SetupAPI parses
+;      INF line by line with ANSI semantics; UTF-8 comments and LF-only line
+;      endings both make it fail with "No matching drivers found in single INF"
+;      (0xE0000228) even though the file looks fine in an editor.
+;
+;   5) The file name must be all lowercase (screenlinkhidumdf.inf): Windows
+;      publishes the INF to the DriverStore in lowercase, so a camel-case
+;      name breaks the catalog member lookup
+;      ("Driver package INF file hash is not present in catalog" 0xE000024B).
+;
+; The device is root-enumerated, install it with:
+;   devcon.exe install screenlinkhidumdf.inf Root\ScreenLinkHid
+;
+[Version]
+Signature   = "$Windows NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ManufacturerName%
+CatalogFile = ScreenLinkHidUmdf.cat
+; build-umdf.ps1 rewrites the version part of this line on every build
+; (see the "bump DriverVer" step). SetupAPI refuses to replace a driver
+; whose DriverVer is not strictly newer, so a fixed version means
+; `devcon update` silently keeps the OLD DLL in the DriverStore.
+DriverVer   = 12/14/2026,1.0.347.3824
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ScreenLinkHidUmdf.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard, NTamd64
+
+[Standard.NTamd64]
+%DeviceName% = ScreenLinkHid_Install, Root\ScreenLinkHid
+
+;
+; ---- install: MsHidUmdf as function driver + WUDFRd as lower filter ----
+;
+[ScreenLinkHid_Install.NT]
+CopyFiles = UMDriverCopy
+Include   = MsHidUmdf.inf, WUDFRD.inf
+Needs     = MsHidUmdf.NT, WUDFRD_LowerFilter.NT
+
+[ScreenLinkHid_Install.NT.hw]
+Include = MsHidUmdf.inf, WUDFRD.inf
+Needs   = MsHidUmdf.NT.hw, WUDFRD_LowerFilter.NT.hw
+AddReg  = ScreenLinkHid_AddReg
+
+[ScreenLinkHid_Install.NT.Services]
+Include = MsHidUmdf.inf, WUDFRD.inf
+Needs   = MsHidUmdf.NT.Services, WUDFRD_LowerFilter.NT.Services
+
+;
+; ---- register WUDFRd as the LOWER filter (see note 3 above) ----
+;
+[ScreenLinkHid_Install.NT.Filters]
+Include = WUDFRD.inf
+Needs   = WUDFRD_LowerFilter.NT.Filters
+
+;
+; ---- UMDF driver declaration ----
+;
+; The four policies are not optional: without them MsHidUmdf cannot deliver
+; requests to us.
+;
+;   UmdfKernelModeClientPolicy=AllowKernelModeClients
+;       MsHidUmdf is a KERNEL driver; its requests are rejected by default.
+;   UmdfMethodNeitherAction=Copy
+;       HID IOCTLs are all METHOD_NEITHER; the framework rejects them by
+;       default (embedded pointers). This also decides that
+;       WdfRequestRetrieveInputMemory/OutputMemory hand us a real framework
+;       memory copy.
+;   UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+;       Some forwarded requests from hidclass / MsHidUmdf carry no
+;       WDFFILEOBJECT.
+;   UmdfFsContextUsePolicy=CanUseFsContext2
+;       The kernel stack keeps its context in FsContext2.
+;
+[ScreenLinkHid_Install.NT.Wdf]
+UmdfService                = ScreenLinkHidUmdf, ScreenLinkHid_UmdfInstall
+UmdfServiceOrder           = ScreenLinkHidUmdf
+UmdfImpersonationLevel     = Impersonation
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfMethodNeitherAction    = Copy
+UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
+UmdfFsContextUsePolicy     = CanUseFsContext2
+
+[ScreenLinkHid_UmdfInstall]
+; build-umdf.ps1 rewrites this line to match -UmdfVersion (default 2.23.0).
+; A newer version than the local INF schema supports (WDK has 2.35, this
+; machine's schema stops at 2.23) makes WUDFHost crash with 0xC0000005 right
+; after loading the DLL, while binding the WDF function table.
+UmdfLibraryVersion = 2.23.0
+ServiceBinary      = %13%\ScreenLinkHidUmdf.dll
+
+;
+; Only Administrators / SYSTEM / the WUDF host may open the device object.
+;
+; Do not tighten this to BA/SY only: the UI process runs as the logged-on
+; user, and a diagnostic tool should get a clear ACCESS_DENIED instead of
+; "device not found". UD = NT AUTHORITY\User Mode Driver (WUDF's own SID).
+; SYSTEM still gets access -- the agent runs as SYSTEM, which is the normal
+; way this feature is used.
+;
+[ScreenLinkHid_AddReg]
+HKR,,Security,"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)"
+
+[UMDriverCopy]
+ScreenLinkHidUmdf.dll
+
+[Strings]
+ManufacturerName = "ScreenLink"
+DiskName         = "ScreenLink UMDF HID Keyboard Installation Disk"
+DeviceName       = "ScreenLink Virtual HID Keyboard"

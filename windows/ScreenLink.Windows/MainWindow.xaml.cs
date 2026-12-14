@@ -534,6 +534,9 @@ public partial class MainWindow : Window
             UpdateEncoderHint();
             UpdateLinkModeUi();
             UpdateSourceHint();
+            // 虚拟 HID 卡片的文案 / 按钮是从 Loc 拿的字符串（不是绑定）→
+            // 必须清掉那次"文案没变就不重写"的缓存，否则切语言后按钮还是旧语言。
+            _hidButtonKey = "";
             UpdateVirtualHidUi();
             ApplyStatusPill();
             ApplyStatusText();
@@ -890,6 +893,23 @@ public partial class MainWindow : Window
 
     /// <summary>当前打开的「安装服务」确认窗口（null = 没开）。用来防止叠出第二个。</summary>
     private ServiceSetupWindow? _setupWindow;
+
+    // ---------- 虚拟 HID 驱动按钮的状态缓存 ----------
+    //
+    // ⚠️ 必须缓存：UpdateVirtualHidUi 每 2 秒跑一次（见 hidTimer），
+    //    每次都写 Content / Style 会让按钮闪、也会打断用户正在点的动作。
+    //    只在这两个值真的变了的时候才改控件（和 SetText 是同一套思路）。
+
+    /// <summary>上一次写进「安装驱动」按钮的资源 key（"" = 强制下次重算）。</summary>
+    private string _hidButtonKey = "";
+
+    /// <summary>上一次给「安装驱动」按钮用的样式 key（PrimaryButton / NeutralButton）。
+    /// 和 <see cref="_hidButtonKey"/> 分开记：安装完成的路径里 IsEnabled 已经是 false，
+    /// 拿 IsEnabled 判断"样式要不要换"会跳过刷新（"已安装"显示成蓝色可点 = 踩过）。</summary>
+    private string _hidButtonStyle = "";
+
+    /// <summary>上一次「卸载」按钮的可见状态。</summary>
+    private bool _hidRemoveVisible;
 
     /// <summary>
     /// 弹出「安装服务」确认窗口，返回是否装好了。
@@ -1875,7 +1895,7 @@ public partial class MainWindow : Window
     // ---------- 虚拟 HID 状态 ----------
 
     /// <summary>
-    /// 刷新"虚拟 HID"那一行。
+    /// 刷新"虚拟 HID"那一行 + 装驱动按钮的三态。
     ///
     /// 驱动没装时用 SendInput 注入 —— 普通桌面完全够用，
     /// 只有 Windows 登录界面 / UAC 弹窗才需要虚拟 HID。
@@ -1885,16 +1905,26 @@ public partial class MainWindow : Window
     {
         if (VirtualHidText is null) return;
 
-        bool available;
+        bool running = false;
+        bool present = false;
         try
         {
-            using var probe = new VirtualHidInjector();
-            available = probe.IsAvailable;
+            // ⚠️ 别再用 `new VirtualHidInjector().IsAvailable` 判"装没装"：
+            //    那个属性会真的去**打开设备接口**再 GetAttributes，
+            //    一个周期刷一次（2 秒）等于每 2 秒开关一次设备句柄。
+            //    现在拆成两个更准的查询：
+            //      IsDevicePresent  —— 设备节点在不在（SetupAPI，不打开设备）
+            //      IsDriverRunning  —— 驱动加载了没（CM_Get_DevNode_Status，看黄叹号）
+            present = VirtualHidDriverInstaller.IsDevicePresent();
+            running = VirtualHidDriverInstaller.IsDriverRunning();
         }
         catch
         {
-            available = false;
+            present = false;
+            running = false;
         }
+
+        bool available = running;
 
         SetText(VirtualHidText, available ? Loc.Get("Main_Hid_Enabled") : Loc.Get("Main_Hid_NotInstalled"));
         SetText(VirtualHidHint, available
@@ -1903,6 +1933,167 @@ public partial class MainWindow : Window
             //    登录界面上照样生效（光标跟到请求位置，偏差 1px）。
             //    所以写成条件式 —— 真点不动了才需要驱动。
             : Loc.Get("Main_Hid_HintMissing"));
+
+        // 设备节点在、但驱动没加载 = 典型的"装了但没装好"（黄叹号 / 需要重启）
+        if (present && !running)
+            SetText(VirtualHidHint, Loc.Get("Main_Hid_HintBroken"));
+
+        SetHidButtonState(running);
+    }
+
+    /// <summary>
+    /// 装驱动按钮的三态（和主按钮 <c>SetToggleState</c> 是同一套思路）。
+    ///
+    /// <list type="bullet">
+    /// <item><description>驱动包不在（这个版本没带 vhf 目录）→ 按钮不可点</description></item>
+    /// <item><description>包在、没装 → 「安装驱动」可点；不显示「卸载」</description></item>
+    /// <item><description>装了在跑 → 「安装驱动」变「已安装」不可点；显示「卸载」</description></item>
+    /// </list>
+    ///
+    /// ⚠️ 只在**状态真的变了**的时候写 Content / 样式，否则 2 秒一轮的刷新
+    ///    会把用户正在按的按钮刷得闪一下（见 <see cref="SetText"/> 的注释）。
+    /// </summary>
+    private void SetHidButtonState(bool running)
+    {
+        if (BtnInstallHid is null) return;
+
+        bool package = false;
+        try { package = VirtualHidDriverInstaller.IsPackagePresent(); }
+        catch { package = false; }
+
+        string key = running ? "Main_Hid_Btn_Installed"
+                   : package ? "Main_Hid_Btn_Install"
+                             : "Main_Hid_Btn_NoPackage";
+
+        bool enabled = !running && package;
+
+        // 文案只在 key 变了才重写（切语言时由 OnMainLanguageChanged 清缓存）
+        if (!string.Equals(_hidButtonKey, key, StringComparison.Ordinal))
+        {
+            _hidButtonKey = key;
+            BtnInstallHid.Content = Loc.Get(key);
+        }
+
+        // ⚠️ 不能只设 IsEnabled=false 就完事：默认模板的禁用态只是 Opacity 0.45，
+        //    在深色背景上仍然是蓝的，看起来还是"能点的主按钮"。
+        //    所以同时换样式（PrimaryButton 蓝 / NeutralButton 灰）。
+        //
+        //    ⚠️ 判断"样式要不要换"不能看 IsEnabled —— 安装完成的路径里
+        //    IsEnabled 已经被 OnInstallHidDriver 置成 false 了，
+        //    拿它比较会跳过样式刷新 → "已安装"显示成蓝色可点的主按钮。
+        //    单独记一份当前样式名。
+        string styleKey = enabled ? "PrimaryButton" : "NeutralButton";
+        if (!string.Equals(_hidButtonStyle, styleKey, StringComparison.Ordinal))
+        {
+            _hidButtonStyle = styleKey;
+            BtnInstallHid.IsEnabled = enabled;
+            BtnInstallHid.Style = (Style)FindResource(styleKey);
+        }
+
+        if (BtnRemoveHid is not null && _hidRemoveVisible != running)
+        {
+            _hidRemoveVisible = running;
+            BtnRemoveHid.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    // ---------- 虚拟 HID 驱动的安装 / 卸载 ----------
+
+    /// <summary>
+    /// 「安装驱动」按钮。
+    ///
+    /// 以前这个按钮不存在 —— 界面上只有一句"再装虚拟 HID 驱动"的说明，
+    /// 而**整个程序里没有任何地方能装它**：安装器只把文件拷到 <c>{app}\vhf</c>
+    /// （设备节点都没建），绿色版连拷都不拷。这就是"选了虚拟 HID 但装不上"的根因。
+    ///
+    /// 现在走 <see cref="VirtualHidDriverInstaller.InstallAsync"/>：
+    /// 未提权 → 弹 UAC 拉起自己的子进程（<c>--install-hid-worker</c>）；
+    /// 已提权 → 就地装。结果回写到日志区，用户能看到每一步。
+    /// </summary>
+    private async void OnInstallHidDriver(object sender, RoutedEventArgs e)
+    {
+        if (BtnInstallHid.IsEnabled == false) return;
+
+        BtnInstallHid.IsEnabled = false;
+        BtnInstallHid.Content = Loc.Get("Main_Hid_Btn_Working");
+        _hidButtonKey = "Main_Hid_Btn_Working";
+        AppendLog(Loc.Get("Main_Log_HidInstalling"));
+
+        var progress = new Progress<string>(line => AppendLog("  " + line));
+
+        DriverInstallResult result;
+        try
+        {
+            result = await VirtualHidDriverInstaller.InstallAsync(progress);
+        }
+        catch (Exception ex)
+        {
+            result = new DriverInstallResult(false, DriverInstallError.Unknown, ex.Message);
+        }
+
+        if (result.Success)
+        {
+            AppendLog(Loc.Get("Main_Log_HidInstallOk"));
+            if (result.RebootRequired) AppendLog(Loc.Get("Main_Log_HidReboot"));
+        }
+        else
+        {
+            string reason = Loc.Get("Main_Hid_Err_" + result.Error);
+            AppendLog(Loc.Get("Main_Log_HidInstallFail", reason));
+
+            // 详细原因（err=xx 之类）单独一行 —— 用户报问题时直接抄这一行
+            if (result.Detail.Length > 0) AppendLog("  " + result.Detail);
+        }
+
+        // 状态重新探测（别只看 result.Success：设备起来有延迟，统一走查询）
+        _hidButtonKey = "";          // 强制重算文案
+        _hidButtonStyle = "";        // 强制重算样式（含 IsEnabled）
+        UpdateVirtualHidUi();
+    }
+
+    /// <summary>
+    /// 「卸载驱动」按钮（只在装好的时候出现）。
+    ///
+    /// 真删设备节点 + 从 DriverStore 删包。用户装错了、或者想换回 SendInput，
+    /// 不用再自己去设备管理器里找。
+    /// </summary>
+    private async void OnRemoveHidDriver(object sender, RoutedEventArgs e)
+    {
+        if (BtnRemoveHid is null) return;
+        BtnRemoveHid.IsEnabled = false;
+
+        var confirm = System.Windows.MessageBox.Show(
+            Loc.Get("Main_Hid_ConfirmRemove"),
+            Loc.Get("Main_Hid_ConfirmRemoveTitle"),
+            MessageBoxButton.OKCancel, MessageBoxImage.Question);
+
+        if (confirm != MessageBoxResult.OK)
+        {
+            BtnRemoveHid.IsEnabled = true;
+            return;
+        }
+
+        AppendLog(Loc.Get("Main_Log_HidRemoving"));
+        var progress = new Progress<string>(line => AppendLog("  " + line));
+
+        DriverInstallResult result;
+        try
+        {
+            // 卸载也要管理员（SetupAPI / pnputil 都拒绝普通用户）
+            result = await VirtualHidDriverInstaller.RemoveAsync(progress);
+        }
+        catch (Exception ex)
+        {
+            result = new DriverInstallResult(false, DriverInstallError.Unknown, ex.Message);
+        }
+
+        if (result.Success) AppendLog(Loc.Get("Main_Log_HidRemoveOk"));
+        else AppendLog(Loc.Get("Main_Log_HidInstallFail", Loc.Get("Main_Hid_Err_" + result.Error)));
+
+        BtnRemoveHid.IsEnabled = true;
+        _hidButtonKey = "";
+        _hidButtonStyle = "";        // 强制重算样式（含 IsEnabled）
+        UpdateVirtualHidUi();
     }
 
 // ---------- 显示器（主屏 / 副屏） ----------

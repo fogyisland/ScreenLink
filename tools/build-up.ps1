@@ -123,10 +123,20 @@ if (-not $SkipWindows) {
     if (Test-Path $icon) { Copy-Item $icon (Join-Path $winDir 'screenlink.ico') -Force }
 
     # ---- 可选：虚拟 HID 驱动包 ----
-    $vhf = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
-    if (Test-Path (Join-Path $vhf 'screenlinkvhfumdf.inf')) {
+    #
+    # 这是"能在安全桌面打字"的唯一手段（SendInput 会被 SAS 过滤器拒掉）。
+    # 目录名沿用 vhf（历史包袱，installer\ScreenLink.iss 里写死了），
+    # 内容已经是 MsHidUmdf + 我们的 UMDF miniport，不是 VHF 了。
+    #
+    # ⚠️ 必须带上 .cat —— 没有它，SetupAPI 把驱动装进 DriverStore 时签名校验过不了。
+    #    （安装入口是程序自己的虚拟 HID 安装器，见 ScreenLink.exe --install-hid-worker。）
+    $hid = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
+    if (Test-Path (Join-Path $hid 'screenlinkhidumdf.inf')) {
         Say "复制虚拟 HID 驱动包（可选组件）..."
-        Copy-Item $vhf (Join-Path $winDir 'vhf') -Recurse -Force
+        Copy-Item $hid (Join-Path $winDir 'vhf') -Recurse -Force
+    }
+    else {
+        Warn "虚拟 HID 驱动包还没构建（windows\ScreenLink.VirtualHidUmdf\build-umdf.ps1）"
     }
 
     # ---- 清理 pdb 等调试文件 ----

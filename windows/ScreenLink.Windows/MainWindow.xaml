@@ -1108,6 +1108,29 @@
                         <TextBlock x:Name="VirtualHidHint" Style="{StaticResource CardHint}" Margin="0,6,0,0"
                                    TextWrapping="Wrap"
                                    Text="{loc:Loc Key=Main_Inject_HintDefault}"/>
+
+                        <!--
+                            装驱动的入口。
+
+                            以前这一行只是**一句说明**（"再装虚拟 HID 驱动"），
+                            但界面里没有任何地方能装 —— 用户看完提示只能自己去翻
+                            vhf 目录、或者根本不知道该做什么。测试反馈就是
+                            "选了虚拟 HID 但装不上、界面上也没入口"。
+
+                            三态（和主按钮一样的套路，见 SetHidButtonState）：
+                              * 驱动包不在   → 按钮不可点，提示"这个版本没带驱动包"
+                              * 包在、没装    → 「安装驱动」可点（会弹 UAC）
+                              * 装了在跑     → 「已安装」不可点，给个「卸载」次要按钮
+                        -->
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <Button x:Name="BtnInstallHid" HorizontalAlignment="Left"
+                                    Content="{loc:Loc Key=Main_Hid_Btn_Install}"
+                                    Click="OnInstallHidDriver"/>
+                            <Button x:Name="BtnRemoveHid" HorizontalAlignment="Left" Margin="8,0,0,0"
+                                    Content="{loc:Loc Key=Main_Hid_Btn_Remove}"
+                                    Click="OnRemoveHidDriver"
+                                    Visibility="Collapsed"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
             </StackPanel>
