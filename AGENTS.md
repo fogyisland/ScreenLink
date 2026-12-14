@@ -675,7 +675,10 @@ v1 是什么状况（留作背景）：`Hello` 只有 version + flags，没有 t
 
 另一半也修了：`FileTransferChannel` 把请求 JSON 里的 `Id` 直接拼进文件路径
 → `id = "..\..\..\..\Windows\Temp\pwned"` 能让**回执写到配置目录之外**
-（`MfTest.exe ipc` 实测 4/4 种写法都能逃逸）→ 现在 `SafeId()` 只放行 32 位十六进制。
+→ 现在 `SafeId()` 只放行 32 位十六进制。
+（⚠️ 这里的 4/4 逃逸**无法**再用 `MfTest.exe ipc` 复现 —— 那个探针已经改成
+调真实的 `BrowseResultPath()`，现在必须报"全部在目录内"。它早先自己重写了一遍
+拼接逻辑，等于在测修复前的代码，无论真实代码修没修都会报"4/4 逃逸"。）
 
 #### 5. 凭据处理
 
@@ -732,13 +735,28 @@ v1 是什么状况（留作背景）：`Hello` 只有 version + flags，没有 t
 ### 自测命令
 
 ```powershell
-MfTest.exe fname      # 文件名注入的边界值（哪些能逃出去）
+MfTest.exe fname      # 文件名注入的边界值（哪些能逃出去）——演示修复**前**的行为
 MfTest.exe fname4     # NUL 的真实后果（Move 成功但磁盘没文件 + 回 Ack）
 MfTest.exe fnamefix   # 净化后的效果（22 个用例全过）
-MfTest.exe ipc        # IPC 目录的 id 拼接能否越界
+MfTest.exe ipc        # id 净化后能否越界（调真实 BrowseResultPath，须报"全部在目录内"）
 MfTest.exe shloop     # 反向浏览回环
 python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept 线程
 ```
+
+### ⚠️ 自测**必须调真实代码**，不能自己重写一遍逻辑
+
+`MfTest.exe ipc` 曾经踩过这个坑：探针自己用 `Path.Combine(configDir, prefix + id)` 拼路径
+再判断会不会逃出去 —— 那正是**修复前**的实现。结果无论 `SafeId()` 修没修好，
+它都稳定输出「❌ 4/4 逃逸」，把一个已经修好的漏洞报成没修，还写进了 AGENTS.md。
+
+**规则**：
+
+- 探针/测试必须引用**生产代码里那个函数**（`FileTransferChannel.BrowseResultPath`、
+  `SafeFileName.Sanitize`、`SharedFolderBrowser.Resolve`…），不能复制一份逻辑过来测。
+- 例外：`fname` / `fname4` 这种**故意演示"修复前行为"**的探针可以自己写 —— 但注释和
+  AGENTS.md 里必须明说"这是修复前的样子"，别让人当成回归测试去跑。
+- 写完探针先问一句：**如果我把生产代码的修复 revert 了，这个探针会失败吗？**
+  不会 → 它测的不是生产代码。
 
 ## 六、协议与关键实现备忘
 
