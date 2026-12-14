@@ -58,6 +58,16 @@ Source: "staging\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs creat
 Source: "staging\vhf\*"; DestDir: "{app}\vhf"; Flags: ignoreversion recursesubdirs createallsubdirs; \
     Tasks: hiddriver; Check: VhfFilesExist
 
+[InstallDelete]
+; 旧版（VHF 时代）的驱动包残留。
+; 目录名 vhf 一直沿用，但里面的文件名从 ScreenLinkVhfUmdf.* 改成了
+; ScreenLinkHidUmdf.* —— 升级安装只覆盖同名文件，**不会删旧名字的文件**，
+; 于是 {app}\vhf 里会同时躺着两套。功能上不影响（代码只找
+; screenlinkhidumdf.inf），但会白占空间，也让人误以为还在用旧驱动。
+Type: files; Name: "{app}\vhf\ScreenLinkVhfUmdf.dll"
+Type: files; Name: "{app}\vhf\ScreenLinkVhfUmdf.cat"
+Type: files; Name: "{app}\vhf\screenlinkvhfumdf.inf"
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"

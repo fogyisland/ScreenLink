@@ -549,6 +549,7 @@ devcon `cmdInstall` 的两步（源码在 `setup\devcon\cmds.cpp`）直接搬了
 | **父设备上有 HID 子设备** | 对 `ROOT\HIDCLASS\0000` 调 DIF_REMOVE 被 PnP 否决 | **先删 `HID\HIDCLASS\1&xx&0`（键盘子设备），再删父设备**（`devcon remove` 也是这个顺序） |
 | **`pnputil /delete-driver <原始名>`** | "指定的文件不是安装的 OEM INF" —— 它只认**发布名** `oemXX.inf` | 改用 `SetupUninstallOEMInfW(oemXX.inf, SUOI_FORCEDELETE)`；找发布名按 **INF 文件内容**匹配（每份 oemXX.inf 是原 INF 拷贝，含硬件 ID），别解析 `pnputil /enum-drivers` 的文本（中文系统是 GBK） |
 | **`Remove()` 无条件返回成功** | 界面显示"已卸载"、设备还在跑（用户以为卸掉了，实际什么都没做） | 结束前重新探测 `IsDevicePresent()`，还在 → `DeviceRemoveFailed` + 详情 |
+| **`DIF_REMOVE` 偶发失败把设备搞成半坏状态** | `hiddrv cycle` 卸载步失败 → HID 子设备被删掉、父设备 `ROOT\HIDCLASS\0000` 还在且 `Status: Started`，但 `hidlist` 枚举到 0 个接口、`IsAvailable=False`（`hidkey` 直接报"先把驱动装上"）。此时 `hiddrv remove` / `devcon disable` / `devcon remove` **全部失败**（`0xE0000231 = ERROR_DEVINST_NOT_DISABLED`），因为 WUDFHost 还持着 DLL 句柄 | **只终止加载了我们 DLL 的那个 WUDFHost 进程**（`tasklist /m` 找含 `screenlinkhidumdf.dll` 的 PID；本机实测是 8228，另一个 14108 是 RDP display 的，**别杀**）→ 设备自动重新枚举、子设备回来、新宿主起来 → `hidkey` 恢复通过。比"重启整机"温和得多，也比重装驱动可靠 |
 
 另：**`SetupDiCreateDeviceInfo` 的参数顺序** —— `(HDEVINFO, DeviceName, ClassGuid*, Description, hwndParent, flags, SP_DEVINFO_DATA*)`，
 `DeviceName` 是 **INF 里的 ClassName**，不是硬件 ID；硬件 ID 是下一步

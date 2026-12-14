@@ -133,7 +133,20 @@ if (-not $SkipWindows) {
     $hid = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
     if (Test-Path (Join-Path $hid 'screenlinkhidumdf.inf')) {
         Say "复制虚拟 HID 驱动包（可选组件）..."
-        Copy-Item $hid (Join-Path $winDir 'vhf') -Recurse -Force
+        # ⚠️ 只拷这三个文件，不用 -Recurse 整目录拷：out\ 里混进旧名字的
+        #    文件（ScreenLinkVhfUmdf.*）或 .obj/.lib 中间产物时，会静默进绿色版。
+        $hidFiles = @('ScreenLinkHidUmdf.dll', 'screenlinkhidumdf.inf', 'ScreenLinkHidUmdf.cat')
+        $dstVhf = Join-Path $winDir 'vhf'
+        New-Item -ItemType Directory -Force -Path $dstVhf | Out-Null
+        foreach ($n in $hidFiles) {
+            $s = Join-Path $hid $n
+            if (Test-Path $s) { Copy-Item $s (Join-Path $dstVhf $n) -Force }
+            else { Warn "驱动包缺少 $n" }
+        }
+        $extra = Get-ChildItem $hid -File | Where-Object { $_.Name -notin $hidFiles }
+        if ($extra) {
+            Warn ("out\ 里有非预期文件（不会被打包）: " + (($extra | ForEach-Object { $_.Name }) -join ', '))
+        }
     }
     else {
         Warn "虚拟 HID 驱动包还没构建（windows\ScreenLink.VirtualHidUmdf\build-umdf.ps1）"
