@@ -103,15 +103,20 @@ public static class CaptureTargetFactory
     {
         "TextInputHost", "ShellExperienceHost", "SearchHost", "SearchApp",
         "WindowsShellExperienceHost", "ApplicationFrameHost", "SystemInputBox",
+        // GPU / 游戏全屏透明覆盖层（PrintWindow 抓出来永远是全黑）
+        "NVIDIA Overlay", "NVIDIA Share", "nvsphelper64", "NVIDIA Web Helper",
+        "GameBar", "GameOverlayUI", "Overwolf", "RTSS", "RadeonSoftware",
     };
 
-    /// <summary>窗口是不是系统 UI 外壳。</summary>
+    /// <summary>窗口是不是系统 UI 外壳或透明覆盖层。</summary>
     public static bool IsHelperWindow(WindowInfo w) =>
         HelperProcesses.Contains(w.ProcessName, StringComparer.OrdinalIgnoreCase)
         // 桌面窗口（Program Manager）只画壁纸和图标，
         // 抓它看不到上面盖着的应用窗口 —— 也不值得投。
         || w.Title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)
-        || w.Title.Equals("Windows 输入体验", StringComparison.OrdinalIgnoreCase);
+        || w.Title.Equals("Windows 输入体验", StringComparison.OrdinalIgnoreCase)
+        || w.Title.Contains("GeForce Overlay", StringComparison.OrdinalIgnoreCase)
+        || w.Title.Contains("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 从可见窗口里挑一个值得投的。

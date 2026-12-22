@@ -465,6 +465,15 @@ internal static class Program
             {
                 try
                 {
+                    // 界面控制信号（每 1 秒响应一次，不必干等 10 秒统计周期）：
+                    //   rescan-displays.flag  → 重新扫描显示器并立刻刷健康文件
+                    //   extend-display.flag   → 一键切换到扩展副屏模式并自动选中副屏
+                    if (TryRescanDisplays(runner))
+                        WriteAgentHealth(runner);
+
+                    if (await TryExtendDisplayAsync(runner, options))
+                        WriteAgentHealth(runner);
+
                     // 浏览平板文件（列目录 / 下载）：也要在这里轮询，
                     // 因为只有代理持有链路。
                     // 每个请求一个文件，全取走（用户可能同时点了几个）。
@@ -611,33 +620,7 @@ internal static class Program
                 //    （health 停更 → 服务可能误判"控制台没画面" → 退回 RDP 会话）。
                 try
                 {
-                    var size = runner.VideoSize;
-                    var disp = ReadDisplayInfo();
-                    SessionCatalog.WriteHealth(
-                        GetCurrentSessionId(),
-                        runner.FramesSent > 0,
-                        runner.FramesSent > 0 ? "" : "尚未采到任何画面",
-                        fps: runner.MeasuredFps,
-                        width: size.Width,
-                        height: size.Height,
-                        encoder: runner.EncoderName,
-                        framesSent: runner.FramesSent,
-                        deviceName: runner.TabletDisplayName,
-                        onSecureDesktop: ScreenLink.Windows.Core.Capture.ScreenCapture.IsOnSecureDesktop(),
-                        hidAvailable: runner.IsHidAvailable,
-                        injectionTried: runner.InputInjectionTried,
-                        injectionWorks: runner.InputInjectionWorks,
-                        transport: runner.ActiveTransport,
-                        displayMode: disp.Mode,
-                        displayModes: disp.Modes,
-                        encoderHardware: runner.EncoderIsHardware,
-                        linkConnected: runner.IsLinkConnected,
-                        disconnectKind: runner.LastDisconnectKind.ToString(),
-                        disconnectReason: runner.LastDisconnectReason,
-                        peers: runner.BroadcastPeers,
-                        broadcastMode: runner.BroadcastMode,
-                        receiveDirectory: FileTransferChannel.ReceiveDirectory,
-                        displays: _agentDisplays);
+                    WriteAgentHealth(runner);
                 }
                 catch (Exception ex) { Log($"上报健康状态失败: {ex.Message}"); }
 
@@ -744,11 +727,28 @@ internal static class Program
                 runner.CaptureThreads = now.CaptureThreads;
                 Log($"配置变化：采集线程 → {now.CaptureThreads}");
             }
-            if (!string.Equals(now.Source, last.Source, StringComparison.OrdinalIgnoreCase))
+            // 采集源或目标参数变化（以前只比对 Source，导致同在 display 模式下切主屏/副屏、
+            // 或同在 window/region 模式下改窗口/区域完全不生效！）
+            bool targetChanged =
+                !string.Equals(now.Source, last.Source, StringComparison.OrdinalIgnoreCase) ||
+                now.DisplayIndex != last.DisplayIndex ||
+                !string.Equals(now.DisplayName, last.DisplayName, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(now.WindowTitle, last.WindowTitle, StringComparison.OrdinalIgnoreCase) ||
+                now.Region.X != last.Region.X ||
+                now.Region.Y != last.Region.Y ||
+                now.Region.Width != last.Region.Width ||
+                now.Region.Height != last.Region.Height;
+
+            if (targetChanged)
             {
-                // 采集源变了 → 重新解析（窗口可能还没开，工厂内部会重试）
                 runner.Target = CaptureTargetFactory.Create(now, Log);
-                Log($"配置变化：采集源 → {now.Source}（{runner.Target.Title}）");
+                Log($"配置变化：采集目标 → {now.Source}（{runner.Target.Title}）");
+            }
+
+            if (!string.Equals(now.InputMethod, last.InputMethod, StringComparison.OrdinalIgnoreCase))
+            {
+                runner.UseInputMethod(now.InputMethod);
+                Log($"配置变化：输入注入方式 → {now.InputMethod}");
             }
 
             // 链路模式 / 平板地址
@@ -812,6 +812,17 @@ internal static class Program
             last.BroadcastMode = now.BroadcastMode;
             last.BroadcastMaxPeers = now.BroadcastMaxPeers;
             last.Source = now.Source;
+            last.DisplayIndex = now.DisplayIndex;
+            last.DisplayName = now.DisplayName;
+            last.WindowTitle = now.WindowTitle;
+            last.Region = new RegionOptions
+            {
+                X = now.Region.X,
+                Y = now.Region.Y,
+                Width = now.Region.Width,
+                Height = now.Region.Height,
+            };
+            last.InputMethod = now.InputMethod;
             last.Encoder = now.Encoder;
             last.RateControl = now.RateControl;
             last.EncoderQuality = now.EncoderQuality;
@@ -1221,6 +1232,43 @@ internal static class Program
         }
     }
 
+    /// <summary>把代理当前的健康状态和显示拓扑写入 agent-health.txt。</summary>
+    private static void WriteAgentHealth(LinkSessionRunner runner)
+    {
+        var size = runner.VideoSize;
+        var disp = ReadDisplayInfo();
+        var topo = DisplayTopologyManager.GetStatus();
+        SessionCatalog.WriteHealth(
+            GetCurrentSessionId(),
+            runner.FramesSent > 0,
+            runner.FramesSent > 0 ? "" : "尚未采到任何画面",
+            fps: runner.MeasuredFps,
+            width: size.Width,
+            height: size.Height,
+            encoder: runner.EncoderName,
+            framesSent: runner.FramesSent,
+            deviceName: runner.TabletDisplayName,
+            onSecureDesktop: ScreenLink.Windows.Core.Capture.ScreenCapture.IsOnSecureDesktop(),
+            hidAvailable: runner.IsHidAvailable,
+            injectionTried: runner.InputInjectionTried,
+            injectionWorks: runner.InputInjectionWorks,
+            transport: runner.ActiveTransport,
+            displayMode: disp.Mode,
+            displayModes: disp.Modes,
+            encoderHardware: runner.EncoderIsHardware,
+            linkConnected: runner.IsLinkConnected,
+            disconnectKind: runner.LastDisconnectKind.ToString(),
+            disconnectReason: runner.LastDisconnectReason,
+            peers: runner.BroadcastPeers,
+            broadcastMode: runner.BroadcastMode,
+            receiveDirectory: FileTransferChannel.ReceiveDirectory,
+            displays: _agentDisplays,
+            displayTopology: topo.Mode.ToString(),
+            hasVirtualDisplay: topo.HasVirtualDisplayDriver,
+            hasInactiveDisplay: topo.HasInactiveDisplay,
+            virtualDisplayName: topo.VirtualDisplayName);
+    }
+
     /// <summary>
     /// 处理 Windows 界面写下来的「重新扫描显示器」请求。
     ///
@@ -1228,19 +1276,63 @@ internal static class Program
     /// 代理做完会：①把新列表推给平板（协议 DisplayList）；
     /// ②通过 DisplaysChanged 事件更新缓存，下一轮健康上报就把新列表带给界面。
     /// </summary>
-    private static void TryRescanDisplays(LinkSessionRunner runner)
+    private static bool TryRescanDisplays(LinkSessionRunner runner)
     {
         string flag = Path.Combine(OptionsStore.ConfigDirectory, "rescan-displays.flag");
         try
         {
-            if (!File.Exists(flag)) return;
+            if (!File.Exists(flag)) return false;
             File.Delete(flag);        // 一次性请求，先删再干（干失败了也不重复触发）
             Log("收到界面请求：重新扫描显示器");
-            _ = runner.RefreshDisplaysAsync();
+            runner.RefreshDisplaysAsync().GetAwaiter().GetResult();
+            return true;
         }
         catch (Exception ex)
         {
             Log($"处理扫描显示器请求失败: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 处理 Windows 界面写下来的「一键切换扩展副屏」请求。
+    /// 必须在代理（交互式会话）里执行 <c>SetDisplayConfig(SDC_TOPOLOGY_EXTEND)</c>，
+    /// 成功后自动将采集源切到副屏并持久化到 screenlink.json。
+    /// </summary>
+    private static async Task<bool> TryExtendDisplayAsync(LinkSessionRunner runner, ServiceOptions lastOptions)
+    {
+        string flag = Path.Combine(OptionsStore.ConfigDirectory, "extend-display.flag");
+        try
+        {
+            if (!File.Exists(flag)) return false;
+            File.Delete(flag);
+            Log("收到界面请求：一键启用扩展副屏模式");
+
+            var (ok, secondary, detail) = await runner.EnableExtendedSecondaryDisplayAsync();
+            if (ok && secondary is not null)
+            {
+                var cfg = OptionsStore.Load();
+                cfg.Source = "display";
+                cfg.DisplayIndex = secondary.Index;
+                cfg.DisplayName = secondary.DeviceName;
+                OptionsStore.TrySave(cfg);
+
+                // 同步更新 lastOptions，避免下一轮 ApplyConfigChanges 重复重建目标
+                lastOptions.Source = cfg.Source;
+                lastOptions.DisplayIndex = cfg.DisplayIndex;
+                lastOptions.DisplayName = cfg.DisplayName;
+                Log($"扩展副屏配置已保存：{secondary.DeviceName} ({secondary.Width}×{secondary.Height})");
+            }
+            else
+            {
+                Log($"启用扩展副屏未成功：{detail}");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"处理扩展副屏请求失败: {ex.Message}");
+            return false;
         }
     }
 

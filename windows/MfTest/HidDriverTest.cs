@@ -41,11 +41,36 @@ internal static class HidDriverTest
                 return DoRemove();
             case "cycle":
                 return DoCycle();
+            case "signtest":
+                return DoSignTest(args);
             default:
                 Console.WriteLine($"  未知子命令: {command}");
-                Console.WriteLine("  可用: status / install / remove / cycle");
+                Console.WriteLine("  可用: status / install / remove / cycle / signtest [dllPath] [infPath]");
                 return 2;
         }
+    }
+
+    private static int DoSignTest(string[] args)
+    {
+        string dllPath = args.Length > 2
+            ? args[2]
+            : Path.Combine(AppContext.BaseDirectory, "ScreenLink.Windows.Core.dll");
+        string infPath = args.Length > 3
+            ? args[3]
+            : Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "ScreenLink.VirtualHidUmdf", "screenlinkhidumdf.inf"));
+        if (!File.Exists(infPath))
+        {
+            infPath = VirtualHidDriverInstaller.FindInfPath() ?? infPath;
+        }
+
+        Console.WriteLine($"  测试 DLL: {dllPath}");
+        Console.WriteLine($"  测试 INF: {infPath}");
+        bool ok = VirtualHidDriverInstaller.SelfTestLocalSign(
+            dllPath, infPath, line => Console.WriteLine("    " + line));
+        Console.WriteLine($"  结果: {(ok ? "通过" : "失败")}");
+        return ok ? 0 : 1;
     }
 
     private static void DumpProbe()

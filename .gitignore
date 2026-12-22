@@ -58,6 +58,7 @@ android/.gradle/
 # ══════════════════════════════════════════════════════════════
 windows/ScreenLink.VirtualHid/out/
 windows/ScreenLink.VirtualHidUmdf/out/
+windows/ScreenLink.VirtualDisplay/out/
 windows/ScreenLink.VirtualHid/compat/
 windows/ScreenLink.VirtualHid/minimal/
 

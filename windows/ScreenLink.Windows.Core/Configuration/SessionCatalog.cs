@@ -258,6 +258,18 @@ public static class SessionCatalog
         /// </summary>
         public List<HealthDisplay> Displays { get; set; } = new();
 
+        /// <summary>代理会话当前的显示拓扑（Single / InternalOnly / Clone / Extend）。</summary>
+        public string DisplayTopology { get; set; } = "";
+
+        /// <summary>代理会话里是否检测到虚拟显示器驱动（IddCx 等）。</summary>
+        public bool HasVirtualDisplay { get; set; }
+
+        /// <summary>代理会话里是否存在尚未点亮/未扩展的显示器。</summary>
+        public bool HasInactiveDisplay { get; set; }
+
+        /// <summary>检测到的虚拟显示器名称（若存在）。</summary>
+        public string VirtualDisplayName { get; set; } = "";
+
         /// <summary>
         /// 当前实际用的编码器**是不是硬件编码**。
         ///
@@ -316,7 +328,11 @@ public static class SessionCatalog
                                     List<Transport.PeerInfo>? peers = null,
                                     bool broadcastMode = false,
                                     string receiveDirectory = "",
-                                     IReadOnlyList<HealthDisplay>? displays = null)
+                                     IReadOnlyList<HealthDisplay>? displays = null,
+                                     string displayTopology = "",
+                                     bool hasVirtualDisplay = false,
+                                     bool hasInactiveDisplay = false,
+                                     string virtualDisplayName = "")
     {
         try
         {
@@ -358,6 +374,10 @@ public static class SessionCatalog
                     Height = d.Height,
                     IsPrimary = d.IsPrimary,
                 }).ToList() ?? new List<HealthDisplay>(),
+                DisplayTopology = displayTopology ?? "",
+                HasVirtualDisplay = hasVirtualDisplay,
+                HasInactiveDisplay = hasInactiveDisplay,
+                VirtualDisplayName = virtualDisplayName ?? "",
             };
             File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
         }

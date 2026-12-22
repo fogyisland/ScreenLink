@@ -10,7 +10,7 @@ namespace ScreenLink.Windows.Core.Interop;
 /// 用于设置编码器的 codec 私有属性（码率、GOP、Profile 等）。
 /// </summary>
 [ComImport]
-[Guid("b4c70001-901d-31ce-a241-85dc8fa0bf41")]
+[Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da")]
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface ICodecAPI
 {

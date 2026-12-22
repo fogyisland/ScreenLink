@@ -47,6 +47,11 @@ public partial class MainWindow : Window
     /// </summary>
     private string _loadedSource = "";
     private bool _sourceTouched;
+    private int _savedDisplayIndex = -1;
+    private string _savedDisplayName = "";
+    private bool _displayTouched;
+    private string _savedWindowTitle = "";
+    private ScreenLink.Windows.Core.Configuration.SessionCatalog.Health? _lastHealth;
 
     // ------------------------------------------------------------------
     // 快捷键命令
@@ -538,6 +543,7 @@ public partial class MainWindow : Window
             // 必须清掉那次"文案没变就不重写"的缓存，否则切语言后按钮还是旧语言。
             _hidButtonKey = "";
             UpdateVirtualHidUi();
+            UpdateExtendDisplayUi(_lastHealth);
             ApplyStatusPill();
             ApplyStatusText();
             ApplyToggleTexts();
@@ -768,6 +774,9 @@ public partial class MainWindow : Window
         InitMaxResCombo();
         InitEncoderCombos();
         InitLinkModeCombo();
+        // 显示器下拉框（主屏 / 副屏）—— 必须在 ReloadOptionsFromDisk() **之前**填好，
+        // 否则 ApplyOptionsToUi 找不到对应项，已保存的副屏选择会被覆盖成主屏。
+        InitDisplayCombo();
         _uiReady = true;
 
         // 设置以**磁盘上的配置文件**为准（服务和代理读的是同一个文件）
@@ -783,10 +792,6 @@ public partial class MainWindow : Window
         InitPresetCombo();
         UpdatePresetSelection();
 
-        // 显示器下拉框（主屏 / 副屏）—— 必须在套用配置**之前**填好，
-        // 否则 ApplyOptionsToUi 找不到对应项。
-        InitDisplayCombo();
-
         // 日志区默认折叠（标题栏上显示最后一条日志）
         ApplyLogCollapsed();
 
@@ -794,8 +799,9 @@ public partial class MainWindow : Window
         InitBook();
         ShowBookPageImmediate(0);
 
-        // 虚拟 HID 驱动在不在（用户最常问的就是这个）
+        // 虚拟 HID 驱动与扩展副屏状态
         UpdateVirtualHidUi();
+        UpdateExtendDisplayUi(_lastHealth);
 
         // ─────────────────────────────────────────────────────────────
         // 服务判定 —— 这是整个程序的启动主流程
@@ -1121,11 +1127,13 @@ public partial class MainWindow : Window
         try
         {
             var health = ScreenLink.Windows.Core.Configuration.SessionCatalog.ReadHealth(15_000);
+            _lastHealth = health;
             if (health is null)
             {
                 if (!healthStale)
                 {
                     healthStale = true;
+                    UpdateExtendDisplayUi(null);
                     // 代理都不在了 → 没有"断开原因"可显示（它写不出来了）。
                     // 提示框必须收起来，否则会一直挂着一条早就不成立的故障说明。
                     if (DisconnectWarnBox is not null)
@@ -1160,7 +1168,7 @@ public partial class MainWindow : Window
             RefreshDisplayModeUi(health);
 
             // ⚠️ 显示器列表变化时**刷新下拉框** ——
-            //    代理会话里插拔了显示器 / 用户点了「扫描」之后，
+            //    代理会话里插拔了显示器 / 用户点了「扫描」/ 切了扩展模式之后，
             //    新的列表会写进健康文件；这里检测到就重建下拉，
             //    否则用户看到的还是旧列表（P1 的另一半）。
             string displaysKey = string.Join("|", health.Displays.Select(d =>
@@ -1170,10 +1178,19 @@ public partial class MainWindow : Window
                 _lastHealthDisplaysKey = displaysKey;
                 if (health.Displays.Count > 0 && DisplayCombo is not null)
                 {
-                    int? preserve = (DisplayCombo.SelectedItem as DisplayChoice)?.Index;
-                    InitDisplayCombo(preserve);
+                    // 若用户还没手工改过下拉框，优先恢复配置文件里保存的副屏选择
+                    int? preserve = _displayTouched
+                        ? (DisplayCombo.SelectedItem as DisplayChoice)?.Index
+                        : (_savedDisplayIndex >= 0 ? _savedDisplayIndex : (DisplayCombo.SelectedItem as DisplayChoice)?.Index);
+
+                    bool prevReady = _uiReady;
+                    _uiReady = false;
+                    try { InitDisplayCombo(preserve, _displayTouched ? null : _savedDisplayName); }
+                    finally { _uiReady = prevReady; }
                 }
             }
+
+            UpdateExtendDisplayUi(health);
 
             // ─────────────────────────────────────────────────────────────
             // 「停在登录界面，点不动」警告
@@ -1613,8 +1630,16 @@ public partial class MainWindow : Window
             //    运行形态就从"服务抓 Session 0"悄悄变成"代理抓交互式桌面"了。
             _loadedSource = o.Source ?? "screen";
             _sourceTouched = false;
+            _savedDisplayIndex = o.DisplayIndex;
+            _savedDisplayName = o.DisplayName ?? "";
+            _displayTouched = false;
+            _savedWindowTitle = o.WindowTitle ?? "";
 
-            if (src == "window") RbWindow.IsChecked = true;
+            if (src == "window")
+            {
+                RbWindow.IsChecked = true;
+                SelectSavedWindowInCombo();
+            }
             else if (src == "region")
             {
                 RbRegion.IsChecked = true;
@@ -1713,7 +1738,12 @@ public partial class MainWindow : Window
             // 共享目录（平板浏览电脑文件）
             o.SharedFolders = _shareFolders.ToList();
 
-            if (RbWindow.IsChecked == true) o.Source = "window";
+            if (RbWindow.IsChecked == true)
+            {
+                o.Source = "window";
+                var wi = WindowList.SelectedItem as WindowItem;
+                o.WindowTitle = wi?.Info.Title ?? _savedWindowTitle;
+            }
             else if (RbRegion.IsChecked == true)
             {
                 o.Source = "region";
@@ -1845,6 +1875,7 @@ public partial class MainWindow : Window
         if (!_uiReady) return;
         if (WindowList.SelectedItem is not WindowItem item) return;
 
+        _savedWindowTitle = item.Info.Title;
         RegionX.Text = item.Info.Left.ToString();
         RegionY.Text = item.Info.Top.ToString();
         RegionW.Text = item.Info.Width.ToString();
@@ -1852,6 +1883,24 @@ public partial class MainWindow : Window
 
         UpdateOverviewUi();
         ApplyTargetToRunner();
+        ScheduleSave(Loc.Get("Main_What_Window"));
+    }
+
+    private void SelectSavedWindowInCombo()
+    {
+        if (WindowList?.ItemsSource is not IEnumerable<WindowItem> items) return;
+        if (string.IsNullOrWhiteSpace(_savedWindowTitle)) return;
+        var match = items.FirstOrDefault(w =>
+            w.Info.Title.Contains(_savedWindowTitle, StringComparison.OrdinalIgnoreCase));
+        if (match is not null) WindowList.SelectedItem = match;
+    }
+
+    private void OnRegionChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+        UpdateOverviewUi();
+        ApplyTargetToRunner();
+        ScheduleSave(Loc.Get("Main_What_Region"));
     }
 
     /// <summary>
@@ -1883,8 +1932,16 @@ public partial class MainWindow : Window
 
             if (!IsLoaded) return;
 
-            WindowList.ItemsSource = items;
-            if (items.Count > 0) WindowList.SelectedIndex = 0;
+            bool prevReady = _uiReady;
+            _uiReady = false;
+            try
+            {
+                WindowList.ItemsSource = items;
+                if (items.Count > 0) WindowList.SelectedIndex = 0;
+                SelectSavedWindowInCombo();
+            }
+            finally { _uiReady = prevReady; }
+            UpdateOverviewUi();
         }
         catch (Exception ex)
         {
@@ -2145,7 +2202,7 @@ public partial class MainWindow : Window
     /// ⚠️ 切换语言时要重跑一遍（<see cref="OnMainLanguageChanged"/>），
     ///    所以这里用 <paramref name="preserveIndex"/> 保住当前选中的那块屏。
     /// </summary>
-    private void InitDisplayCombo(int? preserveIndex = null)
+    private void InitDisplayCombo(int? preserveIndex = null, string? preserveDeviceName = null)
     {
         if (DisplayCombo is null) return;
 
@@ -2213,12 +2270,18 @@ public partial class MainWindow : Window
         // 显示文字走 DisplayChoice.ToString()（见那里的注释）
 
         // 默认选第一块已连接的显示器（没有就整个桌面）；
-        // 重建时按序号保住用户原来选的那块屏
+        // 重建时按序号或设备名保住用户原来选的那块屏
         int defaultIdx = items.Count > 1 ? 1 : 0;
         if (preserveIndex is int want)
         {
             int found = items.FindIndex(i => i.Index == want);
             if (found >= 0) defaultIdx = found;
+        }
+        if (defaultIdx == (items.Count > 1 ? 1 : 0) && !string.IsNullOrWhiteSpace(preserveDeviceName))
+        {
+            int byName = items.FindIndex(i =>
+                i.DeviceName.Contains(preserveDeviceName, StringComparison.OrdinalIgnoreCase));
+            if (byName >= 0) defaultIdx = byName;
         }
         DisplayCombo.SelectedIndex = defaultIdx;
         UpdateDisplayHint();
@@ -2246,9 +2309,300 @@ public partial class MainWindow : Window
     private void OnDisplaySelected(object sender, SelectionChangedEventArgs e)
     {
         if (!_uiReady || DisplayCombo is null) return;
+        _displayTouched = true;
+        var sel = DisplayCombo.SelectedItem as DisplayChoice;
+        _savedDisplayIndex = sel?.Index ?? -1;
+        _savedDisplayName = sel?.DeviceName ?? "";
         UpdateDisplayHint();
         ApplyTargetToRunner();
         SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
+    }
+
+    // ---------- 扩展副屏模式（第二块独立屏幕 / 虚拟显示器） ----------
+
+    private void UpdateExtendDisplayUi(ScreenLink.Windows.Core.Configuration.SessionCatalog.Health? health)
+    {
+        if (ExtendStatusText is null || ExtendHintText is null) return;
+
+        string topoName;
+        bool hasVirtual;
+        string virtualName;
+        bool hasInactive;
+        string secondaryDetail = "";
+
+        if (health is not null && !string.IsNullOrEmpty(health.DisplayTopology))
+        {
+            topoName = health.DisplayTopology;
+            hasVirtual = health.HasVirtualDisplay;
+            virtualName = health.VirtualDisplayName ?? "";
+            hasInactive = health.HasInactiveDisplay;
+            var sec = health.Displays.FirstOrDefault(d => !d.IsPrimary && d.Width > 0 && d.Height > 0);
+            if (sec is not null) secondaryDetail = $"{sec.Width}×{sec.Height}";
+        }
+        else
+        {
+            var local = DisplayTopologyManager.GetStatus();
+            topoName = local.Mode.ToString();
+            hasVirtual = local.HasVirtualDisplayDriver;
+            virtualName = local.VirtualDisplayName;
+            hasInactive = local.HasInactiveDisplay;
+            if (local.SecondaryDisplay is { } sec) secondaryDetail = $"{sec.Width}×{sec.Height}";
+        }
+
+        string statusText = topoName switch
+        {
+            nameof(DisplayTopologyMode.Extend) => secondaryDetail.Length > 0
+                ? Loc.Get("Main_Extend_Status_Extend", secondaryDetail)
+                : Loc.Get("Main_Extend_Status_ExtendGeneric"),
+            nameof(DisplayTopologyMode.Clone) => Loc.Get("Main_Extend_Status_Clone"),
+            nameof(DisplayTopologyMode.InternalOnly) => Loc.Get("Main_Extend_Status_InternalOnly"),
+            _ => Loc.Get("Main_Extend_Status_Single"),
+        };
+
+        bool hasBundledVdd = VirtualDisplayDriverInstaller.IsBundledPackagePresent();
+        string hintText = topoName switch
+        {
+            nameof(DisplayTopologyMode.Extend) => Loc.Get("Main_Extend_Hint_Extend"),
+            nameof(DisplayTopologyMode.Clone) or nameof(DisplayTopologyMode.InternalOnly) =>
+                Loc.Get("Main_Extend_Hint_CanSwitch"),
+            _ when hasVirtual => Loc.Get("Main_Extend_Hint_HasVdd",
+                string.IsNullOrEmpty(virtualName) ? "IddCx" : virtualName),
+            _ when hasInactive => Loc.Get("Main_Extend_Hint_CanSwitch"),
+            _ when hasBundledVdd => Loc.Get("Main_Extend_Hint_BundledVdd"),
+            _ => Loc.Get("Main_Extend_Hint_NeedVdd"),
+        };
+
+        SetText(ExtendStatusText, statusText);
+        ExtendStatusText.Foreground = topoName == nameof(DisplayTopologyMode.Extend)
+            ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7F, 0xD1, 0xA0))
+            : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF0, 0xB2, 0x7A));
+        SetText(ExtendHintText, hintText);
+
+        if (BtnInstallVdd is not null && BtnInstallVdd.IsEnabled)
+        {
+            BtnInstallVdd.Content = hasBundledVdd
+                ? Loc.Get("Main_Extend_Btn_InstallVddBundled")
+                : Loc.Get("Main_Extend_Btn_InstallVdd");
+        }
+    }
+
+    private async void OnEnableExtendDisplay(object sender, RoutedEventArgs e)
+    {
+        if (BtnEnableExtend is null) return;
+
+        // 单屏且未装虚拟显示器驱动时：若程序包已内置驱动，直接引导一键自动安装，避免点完"看似没反应"
+        var curTopo = _lastHealth?.DisplayTopology;
+        bool hasVdd = _lastHealth is not null
+            ? (_lastHealth.HasVirtualDisplay || _lastHealth.HasInactiveDisplay)
+            : (DisplayTopologyManager.GetStatus() is { } st && (st.HasVirtualDisplayDriver || st.HasInactiveDisplay || st.HasSecondary));
+        bool isSingle = string.IsNullOrEmpty(curTopo)
+            ? DisplayTopologyManager.GetStatus().Mode == DisplayTopologyMode.Single
+            : curTopo == nameof(DisplayTopologyMode.Single);
+
+        if (isSingle && !hasVdd)
+        {
+            if (VirtualDisplayDriverInstaller.IsBundledPackagePresent())
+            {
+                var confirm = System.Windows.MessageBox.Show(
+                    this,
+                    Loc.Get("Main_Extend_AutoInstallPrompt"),
+                    Loc.Get("Main_Extend_Title"),
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (confirm == MessageBoxResult.Yes)
+                {
+                    OnInstallVirtualDisplay(this, new RoutedEventArgs());
+                }
+                return;
+            }
+            else
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    Loc.Get("Main_Extend_Hint_NeedVdd"),
+                    Loc.Get("Main_Extend_Title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+        }
+
+        BtnEnableExtend.IsEnabled = false;
+        BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Working");
+
+        try
+        {
+            if (ServiceRunningCached())
+            {
+                // 服务模式：写 flag 交给跑在控制台/交互式会话里的 Agent 执行 SetDisplayConfig
+                string flag = Path.Combine(
+                    ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigDirectory,
+                    "extend-display.flag");
+                Directory.CreateDirectory(Path.GetDirectoryName(flag)!);
+                File.WriteAllText(flag, "1");
+                AppendLog(Loc.Get("Main_Log_ExtendRequested"));
+
+                // 等待 Agent 切换并回写配置与健康文件（约 1~3 秒）
+                await Task.Delay(2500);
+                ReloadOptionsFromDisk();
+                RefreshRemoteStatus();
+            }
+            else
+            {
+                // 本地模式：直接调用 CCD API 切换扩展显示并选中副屏
+                var result = await Task.Run(() =>
+                {
+                    bool ok = DisplayTopologyManager.EnsureExtendedSecondaryDisplay(out var sec, out string detail);
+                    return (ok, sec, detail);
+                });
+
+                if (result.ok && result.sec is not null)
+                {
+                    AppendLog(Loc.Get("Main_Log_ExtendSuccess", result.detail));
+                    bool prev = _uiReady;
+                    _uiReady = false;
+                    try
+                    {
+                        InitDisplayCombo(result.sec.Index, result.sec.DeviceName);
+                        RbDisplay.IsChecked = true;
+                        _sourceTouched = true;
+                        _displayTouched = true;
+                        _savedDisplayIndex = result.sec.Index;
+                        _savedDisplayName = result.sec.DeviceName;
+                    }
+                    finally { _uiReady = prev; }
+                    UpdateSourceHint();
+                    ApplyTargetToRunner();
+                    SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
+                }
+                else
+                {
+                    AppendLog(Loc.Get("Main_Log_ExtendFailed", result.detail));
+                    System.Windows.MessageBox.Show(
+                        this,
+                        result.detail,
+                        Loc.Get("Main_Extend_Title"),
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+                UpdateExtendDisplayUi(_lastHealth);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_ExtendFailed", ex.Message));
+        }
+        finally
+        {
+            BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Enable");
+            BtnEnableExtend.IsEnabled = true;
+        }
+    }
+
+    private async void OnInstallVirtualDisplay(object sender, RoutedEventArgs e)
+    {
+        if (BtnInstallVdd is null) return;
+
+        // 优先使用程序包内置的 vdd\ 驱动（全自动，不弹文件选择框）；仅在未内置时才弹文件选择框
+        string? pkg = VirtualDisplayDriverInstaller.FindBundledInf();
+        if (pkg is null)
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = Loc.Get("Main_Extend_PickVddTitle"),
+                Filter = "Virtual Display Driver (*.inf;*.msi;*.exe)|*.inf;*.msi;*.exe|All files (*.*)|*.*",
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            pkg = dlg.FileName;
+        }
+
+        BtnInstallVdd.IsEnabled = false;
+        BtnInstallVdd.Content = Loc.Get("Main_Hid_Btn_Working");
+        AppendLog(Loc.Get("Main_Log_VddInstalling", pkg));
+
+        try
+        {
+            var progress = new Progress<string>(line => AppendLog("  " + line));
+            var result = await VirtualDisplayDriverInstaller.InstallAsync(pkg, progress);
+            if (result.Success)
+            {
+                AppendLog(Loc.Get("Main_Log_VddInstallOk"));
+                if (result.RebootRequired) AppendLog(Loc.Get("Main_Log_VddReboot"));
+
+                // 给 Windows PnP 一点时间初始化虚拟显示器，再自动切到扩展副屏并扫描
+                await Task.Delay(1800);
+                RefreshRemoteStatus();
+                UpdateExtendDisplayUi(_lastHealth);
+
+                // 恢复按钮后直接触发扩展副屏切换（跳过单屏确认弹窗）
+                if (ServiceRunningCached())
+                {
+                    string flag = Path.Combine(
+                        ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigDirectory,
+                        "extend-display.flag");
+                    Directory.CreateDirectory(Path.GetDirectoryName(flag)!);
+                    File.WriteAllText(flag, "1");
+                    await Task.Delay(2500);
+                    ReloadOptionsFromDisk();
+                    RefreshRemoteStatus();
+                }
+                else
+                {
+                    var ext = await Task.Run(() =>
+                    {
+                        bool ok = DisplayTopologyManager.EnsureExtendedSecondaryDisplay(out var sec, out string detail);
+                        return (ok, sec, detail);
+                    });
+                    if (ext.ok && ext.sec is not null)
+                    {
+                        bool prev = _uiReady;
+                        _uiReady = false;
+                        try
+                        {
+                            InitDisplayCombo(ext.sec.Index, ext.sec.DeviceName);
+                            RbDisplay.IsChecked = true;
+                            _sourceTouched = true;
+                            _displayTouched = true;
+                            _savedDisplayIndex = ext.sec.Index;
+                            _savedDisplayName = ext.sec.DeviceName;
+                        }
+                        finally { _uiReady = prev; }
+                        UpdateSourceHint();
+                        ApplyTargetToRunner();
+                        SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
+                    }
+                }
+                UpdateExtendDisplayUi(_lastHealth);
+
+                System.Windows.MessageBox.Show(
+                    this,
+                    result.RebootRequired
+                        ? Loc.Get("Main_Log_VddReboot")
+                        : Loc.Get("Main_Log_VddInstallOk"),
+                    Loc.Get("Main_Extend_Title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            else
+            {
+                AppendLog(Loc.Get("Main_Log_VddInstallFail", result.Message));
+                System.Windows.MessageBox.Show(
+                    this,
+                    Loc.Get("Main_Log_VddInstallFail", result.Message),
+                    Loc.Get("Main_Extend_Title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_VddInstallFail", ex.Message));
+        }
+        finally
+        {
+            BtnInstallVdd.IsEnabled = true;
+            UpdateExtendDisplayUi(_lastHealth);
+        }
     }
 
     /// <summary>
@@ -2290,9 +2644,9 @@ public partial class MainWindow : Window
 
     private static readonly QualityPreset[] QualityPresets =
     {
-        new("Main_Preset_PowerSave_Name", "Main_Preset_PowerSave_Hint", 15, 3, 1280, 720),
-        new("Main_Preset_Balanced_Name", "Main_Preset_Balanced_Hint", 30, 6, 1920, 1080),
-        new("Main_Preset_High_Name", "Main_Preset_High_Hint", 60, 20, 3840, 2160),
+        new("Main_Preset_PowerSave_Name", "Main_Preset_PowerSave_Hint", 15, 4, 1280, 720),
+        new("Main_Preset_Balanced_Name", "Main_Preset_Balanced_Hint", 60, 16, 2560, 1440),
+        new("Main_Preset_High_Name", "Main_Preset_High_Hint", 60, 30, 3840, 2160),
         new("Main_Preset_Custom_Name", "Main_Preset_Custom_Hint", 0, 0, 0, 0),
     };
 
@@ -2437,7 +2791,9 @@ public partial class MainWindow : Window
 
         WindowList.Visibility = isWindow ? Visibility.Visible : Visibility.Collapsed;
         RegionBox.Visibility = isRegion ? Visibility.Visible : Visibility.Collapsed;
-        DisplayCombo.Visibility = isDisplay ? Visibility.Visible : Visibility.Collapsed;
+        // ⚠️ 必须整行隐藏 DisplayPickRow，而不仅是 DisplayCombo —— 否则「扫描」按钮会悬空露在界面上
+        if (DisplayPickRow is not null)
+            DisplayPickRow.Visibility = isDisplay ? Visibility.Visible : Visibility.Collapsed;
         DisplayHint.Visibility = isDisplay ? Visibility.Visible : Visibility.Collapsed;
 
         RegionX.IsEnabled = isRegion;
@@ -3253,6 +3609,10 @@ public partial class MainWindow : Window
             WifiPort = linkOpts.WifiPort,
             DiscoveryPort = linkOpts.DiscoveryPort,
             DiscoveryTimeoutMs = linkOpts.DiscoveryTimeoutMs,
+            BroadcastMode = linkOpts.BroadcastMode,
+            BroadcastMaxPeers = linkOpts.BroadcastMaxPeers,
+            PairingCode = linkOpts.PairingCode,
+            DeviceIdHex = linkOpts.DeviceId,
             AndroidPackage = linkOpts.AndroidPackage,
             AndroidActivity = linkOpts.AndroidActivity,
         };

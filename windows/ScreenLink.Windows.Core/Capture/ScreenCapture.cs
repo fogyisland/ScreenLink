@@ -234,6 +234,7 @@ public sealed class ScreenCapture : IDisposable
         {
             if (hWnd == desktop) return true;
             if (!Win32.IsWindowVisible(hWnd)) return true;
+            if (Win32.IsOverlayOrCloakedWindow(hWnd)) return true;
 
             int len = Win32.GetWindowTextLength(hWnd);
             if (len <= 0) return true;
@@ -342,9 +343,27 @@ public sealed class ScreenCapture : IDisposable
     public static bool IsBlank(byte[]? nv12)
     {
         if (nv12 is null || nv12.Length == 0) return true;
-
-        // 只看 Y 平面（亮度），跳过色度平面
         int ySize = (nv12.Length / 3) * 2;
+        return IsBlankLuma(nv12, ySize);
+    }
+
+    /// <summary>
+    /// 按实际帧尺寸 <paramref name="width"/>×<paramref name="height"/> 判断一帧 NV12 是否全黑。
+    ///
+    /// ⚠️ 复用池里的缓冲数组长度常大于当前帧的 <c>width * height * 3 / 2</c>
+    ///    （例如缩小输出时，数组仍是原分辨率尺寸）。必须只扫描前 <c>width * height</c> 字节的
+    ///    Y 亮度平面，否则会越界读到后面值为 128 的 UV 色度平面，导致全黑帧永远被误判为“不黑”。
+    /// </summary>
+    public static bool IsBlank(byte[]? nv12, int width, int height)
+    {
+        if (nv12 is null || nv12.Length == 0 || width <= 0 || height <= 0) return true;
+        int ySize = Math.Min(nv12.Length, width * height);
+        return IsBlankLuma(nv12, ySize);
+    }
+
+    private static bool IsBlankLuma(byte[] nv12, int ySize)
+    {
+        if (ySize <= 0) return true;
         int step = Math.Max(1, ySize / 4096);
         int sum = 0, n = 0;
         for (int i = 0; i < ySize; i += step)
@@ -384,7 +403,7 @@ public sealed class ScreenCapture : IDisposable
             var (outW, outH) = ComputeOutputSize(srcWidth, srcHeight, maxWidth, maxHeight);
 
             _engine.UpdateParameters(x, y, srcWidth, srcHeight, outW, outH, sharpen);
-            _engine.TargetFps = Math.Clamp(targetFps, 5, 60);
+            _engine.TargetFps = Math.Clamp(targetFps, 5, 90);
             _engine.ThreadCount = CaptureThreads;
 
             var (nv12, w, h) = _engine.TryTakeFrame();
@@ -777,6 +796,7 @@ public sealed class ScreenCapture : IDisposable
                 BgraToNv12(_bgra, _nv12, outW, outH, srcWidth, srcHeight);
             }
 
+            LastTimings = $"窗口采集 (PrintWindow {srcWidth}×{srcHeight} → {outW}×{outH})";
             outWidth = outW;
             outHeight = outH;
             return _nv12;
@@ -943,6 +963,198 @@ public sealed class ScreenCapture : IDisposable
     /// <param name="width">输出宽度。</param>
     /// <param name="height">输出高度。</param>
     /// <param name="srcStride">源每行的字节数（= 源宽 × 4）。</param>
+    // 融合面积平均（Area-Box）缩放 + NV12 转换的水平区间查表缓存（避免每帧分配数组）
+    private static readonly object _fusedScaleLock = new();
+    private static int[]? _fusedX0;
+    private static int[]? _fusedX1;
+    private static int _fusedSrcW, _fusedDstW;
+
+    // 预计算定点数倒数表 inv[n] = round(65536 / n)，消除像素内循环的整数除法
+    private static readonly int[] _invTable64 = BuildInvTable64();
+    private static int[] BuildInvTable64()
+    {
+        var t = new int[65];
+        t[0] = 0;
+        for (int i = 1; i < t.Length; i++) t[i] = (65536 + i / 2) / i;
+        return t;
+    }
+
+    /// <summary>
+    /// **融合多线程面积平均（Area-Box）缩放 + BGRA → NV12**（直接从显存/DIB 指针读取，零中间缓冲）。
+    ///
+    /// 为什么用 Area-Box 而不是 2×2 双线性：
+    ///   在高分屏（如 2880×1800 → 1728×1072 或 2200×1376）缩小显示时，2×2 双线性会漏采
+    ///   1px 细笔画，导致中文字体边缘虚化/忽粗忽细。面积平均把目标像素覆盖的每一个源像素
+    ///   都纳入计算（配合定点数倒数查表消除除法 + Parallel.For 多核并行），
+    ///   既保留完整字体笔画，又只需 ~4~6 ms（零 21MB 中间拷贝）。
+    /// </summary>
+    public static unsafe void ScaleAndBgraToNv12(
+        IntPtr src, int srcStride, int srcX, int srcY, int srcW, int srcH,
+        byte[] nv12, int dstW, int dstH)
+    {
+        if (src == IntPtr.Zero || dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0) return;
+        if (nv12.Length < dstW * dstH * 3 / 2) return;
+
+        int[] x0, x1;
+        lock (_fusedScaleLock)
+        {
+            if (_fusedX0 is null || _fusedX0.Length < dstW || _fusedSrcW != srcW || _fusedDstW != dstW)
+            {
+                _fusedX0 = new int[dstW];
+                _fusedX1 = new int[dstW];
+                for (int dx = 0; dx < dstW; dx++)
+                {
+                    int xa = (int)((long)dx * srcW / dstW);
+                    int xb = (int)((long)(dx + 1) * srcW / dstW);
+                    if (xb <= xa) xb = xa + 1;
+                    if (xb > srcW) xb = srcW;
+                    _fusedX0[dx] = xa;
+                    _fusedX1[dx] = xb;
+                }
+                _fusedSrcW = srcW;
+                _fusedDstW = dstW;
+            }
+            x0 = _fusedX0!;
+            x1 = _fusedX1!;
+        }
+
+        int ySize = dstW * dstH;
+        int pairs = (dstH + 1) / 2;
+        int[] invTab = _invTable64;
+        nint srcBase = (nint)((byte*)src + (long)srcY * srcStride + (long)srcX * 4);
+
+        fixed (byte* dstPtr = nv12)
+        {
+            nint dstAddr = (nint)dstPtr;
+            int chunks = pairs >= 128 ? Math.Min(pairs, Math.Max(2, Environment.ProcessorCount * 2)) : 1;
+
+            Action<int> processBand = band =>
+            {
+                int ryStart = band * pairs / chunks;
+                int ryEnd = (band + 1) * pairs / chunks;
+                byte* s = (byte*)srcBase;
+                byte* dst = (byte*)dstAddr;
+
+                for (int ry = ryStart; ry < ryEnd; ry++)
+                {
+                    int y = ry * 2;
+                    int y1 = y + 1 < dstH ? y + 1 : dstH - 1;
+
+                    int sy0a = (int)((long)y * srcH / dstH);
+                    int sy1a = (int)((long)(y + 1) * srcH / dstH);
+                    if (sy1a <= sy0a) sy1a = sy0a + 1;
+                    if (sy1a > srcH) sy1a = srcH;
+                    int rowsA = sy1a - sy0a;
+
+                    int sy0b = (int)((long)y1 * srcH / dstH);
+                    int sy1b = (int)((long)(y1 + 1) * srcH / dstH);
+                    if (sy1b <= sy0b) sy1b = sy0b + 1;
+                    if (sy1b > srcH) sy1b = srcH;
+                    int rowsB = sy1b - sy0b;
+
+                    byte* rowBaseA = s + (long)sy0a * srcStride;
+                    byte* rowBaseB = s + (long)sy0b * srcStride;
+                    byte* yRow0 = dst + (long)y * dstW;
+                    byte* yRow1 = dst + (long)y1 * dstW;
+                    byte* uvRow = dst + ySize + (long)ry * dstW;
+
+                    for (int x = 0; x < dstW; x += 2)
+                    {
+                        int ox1 = x + 1 < dstW ? x + 1 : dstW - 1;
+                        int xa0 = x0[x], cols0 = x1[x] - xa0;
+                        int xa1 = x0[ox1], cols1 = x1[ox1] - xa1;
+
+                        // 先顺序读行 A 的相邻两列，再顺序读行 B —— 显著降低显存 staging 缓存未命中
+                        SampleAreaBox(rowBaseA + (long)xa0 * 4, srcStride, rowsA, cols0, invTab, out int b00, out int g00, out int r00);
+                        SampleAreaBox(rowBaseA + (long)xa1 * 4, srcStride, rowsA, cols1, invTab, out int b01, out int g01, out int r01);
+                        SampleAreaBox(rowBaseB + (long)xa0 * 4, srcStride, rowsB, cols0, invTab, out int b10, out int g10, out int r10);
+                        SampleAreaBox(rowBaseB + (long)xa1 * 4, srcStride, rowsB, cols1, invTab, out int b11, out int g11, out int r11);
+
+                        // BT.709 全范围 Y（0~255）
+                        yRow0[x]   = ClampByte((54 * r00 + 183 * g00 + 18 * b00 + 128) >> 8);
+                        yRow0[ox1] = ClampByte((54 * r01 + 183 * g01 + 18 * b01 + 128) >> 8);
+                        yRow1[x]   = ClampByte((54 * r10 + 183 * g10 + 18 * b10 + 128) >> 8);
+                        yRow1[ox1] = ClampByte((54 * r11 + 183 * g11 + 18 * b11 + 128) >> 8);
+
+                        int avgB = (b00 + b01 + b10 + b11) >> 2;
+                        int avgG = (g00 + g01 + g10 + g11) >> 2;
+                        int avgR = (r00 + r01 + r10 + r11) >> 2;
+
+                        uvRow[x]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
+                        uvRow[x + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
+                    }
+                }
+            };
+
+            if (chunks > 1)
+                Parallel.For(0, chunks, processBand);
+            else
+                processBand(0);
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static unsafe void SampleAreaBox(
+        byte* p0, int stride, int rows, int cols, int[] invTab,
+        out int b, out int g, out int r)
+    {
+        if (rows == 1)
+        {
+            if (cols == 1)
+            {
+                b = p0[0]; g = p0[1]; r = p0[2];
+                return;
+            }
+            if (cols == 2)
+            {
+                b = (p0[0] + p0[4] + 1) >> 1;
+                g = (p0[1] + p0[5] + 1) >> 1;
+                r = (p0[2] + p0[6] + 1) >> 1;
+                return;
+            }
+        }
+        else if (rows == 2)
+        {
+            byte* p1 = p0 + stride;
+            if (cols == 1)
+            {
+                b = (p0[0] + p1[0] + 1) >> 1;
+                g = (p0[1] + p1[1] + 1) >> 1;
+                r = (p0[2] + p1[2] + 1) >> 1;
+                return;
+            }
+            if (cols == 2)
+            {
+                b = (p0[0] + p0[4] + p1[0] + p1[4] + 2) >> 2;
+                g = (p0[1] + p0[5] + p1[1] + p1[5] + 2) >> 2;
+                r = (p0[2] + p0[6] + p1[2] + p1[6] + 2) >> 2;
+                return;
+            }
+        }
+
+        int sB = 0, sG = 0, sR = 0;
+        for (int rIdx = 0; rIdx < rows; rIdx++)
+        {
+            byte* row = p0 + (long)rIdx * stride;
+            for (int c = 0; c < cols; c++, row += 4)
+            {
+                sB += row[0]; sG += row[1]; sR += row[2];
+            }
+        }
+        int n = rows * cols;
+        if (n < 65)
+        {
+            int inv = invTab[n];
+            b = (sB * inv + 32768) >> 16;
+            g = (sG * inv + 32768) >> 16;
+            r = (sR * inv + 32768) >> 16;
+        }
+        else
+        {
+            b = sB / n; g = sG / n; r = sR / n;
+        }
+    }
+
     public static unsafe void BgraToNv12(IntPtr src, byte[] nv12, int width, int height, int srcStride)
     {
         if (src == IntPtr.Zero || nv12.Length < width * height * 3 / 2) return;
@@ -950,17 +1162,23 @@ public sealed class ScreenCapture : IDisposable
         int ySize = width * height;
         int maxX = width;
         int maxY = height;
+        int pairs = (maxY + 1) / 2;
+        nint srcAddr = src;
 
-        fixed (byte* dst = nv12)
+        fixed (byte* dstPtr = nv12)
         {
-            byte* s = (byte*)src;
-            for (int y = 0; y < maxY; y += 2)
+            nint dstAddr = (nint)dstPtr;
+            Action<int> processPair = ry =>
             {
+                byte* s = (byte*)srcAddr;
+                byte* dst = (byte*)dstAddr;
+                int y = ry * 2;
                 int y1 = y + 1 < maxY ? y + 1 : maxY - 1;
                 byte* row0 = s + (long)y * srcStride;
                 byte* row1 = s + (long)y1 * srcStride;
                 byte* yRow = dst + (long)y * width;
                 byte* yRow1 = dst + (long)y1 * width;
+                byte* uvRow = dst + ySize + (long)ry * width;
 
                 for (int x = 0; x < maxX; x += 2)
                 {
@@ -972,20 +1190,24 @@ public sealed class ScreenCapture : IDisposable
                     byte* p11 = row1 + (long)x1 * 4;
 
                     // BT.709 全范围（见 BgraToNv12(byte[]...) 的注释）
-                    yRow[x]  = ClampByte(((54 * p00[2] + 183 * p00[1] + 18 * p00[0] + 128) >> 8));
-                    yRow[x1] = ClampByte(((54 * p01[2] + 183 * p01[1] + 18 * p01[0] + 128) >> 8));
-                    yRow1[x] = ClampByte(((54 * p10[2] + 183 * p10[1] + 18 * p10[0] + 128) >> 8));
+                    yRow[x]   = ClampByte(((54 * p00[2] + 183 * p00[1] + 18 * p00[0] + 128) >> 8));
+                    yRow[x1]  = ClampByte(((54 * p01[2] + 183 * p01[1] + 18 * p01[0] + 128) >> 8));
+                    yRow1[x]  = ClampByte(((54 * p10[2] + 183 * p10[1] + 18 * p10[0] + 128) >> 8));
                     yRow1[x1] = ClampByte(((54 * p11[2] + 183 * p11[1] + 18 * p11[0] + 128) >> 8));
 
                     int avgB = (p00[0] + p01[0] + p10[0] + p11[0]) >> 2;
                     int avgG = (p00[1] + p01[1] + p10[1] + p11[1]) >> 2;
                     int avgR = (p00[2] + p01[2] + p10[2] + p11[2]) >> 2;
 
-                    int ci = (y / 2) * width + (x / 2) * 2;
-                    dst[ySize + ci]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
-                    dst[ySize + ci + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
+                    uvRow[x]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
+                    uvRow[x + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
                 }
-            }
+            };
+
+            if (pairs >= 128)
+                Parallel.For(0, pairs, processPair);
+            else
+                for (int ry = 0; ry < pairs; ry++) processPair(ry);
         }
     }
 
@@ -1145,40 +1367,83 @@ public sealed class ScreenCapture : IDisposable
             _sharpenBuf = buf;
         }
 
-        // 先把原图复制一份：原地算会污染邻居
-        Buffer.BlockCopy(nv12, 0, buf, 0, ySize);
-
-        // 逐像素算，纯 C# 的带边界检查的数组访问太慢（2M 像素要 10 ms），
-        // 这里用裸指针 + 整数运算（不用 Math.Round，它是热点），一帧大约 1~2 ms。
         int amt = (int)(amount * 256);        // 定点化：避免每像素一次浮点
         if (amt <= 0) return;
+
+        int chunks = height >= 256 ? Math.Min(height, Math.Max(2, Environment.ProcessorCount * 2)) : 1;
+
+        // 并行拷贝原 Y 平面到临时缓冲（替代单线程 3.3 MB BlockCopy）
+        if (chunks > 1)
+        {
+            Parallel.For(0, chunks, band =>
+            {
+                int off = band * ySize / chunks;
+                int len = (band + 1) * ySize / chunks - off;
+                Buffer.BlockCopy(nv12, off, buf, off, len);
+            });
+        }
+        else
+        {
+            Buffer.BlockCopy(nv12, 0, buf, 0, ySize);
+        }
 
         unsafe
         {
             fixed (byte* pOut = nv12)
             fixed (byte* pSrc = buf)
             {
+                nint outAddr = (nint)pOut;
+                nint srcAddr = (nint)pSrc;
                 int lastX = width - 1;
                 int lastY = height - 1;
 
-                for (int y = 0; y < height; y++)
+                Action<int> processBand = band =>
                 {
-                    byte* row = pOut + y * width;
-                    byte* src = pSrc + y * width;
-                    byte* up = pSrc + (y > 0 ? y - 1 : 0) * width;
-                    byte* down = pSrc + (y < lastY ? y + 1 : lastY) * width;
-
-                    // 左右两列单独处理（避免每像素都判边界）
-                    SharpenPixel(row, src, up, down, 0, width, amt);
-                    for (int x = 1; x < lastX; x++)
+                    int yStart = band * height / chunks;
+                    int yEnd = (band + 1) * height / chunks;
+                    for (int y = yStart; y < yEnd; y++)
                     {
-                        int c = src[x];
-                        int blur = (src[x - 1] + src[x + 1] + up[x] + down[x]) >> 2;
-                        int v = c + (((c - blur) * amt) >> 8);
-                        row[x] = (byte)(v < 0 ? 0 : v > 255 ? 255 : v);
+                        byte* row = (byte*)outAddr + (long)y * width;
+                        byte* src = (byte*)srcAddr + (long)y * width;
+                        byte* up = (byte*)srcAddr + (long)(y > 0 ? y - 1 : 0) * width;
+                        byte* down = (byte*)srcAddr + (long)(y < lastY ? y + 1 : lastY) * width;
+
+                        SharpenPixel(row, src, up, down, 0, width, amt);
+                        for (int x = 1; x < lastX; x++)
+                        {
+                            int c = src[x];
+                            int l = src[x - 1], r = src[x + 1], u = up[x], d = down[x];
+
+                            // CAS 风格对比度自适应锐化（Contrast-Adaptive Sharpening）
+                            int minV = c, maxV = c;
+                            if (l < minV) minV = l; else if (l > maxV) maxV = l;
+                            if (r < minV) minV = r; else if (r > maxV) maxV = r;
+                            if (u < minV) minV = u; else if (u > maxV) maxV = u;
+                            if (d < minV) minV = d; else if (d > maxV) maxV = d;
+
+                            int contrast = maxV - minV;
+                            if (contrast <= 2) { row[x] = (byte)c; continue; }
+
+                            int blur = (l + r + u + d) >> 2;
+                            int gain = contrast > 140 ? (amt * 3) >> 2 : amt;
+                            int v = c + (((c - blur) * gain) >> 8);
+
+                            int overshoot = contrast >> 4;
+                            if (overshoot > 10) overshoot = 10;
+                            int lo = minV - overshoot;
+                            int hi = maxV + overshoot;
+                            if (v < lo) v = lo;
+                            else if (v > hi) v = hi;
+                            row[x] = (byte)(v < 0 ? 0 : v > 255 ? 255 : v);
+                        }
+                        SharpenPixel(row, src, up, down, lastX, width, amt);
                     }
-                    SharpenPixel(row, src, up, down, lastX, width, amt);
-                }
+                };
+
+                if (chunks > 1)
+                    Parallel.For(0, chunks, processBand);
+                else
+                    processBand(0);
             }
         }
     }
@@ -1217,9 +1482,10 @@ public sealed class ScreenCapture : IDisposable
         // 所以鼠标一律用 SendInput。
         var (vLeft, vTop, vWidth, vHeight) = GetVirtualScreen();
 
-        // 归一化到 0..65535（MOUSEEVENTF_ABSOLUTE 期望的坐标系）
-        int nx = (int)(((double)(desktopX - vLeft) / Math.Max(1, vWidth)) * 65535);
-        int ny = (int)(((double)(desktopY - vTop) / Math.Max(1, vHeight)) * 65535);
+        // 归一化到 0..65535（MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK 期望的坐标系：
+        // 0 对应 vLeft，65535 对应 vLeft + vWidth - 1）
+        int nx = (int)Math.Round(((double)(desktopX - vLeft) / Math.Max(1, vWidth - 1)) * 65535.0);
+        int ny = (int)Math.Round(((double)(desktopY - vTop) / Math.Max(1, vHeight - 1)) * 65535.0);
         nx = Math.Clamp(nx, 0, 65535);
         ny = Math.Clamp(ny, 0, 65535);
 
@@ -1481,6 +1747,7 @@ public sealed class ScreenCapture : IDisposable
                 : 0)
             : (byte)vkCode;
 
+        bool usedFallback = false;
         if (sent == 0)
         {
             // SendInput 被拒（多半是安全桌面不接收注入的输入）。
@@ -1500,14 +1767,25 @@ public sealed class ScreenCapture : IDisposable
                 LastInjectMode = "窗口消息(键盘)";
                 LastInjectError = $"SendInput 被拒 err={err1}，改用窗口消息";
                 sent = 1;
+                usedFallback = true;
             }
-            else
+            else if (vkCodeForLegacy != 0)
             {
                 Win32.keybd_event(vkCodeForLegacy, 0, down ? 0u : Win32.KEYEVENTF_KEYUP, 0);
                 LastInjectMode = "keybd_event";
                 LastInjectError = $"SendInput 被拒 err={err1}，改用 keybd_event";
                 sent = 1;
+                usedFallback = true;
             }
+            else
+            {
+                LastInjectError = $"SendInput 失败 err={err1}（键盘）";
+            }
+        }
+        else
+        {
+            LastInjectMode = "SendInput(键盘)";
+            LastInjectError = "";
         }
 
         // 诊断：注入到哪儿了？（锁屏时前台窗口是凭据界面，
@@ -1515,37 +1793,12 @@ public sealed class ScreenCapture : IDisposable
         if (++_injectDiagCount <= 3 || _injectDiagCount % 20 == 0)
         {
             IntPtr fg = Win32.GetForegroundWindow();
-            LastInjectDiag = $"SendInput={sent} 前台窗口={fg} " +
+            LastInjectDiag = $"SendInput={sent}{(usedFallback ? "(fallback)" : "")} 前台窗口={fg} " +
                              $"标题=\"{Win32.GetWindowTitle(fg)}\" 桌面={Win32.GetThreadDesktopName()} " +
                              $"错误={LastInjectError}";
         }
 
-        if (sent == 0)
-        {
-            // 兜底：把按键消息发给当前前台窗口（不走输入队列）
-            IntPtr hwnd = Win32.GetForegroundWindow();
-            if (hwnd != IntPtr.Zero)
-            {
-                if (unicodeChar > 0)
-                {
-                    Win32.PostMessage(hwnd, Win32.WM_CHAR, (IntPtr)unicodeChar, IntPtr.Zero);
-                }
-                else
-                {
-                    Win32.PostMessage(hwnd,
-                        down ? Win32.WM_KEYDOWN : Win32.WM_KEYUP,
-                        (IntPtr)vkCode, IntPtr.Zero);
-                }
-                LastInjectMode = "窗口消息(键盘)";
-                return true;
-            }
-
-            LastInjectError = $"SendInput 失败 err={Marshal.GetLastWin32Error()}（键盘）";
-            return false;
-        }
-
-        LastInjectMode = "SendInput(键盘)";
-        return true;
+        return sent != 0;
     }
 
     /// <summary>

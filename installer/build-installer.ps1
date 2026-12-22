@@ -78,11 +78,10 @@ if (-not $SkipPublish) {
     $hid = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
     if (Test-Path (Join-Path $hid 'screenlinkhidumdf.inf')) {
         Say "复制虚拟 HID 驱动包（可选组件）..."
-        # ⚠️ 只拷这三个文件，不用 -Recurse 整目录拷。
-        #    以前是 Copy-Item $hid <dst> -Recurse：out\ 里有什么就拷什么，
-        #    哪天 out\ 混进旧名字的文件（ScreenLinkVhfUmdf.*）或 .obj/.lib 中间产物，
-        #    就会静默进安装包 —— 装到用户机上以后谁也说不清在跑哪个驱动。
+        # ⚠️ 只拷白名单文件，不用 -Recurse 整目录拷。
+        #    ScreenLinkHidUmdf.cer 是根 CA 公钥（可选），带上后目标机可直接信任无需重签。
         $hidFiles = @('ScreenLinkHidUmdf.dll', 'screenlinkhidumdf.inf', 'ScreenLinkHidUmdf.cat')
+        $hidOptional = @('ScreenLinkHidUmdf.cer')
         $dstVhf = Join-Path $stage 'vhf'
         New-Item -ItemType Directory -Force -Path $dstVhf | Out-Null
         foreach ($n in $hidFiles) {
@@ -90,13 +89,37 @@ if (-not $SkipPublish) {
             if (Test-Path $s) { Copy-Item $s (Join-Path $dstVhf $n) -Force }
             else { Warn "驱动包缺少 $n" }
         }
-        $extra = Get-ChildItem $hid -File | Where-Object { $_.Name -notin $hidFiles }
+        foreach ($n in $hidOptional) {
+            $s = Join-Path $hid $n
+            if (Test-Path $s) { Copy-Item $s (Join-Path $dstVhf $n) -Force }
+        }
+        $allowed = $hidFiles + $hidOptional
+        $extra = Get-ChildItem $hid -File | Where-Object { $_.Name -notin $allowed }
         if ($extra) {
             Warn ("out\ 里有非预期文件（不会被打包）: " + (($extra | ForEach-Object { $_.Name }) -join ', '))
         }
     }
     else {
         Warn "虚拟 HID 驱动包还没构建（windows\ScreenLink.VirtualHidUmdf\build-umdf.ps1）"
+    }
+
+    # 可选：虚拟显示器驱动包（IddCx / MIT Virtual Display Driver）
+    # 打包进 staging\vdd\，安装器勾选「虚拟显示器驱动」后在安装过程中自动静默装好，
+    # 未勾选时也会留到 {app}\vdd\ 供用户在界面里一键自动安装。
+    $vdd = Join-Path $repo 'windows\ScreenLink.VirtualDisplay\out'
+    if (Test-Path $vdd) {
+        $vddInf = Get-ChildItem $vdd -Filter '*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($vddInf) {
+            Say "复制虚拟显示器驱动包（vdd\）..."
+            $dstVdd = Join-Path $stage 'vdd'
+            New-Item -ItemType Directory -Force -Path $dstVdd | Out-Null
+            foreach ($f in (Get-ChildItem $vdd -File)) {
+                Copy-Item $f.FullName (Join-Path $dstVdd $f.Name) -Force
+            }
+        }
+    }
+    else {
+        Warn "未找到内置虚拟显示器驱动包（windows\ScreenLink.VirtualDisplay\out）"
     }
 }
 

@@ -39,8 +39,11 @@ namespace ScreenLink.Windows.Core.Interop
         public static readonly Guid IID_IMFActivate = new Guid("7fee9e9a-4a89-47a6-899c-b6a53a70fb67");
         public static readonly Guid IID_IMFMediaEvent = new Guid("df598932-f10c-4e39-bba2-c308f101daa3");
         public static readonly Guid IID_IMFTransform = new Guid("bf94c121-5b05-4e6f-8000-ba598961414d");
-        public static readonly Guid IID_ICodecAPI = new Guid("b4c70001-901d-31ce-a241-85dc8fa0bf41");
+        public static readonly Guid IID_ICodecAPI = new Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
+        public static readonly Guid MF_TRANSFORM_ASYNC = new Guid("f81a699a-649a-497d-8c73-29f8fed6ad7a");
 
+        public const int MFT_ENUM_FLAG_SYNCMFT         = 0x00000001;
+        public const int MFT_ENUM_FLAG_ASYNCMFT        = 0x00000002;
         public const int MFT_ENUM_FLAG_HARDWARE        = 0x00000004;
         public const int MFT_ENUM_FLAG_SORTANDFILTER   = 0x00000040;
         public const int MFT_ENUM_FLAG_TRANSCODE_ONLY   = 0x00000020;

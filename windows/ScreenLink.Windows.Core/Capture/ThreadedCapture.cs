@@ -126,6 +126,8 @@ internal sealed class ThreadedCapture : IDisposable
     // 所以建不起来就自动退回 GDI（两条路都留着）。
     private DxgiCapture? _dxgi;
     private DateTime _lastDxgiProbe = DateTime.MinValue;
+    /// <summary>记录被判定为"跨多显示器无法用单一 DXGI 输出"的 _paramVersion，避免每 2 秒无效重建一次。</summary>
+    private int _dxgiSkippedVersion = -1;
 
     /// <summary>现在走的是哪条路（诊断用）。</summary>
     public string CapturePath => _dxgi != null ? "DXGI 桌面复制" : "GDI BitBlt";
@@ -155,9 +157,7 @@ internal sealed class ThreadedCapture : IDisposable
             _dib = IntPtr.Zero;
             _memDC = IntPtr.Zero;
 
-            IntPtr dcSetup = Win32.FindMonitorDC(0, 0);
-            bool releaseSetup = dcSetup == IntPtr.Zero;
-            if (releaseSetup) dcSetup = Win32.GetDC(IntPtr.Zero);
+            IntPtr dcSetup = Win32.GetDC(IntPtr.Zero);
             if (dcSetup == IntPtr.Zero) return false;
 
             _memDC = Win32.CreateCompatibleDC(dcSetup);
@@ -173,27 +173,30 @@ internal sealed class ThreadedCapture : IDisposable
             _dib = Win32.CreateDIBSection(dcSetup, ref info, Win32.DIB_RGB_COLORS,
                                           out _bits, IntPtr.Zero, 0);
             Win32.SelectObject(_memDC, _dib);
-            if (releaseSetup) Win32.ReleaseDC(IntPtr.Zero, dcSetup);
+            Win32.ReleaseDC(IntPtr.Zero, dcSetup);
 
             _w = w; _h = h;
             return _dib != IntPtr.Zero;
         }
 
         /// <summary>抓一帧到 DIB 里（成功返回 true）。</summary>
-        public bool Grab(int x, int y, int w, int h)
+        public bool Grab(int x, int y, int w, int h, bool captureLayered = false)
         {
             if (_dib == IntPtr.Zero) return false;
 
             // 屏幕 DC **缓存起来**（每帧 GetDC(NULL) + ReleaseDC 很贵）。
+            // ⚠️ GetDC(IntPtr.Zero) 是整个虚拟桌面的 DC，支持任意多显示器正/负坐标。
             if (_screenDC == IntPtr.Zero)
             {
-                _screenDC = Win32.FindMonitorDC(x, 0);
-                if (_screenDC == IntPtr.Zero) _screenDC = Win32.GetDC(IntPtr.Zero);
+                _screenDC = Win32.GetDC(IntPtr.Zero);
                 if (_screenDC == IntPtr.Zero) return false;
             }
 
-            if (!Win32.BitBlt(_memDC, 0, 0, w, h, _screenDC, x, y,
-                               Win32.SRCCOPY | Win32.CAPTUREBLT))
+            // ⚠️ 在 Windows 10/11 普通 DWM 桌面上不要加 CAPTUREBLT：
+            //    DWM 已经合成好分层窗口；额外加 CAPTUREBLT 会在虚拟显示器(IddCx)/硬件加速窗口上
+            //    触发严重的黑块与闪烁！仅在安全桌面等无 DWM 环境按需开启。
+            int rop = captureLayered ? (Win32.SRCCOPY | Win32.CAPTUREBLT) : Win32.SRCCOPY;
+            if (!Win32.BitBlt(_memDC, 0, 0, w, h, _screenDC, x, y, rop))
             {
                 // DC 可能失效了（桌面切换）→ 重新获取再来一次
                 try { Win32.ReleaseDC(IntPtr.Zero, _screenDC); } catch { }
@@ -251,6 +254,7 @@ internal sealed class ThreadedCapture : IDisposable
                 var t = new Thread(() => CaptureLoop(index))
                 {
                     IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
                     Name = $"ScreenLink 采集 #{index}",
                 };
                 _threads.Add(t);
@@ -282,6 +286,9 @@ internal sealed class ThreadedCapture : IDisposable
             OutHeight = outHeight;
             Sharpen = sharpen;
             _paramVersion++;
+            // 目标区域变更（如主屏 ↔ 副屏切换）时允许立刻重新探测 DXGI，不再白等 2 秒
+            _dxgiSkippedVersion = -1;
+            _lastDxgiProbe = DateTime.MinValue;
         }
     }
 
@@ -313,31 +320,34 @@ internal sealed class ThreadedCapture : IDisposable
             // 丢帧对 H.264 编码器没有影响（本来就允许丢），
             // 换来的是端到端延迟直接少掉 1~2 帧。
             var deadline = System.Diagnostics.Stopwatch.StartNew();
-            while (true)
+            lock (_lock)
             {
-                lock (_lock)
+                while (_completed.Count == 0 && !_stop && !_disposed)
                 {
-                    if (_completed.Count > 0)
-                    {
-                        var newest = _completed.Keys.Last();
-                        frame = _completed[newest];
-                        _completed.Remove(newest);
+                    int remain = timeoutMs - (int)deadline.ElapsedMilliseconds;
+                    if (remain <= 0) break;
+                    // 用 Monitor.Wait 替代 Thread.Sleep(2) —— 新帧到达时毫秒内立刻唤醒，
+                    // 彻底消除 Windows 默认 15.6 ms 时钟粒度带来的额外轮询延迟。
+                    Monitor.Wait(_lock, remain);
+                }
 
-                        // 更旧的全部作废（缓冲还回池子，别浪费）
-                        while (_completed.Count > 0)
+                if (_completed.Count > 0)
+                {
+                    var newest = _completed.Keys.Last();
+                    frame = _completed[newest];
+                    _completed.Remove(newest);
+
+                    // 更旧的全部作废（缓冲还回池子，别浪费）
+                    while (_completed.Count > 0)
+                    {
+                        var oldest = _completed.Keys.First();
+                        if (_completed.TryGetValue(oldest, out var drop))
                         {
-                            var oldest = _completed.Keys.First();
-                            if (_completed.TryGetValue(oldest, out var drop))
-                            {
-                                if (drop.Nv12 is not null) _nv12Pool.Add(drop.Nv12);
-                                _completed.Remove(oldest);
-                            }
+                            if (drop.Nv12 is not null) _nv12Pool.Add(drop.Nv12);
+                            _completed.Remove(oldest);
                         }
-                        break;
                     }
                 }
-                if (deadline.ElapsedMilliseconds > timeoutMs) break;
-                Thread.Sleep(2);
             }
         }
         catch (InvalidOperationException) { return (null, 0, 0); }
@@ -389,55 +399,100 @@ internal sealed class ThreadedCapture : IDisposable
         var dxgi = _dxgi;
         if (dxgi is null) return;
 
-        int sw, sh, ow, oh;
+        int sx, sy, sw, sh, ow, oh, ver;
         double sharpen;
         lock (_lock)
         {
-            sw = Width; sh = Height; ow = OutWidth; oh = OutHeight; sharpen = Sharpen;
+            sx = X; sy = Y; sw = Width; sh = Height; ow = OutWidth; oh = OutHeight; sharpen = Sharpen; ver = _paramVersion;
         }
 
-        // 采集区域必须落在**这一块显示器**里（多显示器跨屏的情况退回 GDI）
-        int srcX = X - dxgi.Left;
-        int srcY = Y - dxgi.Top;
-        if (srcX < 0 || srcY < 0 || srcX + sw > dxgi.Width || srcY + sh > dxgi.Height)
+        // 采集区域必须落在**这一块显示器**里（切换了显示器或跨多屏时释放当前复制器）
+        if (!dxgi.Covers(sx, sy, sw, sh))
         {
-            DxgiError = "采集区域超出了这块显示器（多显示器跨屏，GDI 才支持）";
             // ⚠️ 丢掉之前必须 Dispose：DXGI 的设备/上下文/复制接口都是 COM 对象，
             //    直接 `_dxgi = null` 会让它们活到进程退出（每次切区域漏一整套）。
             try { dxgi.Dispose(); } catch { }
             _dxgi = null;
+            // 立刻尝试按新区域重选 DXGI 输出（切到副屏时下一轮就能命中副屏输出）
+            _lastDxgiProbe = DateTime.MinValue;
             return;
         }
 
+        int srcX = sx - dxgi.Left;
+        int srcY = sy - dxgi.Top;
+
         var cycle = Stopwatch.StartNew();
 
-        // 等新画面。⚠️ DXGI **只在画面变了的时候**才给新帧：
-        //    屏幕完全静止（或者在安全桌面上）时它会一直超时。
-        //    所以超时不是错误 —— 改用 GDI 兜底，保证画面是活的。
-        if (!dxgi.TryBeginFrame(60, out IntPtr data, out int rowPitch))
+        // 目标采集周期略快于发送目标（×0.92），防止与发送端相位拍频导致丢半帧
+        double targetIntervalMs = (1000.0 / Math.Max(1, TargetFps)) * 0.92;
+        int acquireTimeoutMs = Math.Clamp((int)(targetIntervalMs * 0.5), 4, 12);
+
+        // 等新画面：
+        //    - 画面静止时（DXGI_ERROR_WAIT_TIMEOUT），若已缓存上一帧同尺寸的 DXGI NV12，
+        //      直接 ~0.2 ms 复用上一帧即可，绝不退回 56 ms 的 GDI BitBlt；
+        //    - 仅在首帧尚无缓存、或遇到非超时错误时才退回 GDI 兜底；
+        //    - 若遇到 DeviceLost（DXGI_ERROR_ACCESS_LOST），立刻重建 DXGI。
+        if (!dxgi.TryBeginFrame(acquireTimeoutMs, out IntPtr data, out int rowPitch))
         {
+            if (dxgi.DeviceLost)
+            {
+                DxgiError = "DXGI 设备已重置（显示配置变化），正在重建";
+                try { dxgi.Dispose(); } catch { }
+                _dxgi = null;
+                _lastDxgiNv12 = null;
+                _lastDxgiProbe = DateTime.MinValue;
+                return;
+            }
+
+            if ((dxgi.TimedOut || dxgi.PointerOnlyUpdate) && _lastDxgiNv12 is not null &&
+                _lastDxgiW == ow && _lastDxgiH == oh && _lastDxgiVer == ver)
+            {
+                int need = ow * oh * 3 / 2;
+                if (!_nv12Pool.TryTake(out byte[]? copy) || copy.Length < need)
+                    copy = new byte[need];
+                Buffer.BlockCopy(_lastDxgiNv12, 0, copy, 0, need);
+                // 静止桌面或仅鼠标移动时，在副本上合成最新光标位置（不污染缓存，60fps 丝滑无残影）
+                CursorOverlay.DrawOnNv12(copy, ow, oh, sx, sy, sw, sh);
+                LastError = "";
+                Deliver(copy, sw, sh, ow, oh, sharpen);
+
+                WaitRemainder(cycle, targetIntervalMs);
+                return;
+            }
+
             LastError = dxgi.LastError;
-            CaptureGdiFallback(sw, sh, ow, oh, sharpen, cycle);
+            CaptureGdiFallback(sx, sy, sw, sh, ow, oh, sharpen, cycle);
             return;
         }
 
         try
         {
+            LastBitBltMs = dxgi.LastGrabMs;
             var swc = Stopwatch.StartNew();
 
             byte[] nv12 = ConvertToNv12(data, rowPitch, srcX, srcY, sw, sh, ow, oh);
             if (sharpen > 0)
                 ScreenCapture.SharpenLuma(nv12, ow, oh, sharpen);
 
+            // 缓存最近一帧**不含光标**的 DXGI 画面，画面静止或仅鼠标移动时可直接复用并重绘新光标
+            int needCache = ow * oh * 3 / 2;
+            if (_lastDxgiNv12 is null || _lastDxgiNv12.Length < needCache)
+                _lastDxgiNv12 = new byte[needCache];
+            Buffer.BlockCopy(nv12, 0, _lastDxgiNv12, 0, needCache);
+            _lastDxgiW = ow;
+            _lastDxgiH = oh;
+            _lastDxgiVer = ver;
+
+            // 在输出帧上合成系统硬件光标（解决 DXGI 桌面复制在扩展虚拟副屏上看不见鼠标的问题）
+            CursorOverlay.DrawOnNv12(nv12, ow, oh, sx, sy, sw, sh);
+
             LastConvertMs = swc.Elapsed.TotalMilliseconds;
             LastError = "";
 
             Deliver(nv12, sw, sh, ow, oh, sharpen);
 
-            // 按目标帧率限速（DXGI 本身按屏幕刷新率出帧，这里再压一道）
-            int interval = Math.Max(1, 1000 / Math.Max(1, TargetFps));
-            int sleepMs = interval - (int)cycle.Elapsed.TotalMilliseconds;
-            if (sleepMs > 1) Thread.Sleep(sleepMs);
+            // 精确等待剩余周期（配合 1 ms 定时器，绝不再出现 Thread.Sleep 15.6 ms 向上取整）
+            WaitRemainder(cycle, targetIntervalMs);
         }
         finally
         {
@@ -445,8 +500,23 @@ internal sealed class ThreadedCapture : IDisposable
         }
     }
 
+    /// <summary>精确等待当前帧剩余时间（毫秒级睡眠 + 末尾轻量自旋）。</summary>
+    private static void WaitRemainder(Stopwatch cycle, double targetMs)
+    {
+        double remain = targetMs - cycle.Elapsed.TotalMilliseconds;
+        if (remain <= 0.5) return;
+        int sleepMs = (int)(remain - 1.2);
+        if (sleepMs >= 1) Thread.Sleep(sleepMs);
+        while (cycle.Elapsed.TotalMilliseconds < targetMs)
+            Thread.SpinWait(64);
+    }
+
+    /// <summary>最近一帧 DXGI 输出的 NV12 缓存（用于画面静止超时时 0.2 ms 快速复用）。</summary>
+    private byte[]? _lastDxgiNv12;
+    private int _lastDxgiW, _lastDxgiH, _lastDxgiVer;
+
     /// <summary>DXGI 线程的 GDI 兜底（屏幕静止 / 安全桌面时用）。</summary>
-    private void CaptureGdiFallback(int sw, int sh, int ow, int oh, double sharpen, Stopwatch cycle)
+    private void CaptureGdiFallback(int sx, int sy, int sw, int sh, int ow, int oh, double sharpen, Stopwatch cycle)
     {
         _dxgiGdi ??= new GdiGrabber();
         if (!_dxgiGdi.Ensure(sw, sh))
@@ -457,7 +527,7 @@ internal sealed class ThreadedCapture : IDisposable
         }
 
         var sw2 = Stopwatch.StartNew();
-        if (!_dxgiGdi.Grab(X, Y, sw, sh))
+        if (!_dxgiGdi.Grab(sx, sy, sw, sh))
         {
             LastError = "GDI 兜底：BitBlt 失败";
             Thread.Sleep(20);
@@ -469,13 +539,12 @@ internal sealed class ThreadedCapture : IDisposable
         byte[] nv12 = ConvertToNv12(_dxgiGdi.Bits, sw * 4, 0, 0, sw, sh, ow, oh);
         if (sharpen > 0)
             ScreenCapture.SharpenLuma(nv12, ow, oh, sharpen);
+        CursorOverlay.DrawOnNv12(nv12, ow, oh, sx, sy, sw, sh);
         LastConvertMs = swc.Elapsed.TotalMilliseconds;
 
         Deliver(nv12, sw, sh, ow, oh, sharpen);
 
-        int interval = Math.Max(1, 1000 / Math.Max(1, TargetFps));
-        int sleepMs = interval - (int)cycle.Elapsed.TotalMilliseconds;
-        if (sleepMs > 1) Thread.Sleep(sleepMs);
+        WaitRemainder(cycle, (1000.0 / Math.Max(1, TargetFps)) * 0.92);
     }
 
     /// <summary>DXGI 线程的 GDI 兜底抓屏器。</summary>
@@ -486,34 +555,23 @@ internal sealed class ThreadedCapture : IDisposable
     ///
     /// 宽度没变的时候**零拷贝**直接转；变了就先落到托管数组再缩放。
     /// </summary>
-    private byte[] ConvertToNv12(IntPtr src, int stride, int srcX, int srcY,
+    private unsafe byte[] ConvertToNv12(IntPtr src, int stride, int srcX, int srcY,
                                  int sw, int sh, int ow, int oh)
     {
         int needNv12 = ow * oh * 3 / 2;
         if (!_nv12Pool.TryTake(out byte[]? nv12)) nv12 = new byte[needNv12];
         else if (nv12.Length < needNv12) nv12 = new byte[needNv12];
 
-        bool direct = (ow == sw) && (srcX == 0) && (srcY == 0) && (sh >= oh);
-        if (direct)
+        // 无缩放（或仅 16 对齐底部裁剪）→ 直接零拷贝多线程转 NV12
+        if ((ow >= sw && oh >= sh) || (ow == sw && sh >= oh && (sh - oh) < 16))
         {
-            ScreenCapture.BgraToNv12(src, nv12, ow, oh, stride);
+            IntPtr offsetPtr = (IntPtr)((byte*)src + (long)srcY * stride + (long)srcX * 4);
+            ScreenCapture.BgraToNv12(offsetPtr, nv12, ow, oh, stride);
             return nv12;
         }
 
-        // 要裁/要缩放 → 先落到托管数组，再缩放
-        if (!_bgraPool.TryTake(out byte[]? raw)) raw = new byte[sw * sh * 4];
-        else if (raw.Length < sw * sh * 4) raw = new byte[sw * sh * 4];
-
-        DxgiCapture.CopyRegion(src, stride, raw, sw, sh, srcX, srcY, sw, sh);
-
-        int needBgra = ow * oh * 4;
-        if (!_bgraPool.TryTake(out byte[]? scaled)) scaled = new byte[needBgra];
-        else if (scaled.Length < needBgra) scaled = new byte[needBgra];
-
-        ScreenCapture.ScaleBgraBox(raw, sw, sh, scaled, ow, oh);
-        ScreenCapture.BgraToNv12(scaled, nv12, ow, oh);
-        _bgraPool.Add(raw);
-        _bgraPool.Add(scaled);
+        // 需要缩小（如 2880×1800 → 1728×1072）→ 融合多线程双线性缩放 + BGRA→NV12（零中间 21MB 拷贝）
+        ScreenCapture.ScaleAndBgraToNv12(src, stride, srcX, srcY, sw, sh, nv12, ow, oh);
         return nv12;
     }
 
@@ -544,6 +602,7 @@ internal sealed class ThreadedCapture : IDisposable
                     _completed.Remove(oldest);
                 }
             }
+            Monitor.PulseAll(_lock);
         }
     }
     /// <summary>采集线程主循环。</summary>
@@ -611,12 +670,16 @@ internal sealed class ThreadedCapture : IDisposable
                 else if (_dxgi == null)
                 {
                     bool doProbe = false;
+                    int probeX = 0, probeY = 0, probeW = 0, probeH = 0, probeVer = 0;
                     lock (_lock)
                     {
+                        probeVer = _paramVersion;
                         if (_dxgi == null &&
+                            _dxgiSkippedVersion != probeVer &&
                             (DateTime.UtcNow - _lastDxgiProbe).TotalSeconds >= 2)
                         {
                             _lastDxgiProbe = DateTime.UtcNow;
+                            probeX = X; probeY = Y; probeW = Width; probeH = Height;
                             doProbe = true;
                         }
                     }
@@ -625,8 +688,12 @@ internal sealed class ThreadedCapture : IDisposable
                     {
                         try
                         {
-                            _dxgi = DxgiCapture.TryCreate();
-                            DxgiError = _dxgi != null ? "" : DxgiCapture.LastCreateError;
+                            var created = DxgiCapture.TryCreate(probeX, probeY, probeW, probeH);
+                            _dxgi = created;
+                            DxgiError = created != null ? "" : DxgiCapture.LastCreateError;
+                            // 若当前目标跨多块显示器（任何单一输出都包不住），在参数未变前不再每 2 秒重复试探
+                            if (created == null && DxgiError.Contains("跨屏", StringComparison.Ordinal))
+                                _dxgiSkippedVersion = probeVer;
                         }
                         catch (Exception ex)
                         {
@@ -649,24 +716,22 @@ internal sealed class ThreadedCapture : IDisposable
                 }
 
                 int version;
-                int sw, sh, ow, oh;
+                int sx, sy, sw, sh, ow, oh;
                 lock (_lock)
                 {
                     version = _paramVersion;
-                    sw = Width; sh = Height; ow = OutWidth; oh = OutHeight;
+                    sx = X; sy = Y; sw = Width; sh = Height; ow = OutWidth; oh = OutHeight;
                 }
 
-                // 参数变了 → 重建位图
+                // 参数变了 → 重建位图（同时刷新屏幕 DC）
                 if (version != seenVersion || dib == IntPtr.Zero || dibW != sw || dibH != sh)
                 {
                     if (dib != IntPtr.Zero) { Win32.DeleteObject(dib); Win32.DeleteDC(memDC); }
                     dib = IntPtr.Zero;
                     memDC = IntPtr.Zero;
+                    if (cachedDC != IntPtr.Zero) { try { Win32.ReleaseDC(IntPtr.Zero, cachedDC); } catch { } cachedDC = IntPtr.Zero; }
 
-                    IntPtr dcSetup = Win32.FindMonitorDC(X, Y);
-                    bool releaseSetup = dcSetup == IntPtr.Zero;
-                    if (releaseSetup) dcSetup = Win32.GetDC(IntPtr.Zero);
-
+                    IntPtr dcSetup = Win32.GetDC(IntPtr.Zero);
                     memDC = Win32.CreateCompatibleDC(dcSetup);
                     var info = new Win32.BITMAPINFO
                     {
@@ -680,7 +745,7 @@ internal sealed class ThreadedCapture : IDisposable
                     dib = Win32.CreateDIBSection(dcSetup, ref info, Win32.DIB_RGB_COLORS,
                                                 out dibBits, IntPtr.Zero, 0);
                     Win32.SelectObject(memDC, dib);
-                    if (releaseSetup) Win32.ReleaseDC(IntPtr.Zero, dcSetup);
+                    Win32.ReleaseDC(IntPtr.Zero, dcSetup);
 
                     dibW = sw; dibH = sh;
                     seenVersion = version;
@@ -692,8 +757,7 @@ internal sealed class ThreadedCapture : IDisposable
                 // 桌面变了会导致 DC 失效 → BitBlt 失败时重新获取。
                 if (cachedDC == IntPtr.Zero)
                 {
-                    cachedDC = Win32.FindMonitorDC(X, Y);
-                    if (cachedDC == IntPtr.Zero) cachedDC = Win32.GetDC(IntPtr.Zero);
+                    cachedDC = Win32.GetDC(IntPtr.Zero);
                     if (cachedDC == IntPtr.Zero)
                     {
                         LastError = "GetDC(NULL) 返回 0";
@@ -704,8 +768,10 @@ internal sealed class ThreadedCapture : IDisposable
 
                 var sw2 = Stopwatch.StartNew();
                 var cycle = System.Diagnostics.Stopwatch.StartNew();
-                bool ok = Win32.BitBlt(memDC, 0, 0, sw, sh, cachedDC, X, Y,
-                                       Win32.SRCCOPY | Win32.CAPTUREBLT);
+                // 普通 DWM 桌面用 SRCCOPY（不加 CAPTUREBLT，避免虚拟副屏/硬件加速窗口出现黑块与闪烁）；
+                // 仅安全桌面（无 DWM）保留 CAPTUREBLT。
+                int gdiRop = startedOnSecure ? (Win32.SRCCOPY | Win32.CAPTUREBLT) : Win32.SRCCOPY;
+                bool ok = Win32.BitBlt(memDC, 0, 0, sw, sh, cachedDC, sx, sy, gdiRop);
                 LastBitBltMs = sw2.Elapsed.TotalMilliseconds;
 
                 if (!ok)
@@ -780,38 +846,14 @@ internal sealed class ThreadedCapture : IDisposable
                 }
                 else
                 {
-                    // 要缩放 → 先把像素取出来再缩放（少见路径）
-                    var dibInfo = new Win32.BITMAPINFO
-                    {
-                        biSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.BITMAPINFO>(),
-                        biWidth = sw,
-                        biHeight = -sh,
-                        biPlanes = 1,
-                        biBitCount = 32,
-                        biCompression = 0,
-                    };
-                    if (!_bgraPool.TryTake(out byte[]? bgra2)) bgra2 = new byte[sw * sh * 4];
-                    else if (bgra2.Length < sw * sh * 4) bgra2 = new byte[sw * sh * 4];
-
-                    if (Win32.GetDIBits(memDC, dib, 0, (uint)sh, bgra2, ref dibInfo, Win32.DIB_RGB_COLORS) == 0)
-                    {
-                        LastError = "GetDIBits 读不到数据";
-                        _bgraPool.Add(bgra2);
-                        Thread.Sleep(100);
-                        continue;
-                    }
-
-                    int needBgra = ow * oh * 4;
-                    if (!_bgraPool.TryTake(out byte[]? scaled)) scaled = new byte[needBgra];
-                    else if (scaled.Length < needBgra) scaled = new byte[needBgra];
-                    ScreenCapture.ScaleBgraBox(bgra2, sw, sh, scaled, ow, oh);
-                    ScreenCapture.BgraToNv12(scaled, nv12, ow, oh);
-                    _bgraPool.Add(bgra2);
-                    _bgraPool.Add(scaled);
+                    // 需要缩放 → 直接从 DIB 内存融合多线程缩放转 NV12，省掉 GetDIBits + ScaleBgraBox 两遍拷贝
+                    ScreenCapture.ScaleAndBgraToNv12(dibBits, sw * 4, 0, 0, sw, sh, nv12, ow, oh);
                 }
 
                 if (Sharpen > 0)
                     ScreenCapture.SharpenLuma(nv12, ow, oh, Sharpen);
+
+                CursorOverlay.DrawOnNv12(nv12, ow, oh, sx, sy, sw, sh);
 
                 LastConvertMs = swc.Elapsed.TotalMilliseconds;
 
@@ -832,16 +874,12 @@ internal sealed class ThreadedCapture : IDisposable
                             _completed.Remove(oldest);
                         }
                     }
+                    Monitor.PulseAll(_lock);
                 }
 
-                // 按目标帧率限速（每个线程负责 1/N）
-                //
-                // ⚠️ 必须是**整个循环**的耗时（抓屏 + 转换），
-                //    早先只算了转换的耗时 → 每帧多睡 28 ms → 帧率直接砍半（实测 20 → 12 fps）。
-                int interval = Math.Max(1, 1000 * ThreadCount / Math.Max(1, TargetFps));
-                int spent = (int)cycle.Elapsed.TotalMilliseconds;
-                int sleepMs = interval - spent;
-                if (sleepMs > 1) Thread.Sleep(sleepMs);
+                // 按目标帧率精确限速（每个线程负责 1/N）
+                double gdiTargetMs = (1000.0 * ThreadCount / Math.Max(1, TargetFps)) * 0.92;
+                WaitRemainder(cycle, gdiTargetMs);
             }
         }
         catch (Exception ex)
@@ -862,9 +900,9 @@ internal sealed class ThreadedCapture : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _stop = true;
+            Monitor.PulseAll(_lock);
         }
-
-        _stop = true;
         try { _captured.CompleteAdding(); } catch { }
         try { _ready.CompleteAdding(); } catch { }
 

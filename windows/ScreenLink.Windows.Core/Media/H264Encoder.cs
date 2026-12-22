@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using ScreenLink.Windows.Core.Interop;
 
 namespace ScreenLink.Windows.Core.Media;
@@ -247,40 +247,41 @@ public sealed class H264Encoder : IDisposable
         return names.Distinct().ToList();
     }
 
+    /// <summary>已知本机没有可用的同步硬件 H.264 MFT 时缓存下来，避免每次重建重复激活 5 个异步 GPU MFT 白白卡 3 秒。</summary>
+    private static volatile bool _syncHardwareUnavailable;
+
     private bool Initialize()
     {
         bool wantHardware = _preference == Preference.HardwareFirst || _preference == Preference.HardwareOnly;
-        bool wantSoftware = _preference == Preference.SoftwareFirst || _preference == Preference.SoftwareOnly;
+        bool allowSoftware = _preference != Preference.HardwareOnly;
 
-        // ① 硬件优先：先枚举硬件编码器（QSV / NVENC / AMF 的 H.264 MFT）。
-        //    它们**都实现 ICodecAPI** —— 码率、QP、GOP 全部能真正调。
+        // ① 硬件优先：先枚举硬件编码器（同步 H.264 MFT）。
         if (wantHardware)
         {
-            if (TryCreateHardwareEncoder()) return true;
+            if (!_syncHardwareUnavailable && TryCreateHardwareEncoder()) return true;
             if (_preference == Preference.HardwareOnly)
             {
-                Log("[MF] 没有可用的硬件 H.264 编码器");
+                Log("[MF] 没有可用的同步硬件 H.264 编码器");
                 return false;
             }
-            Log("[MF] 没有硬件编码器，退回软件编码器");
+            if (!_syncHardwareUnavailable)
+            {
+                _syncHardwareUnavailable = true;
+                Log("[MF] 本机硬件 MFT 均为异步模式或不可用，退回微软低延迟 H.264 编码器（后续切换直接跳过探测）");
+            }
         }
 
-        // ② 微软软件 H.264 编码器（CLSID_MSH264EncoderMFT）。
-        //
-        // ⚠️ 它**不实现 ICodecAPI**（实测 E_NOINTERFACE）——
-        //    所以码率只能通过媒体类型的 MF_MT_AVG_BITRATE 给个"目标值"，
-        //    实际码率是内容驱动的（设定 24 Mbps，实测只有 4.5 Mbps）。
-        //
-        // 它的行为和硬件编码器差异很大（不实现 GetInputAvailableType，
-        // 且要求输出类型带 MF_MT_AVG_BITRATE），而且先创建它可以避免
-        // MFTEnumEx 枚举过程影响 MF 内部状态 —— 所以软件优先时先建它。
-        if (wantSoftware)
+        // ② 微软内置 H.264 编码器（CLSID_MSH264EncoderMFT）。
+        //    支持 ICodecAPI（CODECAPI_AVLowLatencyMode / 码率 / GOP / 0 B帧），
+        //    开启低延迟模式后几乎无内部攒帧缓冲，延迟最低、最稳。
+        if (allowSoftware)
         {
             if (TryCreateByClsid(MF.CLSID_MSH264EncoderMFT, out var swTransform, out var swName))
             {
                 _transform = swTransform;
                 EncoderName = swName;
                 IsHardware = false;
+                TryEnableLowLatency();
                 if (ConfigureTypes())
                 {
                     ApplyTuning();
@@ -292,20 +293,20 @@ public sealed class H264Encoder : IDisposable
             if (_preference == Preference.SoftwareOnly) return false;
         }
 
-        // ③ 其它所有编码器（软件枚举 + 硬件枚举）
-        foreach (int flags in new[] { MF.MFT_ENUM_FLAG_HARDWARE | MF.MFT_ENUM_FLAG_SORTANDFILTER, 0 })
+        // ③ 兜底枚举其它同步软件编码器（不再重复枚举已失败的硬件异步 MFT）
+        if (TryEnumActivate(MF.MFT_CATEGORY_VIDEO_ENCODER, MF.MFT_ENUM_FLAG_SYNCMFT | MF.MFT_ENUM_FLAG_SORTANDFILTER, out var activates))
         {
-            if (!TryEnumActivate(MF.MFT_CATEGORY_VIDEO_ENCODER, flags, out var activates)) continue;
-
             try
             {
                 foreach (var activate in activates)
                 {
+                    if (IsAsyncMft(activate)) continue;
                     if (TryCreateTransform(activate, out var transform, out var name))
                     {
                         _transform = transform;
                         EncoderName = name;
-                        IsHardware = flags != 0;
+                        IsHardware = false;
+                        TryEnableLowLatency();
                         if (ConfigureTypes())
                         {
                             ApplyTuning();
@@ -318,8 +319,6 @@ public sealed class H264Encoder : IDisposable
             }
             finally
             {
-                // ⚠️ 枚举出来的 IMFActivate 必须还回去 —— 尤其硬件那一轮
-                //    （Intel QSV 的激活器背后是驱动侧的资源）。
                 ReleaseActivates(activates);
             }
         }
@@ -327,7 +326,18 @@ public sealed class H264Encoder : IDisposable
         return false;
     }
 
-    /// <summary>只枚举硬件编码器（带 H.264 输出类型的）。</summary>
+    /// <summary>检查激活器声明的是否为异步 MFT（异步 MFT 需解锁+事件泵，同步调用会一律返回 0xC00D6D77）。</summary>
+    private static bool IsAsyncMft(IMFActivate activate)
+    {
+        try
+        {
+            return WithAttributes(activate, attrs =>
+                attrs.GetUINT32(MF.MF_TRANSFORM_ASYNC, out uint v) == 0 && v != 0);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>只枚举同步硬件编码器（跳过会报 0xC00D6D77 的异步 MFT，避免每次激活 GPU 驱动卡顿数秒）。</summary>
     private bool TryCreateHardwareEncoder()
     {
         if (!TryEnumActivate(MF.MFT_CATEGORY_VIDEO_ENCODER,
@@ -339,10 +349,12 @@ public sealed class H264Encoder : IDisposable
         {
             foreach (var activate in activates)
             {
+                if (IsAsyncMft(activate)) continue;
                 if (!TryCreateTransform(activate, out var transform, out var name)) continue;
                 _transform = transform;
                 EncoderName = name;
                 IsHardware = true;
+                TryEnableLowLatency();
                 if (ConfigureTypes())
                 {
                     ApplyTuning();
@@ -357,6 +369,19 @@ public sealed class H264Encoder : IDisposable
             ReleaseActivates(activates);
         }
         return false;
+    }
+
+    /// <summary>在协商媒体类型前开启低延迟模式与 0 B帧，消除编码器内部多帧攒包延迟。</summary>
+    private void TryEnableLowLatency()
+    {
+        if (_transform is null) return;
+        var api = ICodecApi.TryFrom(_transform);
+        if (api is null) return;
+        using (api)
+        {
+            api.SetBoolValue(ICodecApi.LowLatencyMode, true);
+            api.SetValue(ICodecApi.DefaultBPictureCount, 0);
+        }
     }
 
     /// <summary>
@@ -397,10 +422,20 @@ public sealed class H264Encoder : IDisposable
         SupportsCodecApi = true;
         using (api)
         {
+            // 低延迟 + 0 B帧 + High Profile (8×8 DCT) + CABAC + 高速档(33)：
+            // 消除多帧攒包延迟，保持文字锐度，同时将 2K+ 软编压到 3~5 ms/帧以支撑 60fps
+            int hrLow = api.SetBoolValue(ICodecApi.LowLatencyMode, true);
+            int hrB = api.SetValue(ICodecApi.DefaultBPictureCount, 0);
+            int hrProf = api.SetValue(ICodecApi.VideoProfile, MF.eAVEncH264VProfile_High);
+            int hrCabac = api.SetBoolValue(ICodecApi.H264CabacEnable, true);
+            api.SetValue(ICodecApi.QualityVsSpeed, 33);
+            Log($"[MF] 低延迟 → ON（0x{hrLow:X8}）, B帧=0（0x{hrB:X8}）, HighProfile（0x{hrProf:X8}）, CABAC（0x{hrCabac:X8}）");
+
             var t = _tuning;
             if (t is null)
             {
-                Log("[MF] 编码器支持 ICodecAPI（可调码率/QP/GOP）");
+                api.SetValue(ICodecApi.CommonQuality, 88);
+                Log("[MF] 编码器支持 ICodecAPI（已启用低延迟 + 高清晰度模式）");
                 return;
             }
 
@@ -409,24 +444,36 @@ public sealed class H264Encoder : IDisposable
             {
                 "cbr" => 0,
                 "vbr" => 1,
-                "quality" => 4,
-                _ => 3,   // ICQ：质量优先（画质最好，码率随内容浮动）
+                "quality" => 3,
+                _ => 3,   // Quality/ICQ：质量优先
             };
             int hr = api.SetValue(ICodecApi.RateControlMode, mode);
             RateControlMode = hr == 0 ? t.Mode.ToUpperInvariant() : "";
             Log($"[MF] 码率控制方式 → {t.Mode.ToUpperInvariant()}（ICodecAPI 0x{hr:X8}）");
 
-            if (mode == 0 || mode == 1)
+            // 总是把目标码率也设进去，避免 Quality 模式下内部上限偏低
+            if (t.Bitrate > 0)
             {
-                // CBR / VBR：给目标码率
-                int hr2 = api.SetValue(ICodecApi.MeanBitRate, (uint)Math.Max(1, t.Bitrate));
-                Log($"[MF] 目标码率 → {t.Bitrate / 1_000_000.0:F1} Mbps（0x{hr2:X8}）");
+                int hrBr = api.SetValue(ICodecApi.MeanBitRate, (uint)Math.Max(1, t.Bitrate));
+                Log($"[MF] 目标码率 → {t.Bitrate / 1_000_000.0:F1} Mbps（0x{hrBr:X8}）");
             }
-            else
+
+            if (mode != 0 && mode != 1)
             {
-                // ICQ：给质量值（越小越清晰）
+                // 优先设 QP（硬件 ICQ）；微软软编使用 CommonQuality (0~100，默认 70，文字清晰需 85~95)
+                // ⚠️ 之前 100 - QP*2 把默认 QP=22 算成了 56/100（低于默认 70），导致小字严重糊化！
+                //    改为 108 - QP：QP=22 → 86/100，QP=18 → 90/100，QP=15 → 93/100。
                 int hr2 = api.SetValue(ICodecApi.QP, (uint)Math.Clamp(t.Quality, 1, 51));
-                Log($"[MF] ICQ 质量 → {t.Quality}（越小越清晰，0x{hr2:X8}）");
+                if (hr2 != 0)
+                {
+                    uint q100 = (uint)Math.Clamp(108 - t.Quality, 65, 98);
+                    hr2 = api.SetValue(ICodecApi.CommonQuality, q100);
+                    Log($"[MF] 质量等级 → {q100}/100（0x{hr2:X8}）");
+                }
+                else
+                {
+                    Log($"[MF] ICQ 质量 → {t.Quality}（越小越清晰，0x{hr2:X8}）");
+                }
             }
 
             // GOP 长度（关键帧间隔）
@@ -768,8 +815,10 @@ public sealed class H264Encoder : IDisposable
             // 带色彩属性被拒 → 去掉它们再来一次（宁可色彩不完美，也不能断流）
             Log($"[MF] 编码器不接受色彩属性（out=0x{r1:X8} in=0x{r2:X8}），去掉后重试");
             withColor = false;
-            _transform!.SetOutputType(0, pOut, 0);
-            _transform.SetInputType(0, pIn, 0);
+            inType.DeleteItem(MF.MF_MT_VIDEO_NOMINAL_RANGE);
+            inType.DeleteItem(MF.MF_MT_YUV_MATRIX);
+            outType.DeleteItem(MF.MF_MT_VIDEO_NOMINAL_RANGE);
+            outType.DeleteItem(MF.MF_MT_YUV_MATRIX);
         }
 
         Log(withColor

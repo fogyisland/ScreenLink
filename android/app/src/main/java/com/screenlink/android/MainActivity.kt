@@ -555,7 +555,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         // 连接方式：先按偏好显示，等服务绑定上再以服务为准同步一次。
         // 不先设的话，面板一打开会先显示"USB"再跳成"网络"，像出了 bug。
-        val savedNetMode = prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, false)
+        val savedNetMode = prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, ScreenLinkService.DEFAULT_NETWORK_MODE)
         swNetworkMode.isChecked = savedNetMode
         updateNetworkModeDesc(savedNetMode)
         txtHint = findViewById(R.id.txtHint)
@@ -690,6 +690,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             findViewById<TextView>(R.id.tvDisplayDesc)?.text =
                 getString(R.string.display_source_current, choice.label)
             service?.requestDisplay(choice.index)
+            updateSecondaryButton()
             Log.i(TAG, "切换投屏源: ${choice.label}")
             // RadioButton 的 id 必须稳定（用带索引的 Constants），见 renderDisplayList
             @Suppress("UNUSED_VARIABLE") val unused = group
@@ -3640,7 +3641,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val port = ScreenLinkService.PORT
         val conn = service?.remoteAddress ?: ""
         val netMode = service?.networkMode
-            ?: prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, false)
+            ?: prefs.getBoolean(ScreenLinkService.KEY_NETWORK_MODE, ScreenLinkService.DEFAULT_NETWORK_MODE)
 
         // ⚠️ 网络信息是在**后台线程**里取的，但 getString 读的是已包装好的资源，
         //    线程安全没问题（Resources 本身是线程安全的）。
@@ -3903,6 +3904,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     override fun onDisplaySelectionChanged(index: Int) {
         runOnUiThread {
+            updateSecondaryButton()
             val target = displayChoices.firstOrNull { it.index == index } ?: return@runOnUiThread
             val group = findViewById<RadioGroup>(R.id.rgDisplay) ?: return@runOnUiThread
             if (group.checkedRadioButtonId == target.viewId) return@runOnUiThread
@@ -4163,12 +4165,21 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private fun updateSecondaryButton() {
         val btn = findViewById<Button>(R.id.btnSecondary) ?: return
         val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
+        val active = secondary != null && service?.selectedDisplayIndex == secondary.index
         btn.text = if (secondary == null) {
             getString(R.string.btn_secondary)
         } else {
             getString(R.string.btn_secondary_size, secondary.width, secondary.height)
         }
         btn.alpha = if (secondary == null) 0.6f else 1f
+        btn.isSelected = active
+        btn.setBackgroundColor(
+            when {
+                active -> 0xAA00AA55.toInt()
+                secondary != null -> 0x552F7AD6.toInt()
+                else -> 0x33444B58.toInt()
+            }
+        )
     }
 
     /**
@@ -4190,7 +4201,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         val current = service?.selectedDisplayIndex ?: -1
         val target = if (current == secondary.index) -1 else secondary.index
-        service?.requestDisplay(target)
+        if (service?.requestDisplay(target) == true) {
+            onDisplaySelectionChanged(target)
+        }
         Log.i(TAG, "副屏按钮: $current -> $target")
     }
 

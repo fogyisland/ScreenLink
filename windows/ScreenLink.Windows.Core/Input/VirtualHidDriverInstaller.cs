@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace ScreenLink.Windows.Core.Input;
@@ -200,6 +202,19 @@ public static class VirtualHidDriverInstaller
         {
             if (File.Exists(candidate)) return candidate;
         }
+
+        // 开发态兜底：从 bin\Release\net8.0-windows\win-x64\ 往上找仓库里的 ScreenLink.VirtualHidUmdf\out\
+        try
+        {
+            var dir = new DirectoryInfo(baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
+            {
+                string devOut = Path.Combine(dir.FullName, "windows", "ScreenLink.VirtualHidUmdf", "out", InfFileName);
+                if (File.Exists(devOut)) return devOut;
+            }
+        }
+        catch { }
+
         return null;
     }
 
@@ -234,74 +249,111 @@ public static class VirtualHidDriverInstaller
                 $"在 {Path.Combine(AppContext.BaseDirectory, "vhf", InfFileName)} 找不到驱动包");
         }
 
+        string pkgDir = Path.GetDirectoryName(infPath)!;
+        if (!File.Exists(Path.Combine(pkgDir, "ScreenLinkHidUmdf.dll")))
+        {
+            return new DriverInstallResult(false, DriverInstallError.InfMissing,
+                $"驱动包不完整：缺少 {Path.Combine(pkgDir, "ScreenLinkHidUmdf.dll")}");
+        }
+
         Say($"驱动包: {infPath}");
 
-        // ---- 1. 从 INF 读 Class GUID / 类名 ----
-        var classGuid = Guid.Empty;
-        var className = new StringBuilder(64);
-        if (!SetupDiGetINFClassW(infPath, ref classGuid, className, (uint)className.Capacity, out _))
-        {
-            int err = Marshal.GetLastWin32Error();
-            return new DriverInstallResult(false, DriverInstallError.InfUnreadable,
-                $"SetupDiGetINFClass 失败, err={err}");
-        }
-
-        Say($"INF 类={className} GUID={classGuid}");
-
-        // ---- 2. 设备节点：已有就复用，没有才建 ----
+        // ---- 0. 确保驱动包签名被本机受信任的根证书链认可 ----
         //
-        // ⚠️ devcon 是先盲目 CreateDeviceInfo 再 Update。那会导致
-        //    同一台机器上出现**多个** Root\ScreenLinkHid 节点（每装一次多一个），
-        //    平板那边就会看到好几块"虚拟键盘"。这里先查重。
-        bool created = false;
-        if (FindDeviceInstanceId() is null)
-        {
-            if (!TryCreateRootDevice(classGuid, className.ToString(), out DriverInstallResult? fail))
-                return fail!;
-
-            created = true;
-            Say("已创建 Root\\ScreenLinkHid 设备节点");
-        }
-        else
-        {
-            Say("设备节点已存在，直接更新驱动");
-        }
-
-        // ---- 3. 把 INF 发布进 DriverStore 并绑定到设备 ----
+        // 实测（setupapi.dev.log）：在非原始构建机上安装测试签名的 UMDF 驱动时，
+        // 若根 CA 证书未安装到 LocalMachine\Root（或原驱动包只带了叶子签名、根 CA
+        // .cer 未随包分发），DriverStore 校验会直接报：
+        //   0x800B0109 (CERT_E_UNTRUSTEDROOT) / 0x800B010A (CERT_E_CHAINING)
+        // 并拒绝导入（UpdateDriverForPlugAndPlayDevices 失败）。
         //
-        // 这一步 = devcon 的 "update"。没有它，第 2 步建出来的只是个空壳。
-        progress?.Report("把驱动发布到 DriverStore…");
-        if (!UpdateDriverForPlugAndPlayDevicesW(
-                IntPtr.Zero, HardwareId, infPath, InstallFlagForce, out bool reboot))
+        // 处理顺序：
+        //   1) 当前 .cat 已链到 LocalMachine\Root → 确保发布者在 TrustedPublisher，直接安装
+        //   2) 同目录有配套 .cer 或 .cat 内嵌了根 CA → 自动导入 LocalMachine\Root + TrustedPublisher
+        //   3) 两者都没有（历史构建包丢了根 CA）→ 生成本机两级自签证书（根 CA + 代码签名叶子），
+        //      在临时目录重签 DLL、重建 Catalog v2 并签名，安装根 CA 与发布者证书后再装驱动
+        string effectiveInfPath = infPath;
+        string? tempStageDir = null;
+        try
         {
-            int err = Marshal.GetLastWin32Error();
+            var trustErr = EnsurePackageTrustedAndPrepared(
+                infPath, Say, out effectiveInfPath, out tempStageDir);
+            if (trustErr is not null)
+                return trustErr;
 
-            // 更新失败时，如果我们刚建了节点，把它删掉 ——
-            // 否则留一个永远黄叹号的设备在设备管理器里，用户会当成"装坏了"。
-            if (created) TryRemoveDevice();
+            // ---- 1. 从 INF 读 Class GUID / 类名 ----
+            var classGuid = Guid.Empty;
+            var className = new StringBuilder(64);
+            if (!SetupDiGetINFClassW(effectiveInfPath, ref classGuid, className, (uint)className.Capacity, out _))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new DriverInstallResult(false, DriverInstallError.InfUnreadable,
+                    $"SetupDiGetINFClass 失败, err=0x{(uint)err:X8} ({err})");
+            }
 
-            return new DriverInstallResult(false,
-                err == 5 ? DriverInstallError.AccessDenied : DriverInstallError.DriverUpdateFailed,
-                $"UpdateDriverForPlugAndPlayDevices 失败, err={err}") { RebootRequired = reboot };
+            Say($"INF 类={className} GUID={classGuid}");
+
+            // ---- 2. 设备节点：已有就复用，没有才建 ----
+            //
+            // ⚠️ devcon 是先盲目 CreateDeviceInfo 再 Update。那会导致
+            //    同一台机器上出现**多个** Root\ScreenLinkHid 节点（每装一次多一个），
+            //    平板那边就会看到好几块"虚拟键盘"。这里先查重。
+            bool created = false;
+            if (FindDeviceInstanceId() is null)
+            {
+                if (!TryCreateRootDevice(classGuid, className.ToString(), out DriverInstallResult? fail))
+                    return fail!;
+
+                created = true;
+                Say("已创建 Root\\ScreenLinkHid 设备节点");
+            }
+            else
+            {
+                Say("设备节点已存在，直接更新驱动");
+            }
+
+            // ---- 3. 把 INF 发布进 DriverStore 并绑定到设备 ----
+            //
+            // 这一步 = devcon 的 "update"。没有它，第 2 步建出来的只是个空壳。
+            progress?.Report("把驱动发布到 DriverStore…");
+            if (!UpdateDriverForPlugAndPlayDevicesW(
+                    IntPtr.Zero, HardwareId, effectiveInfPath, InstallFlagForce, out bool reboot))
+            {
+                int err = Marshal.GetLastWin32Error();
+
+                // 更新失败时，如果我们刚建了节点，把它删掉 ——
+                // 否则留一个永远黄叹号的设备在设备管理器里，用户会当成"装坏了"。
+                if (created) TryRemoveDevice();
+
+                return new DriverInstallResult(false,
+                    err == 5 ? DriverInstallError.AccessDenied : DriverInstallError.DriverUpdateFailed,
+                    FormatUpdateDriverError(err)) { RebootRequired = reboot };
+            }
+
+            Say("驱动已安装并绑定到设备");
+
+            // ---- 4. 等设备真的起来（驱动加载是异步的）----
+            //
+            // 装完立刻读 IsDriverRunning 会有几百毫秒的窗口读不到，
+            // 界面那边就会显示"未安装"，用户又要再点一次。
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                if (IsDriverRunning()) break;
+                Thread.Sleep(200);
+            }
+
+            bool running = IsDriverRunning();
+            Say(running ? "设备已启动" : "设备已安装，但驱动尚未加载完成（可能稍后生效）");
+
+            return new DriverInstallResult(true, DriverInstallError.None) { RebootRequired = reboot };
         }
-
-        Say("驱动已安装并绑定到设备");
-
-        // ---- 4. 等设备真的起来（驱动加载是异步的）----
-        //
-        // 装完立刻读 IsDriverRunning 会有几百毫秒的窗口读不到，
-        // 界面那边就会显示"未安装"，用户又要再点一次。
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < TimeSpan.FromSeconds(10))
+        finally
         {
-            if (IsDriverRunning()) break;
-            Thread.Sleep(200);
+            if (tempStageDir is not null)
+            {
+                try { Directory.Delete(tempStageDir, recursive: true); } catch { }
+            }
         }
-
-        bool running = IsDriverRunning();
-        Say(running ? "设备已启动" : "设备已安装，但驱动尚未加载完成（可能稍后生效）");
-
-        return new DriverInstallResult(true, DriverInstallError.None) { RebootRequired = reboot };
     }
 
     /// <summary>
@@ -531,6 +583,10 @@ public static class VirtualHidDriverInstaller
     private static List<string> FindHidChildInstanceIds()
     {
         var result = new List<string>();
+        string? rootId = FindDeviceInstanceId();
+        if (rootId is null) return result;
+        if (CM_Locate_DevNodeW(out uint rootDevInst, rootId, 0) != 0) return result;
+
         IntPtr devInfoSet = SetupDiGetClassDevsW(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
                                                  DigcfAllClasses | DigcfPresent);
         if (devInfoSet == IntPtr.Zero || devInfoSet == new IntPtr(-1)) return result;
@@ -547,9 +603,13 @@ public static class VirtualHidDriverInstaller
                     continue;
 
                 string id = idb.ToString();
-                // HID 子设备 + 父设备是我们的 root 节点（枚举器 = HIDCLASS）
-                if (id.StartsWith(@"HID\HIDCLASS\", StringComparison.OrdinalIgnoreCase))
+                // 必须比对父设备 devInst，只删属于我们 Root\ScreenLinkHid 的子设备，绝不误删其它 HID 设备
+                if (id.StartsWith(@"HID\HIDCLASS\", StringComparison.OrdinalIgnoreCase) &&
+                    CM_Get_Parent(out uint parentDevInst, data.DevInst, 0) == 0 &&
+                    parentDevInst == rootDevInst)
+                {
                     result.Add(id);
+                }
             }
         }
         finally
@@ -762,7 +822,7 @@ public static class VirtualHidDriverInstaller
                 && Enum.IsDefined(typeof(DriverInstallError), code))
                 error = (DriverInstallError)code;
 
-            string detail = string.Join("\n", lines.Skip(2)).Trim();
+            string detail = string.Join("\n", lines.Skip(3)).Trim();
             return new DriverInstallResult(false, error,
                 detail.Length > 0 ? detail : $"提权子进程退出码 {p.ExitCode}");
         }
@@ -770,6 +830,414 @@ public static class VirtualHidDriverInstaller
         bool reboot = lines.Length > 2 && lines[2].Trim() == "1";
         string job = string.Join("\n", lines.Skip(3)).Trim();
         return new DriverInstallResult(true, DriverInstallError.None, job) { RebootRequired = reboot };
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // 证书信任与本机重签（解决跨机安装 0x800B0109 / 0x800B010A）
+    // ─────────────────────────────────────────────────────────────
+
+    private static string FormatUpdateDriverError(int err)
+    {
+        uint u = (uint)err;
+        string hint = u switch
+        {
+            0x800B0109 => "根证书不受本机信任（CERT_E_UNTRUSTEDROOT）",
+            0x800B010A => "无法构建到受信任根的证书链（CERT_E_CHAINING）",
+            0xE0000247 => "驱动签名被系统策略拒绝（ERROR_DRIVER_NONNATIVE）",
+            0xE0000242 => "驱动 Authenticode 信任未建立（ERROR_AUTHENTICODE_TRUST_NOT_ESTABLISHED）",
+            0xE000022F => "缺少有效 catalog 签名（ERROR_NO_CATALOG_FOR_OEM_INF）",
+            0x0000010A => "驱动包导入 DriverStore 失败（通常为签名校验未通过，详见 C:\\Windows\\INF\\setupapi.dev.log）",
+            0x00000005 => "权限不足（需要管理员）",
+            _ => "",
+        };
+        return string.IsNullOrEmpty(hint)
+            ? $"UpdateDriverForPlugAndPlayDevices 失败, err=0x{u:X8} ({err})"
+            : $"UpdateDriverForPlugAndPlayDevices 失败, err=0x{u:X8} ({err}): {hint}";
+    }
+
+    /// <summary>
+    /// 确保驱动包（<c>.cat</c> + <c>.dll</c>）的签名链被 <c>LocalMachine\Root</c> 与
+    /// <c>LocalMachine\TrustedPublisher</c> 信任；若原包丢失了根 CA 证书则自动在临时目录
+    /// 用本机两级自签证书重签。
+    /// </summary>
+    private static DriverInstallResult? EnsurePackageTrustedAndPrepared(
+        string infPath,
+        Action<string> say,
+        out string effectiveInfPath,
+        out string? tempStageDir)
+    {
+        effectiveInfPath = infPath;
+        tempStageDir = null;
+
+        string dir = Path.GetDirectoryName(infPath)!;
+        string dllPath = Path.Combine(dir, "ScreenLinkHidUmdf.dll");
+        string catPath = Path.Combine(dir, "ScreenLinkHidUmdf.cat");
+
+        using X509Certificate2? signerCert = File.Exists(catPath) ? TryGetSignerCert(catPath) : null;
+        if (signerCert is not null)
+        {
+            // 1) 已经链到 LocalMachine\Root：只需确保发布者在 TrustedPublisher
+            if (IsTrustedInLocalMachineRoot(signerCert))
+            {
+                EnsureCertInLocalMachineStore(signerCert, StoreName.TrustedPublisher);
+                say($"驱动签名已受本机信任（{signerCert.Subject}）");
+                return null;
+            }
+
+            // 2) 查找同目录 .cer 或 .cat PKCS#7 内嵌的根 CA 证书
+            using X509Certificate2? matchingCa = FindMatchingRootCa(dir, catPath, signerCert);
+            if (matchingCa is not null)
+            {
+                say($"导入驱动根证书到受信任的根证书颁发机构（{matchingCa.Subject}）…");
+                EnsureCertInLocalMachineStore(matchingCa, StoreName.Root);
+                EnsureCertInLocalMachineStore(signerCert, StoreName.TrustedPublisher);
+                return null;
+            }
+        }
+
+        // 3) 历史驱动包没有随包分发根 CA（或 .cat 缺失）→ 生成本机两级证书并重签临时副本
+        say("驱动包缺少本机受信任的根证书，正在生成本机签名证书并重新封装驱动包…");
+        try
+        {
+            (string stageDir, string stageInf) = CreateAndSignLocalStagingPackage(
+                dllPath, infPath, installToLocalMachineStores: true, say);
+            tempStageDir = stageDir;
+            effectiveInfPath = stageInf;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return new DriverInstallResult(false, DriverInstallError.DriverUpdateFailed,
+                $"准备驱动签名失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 供诊断工具（<c>MfTest.exe hiddrv signtest</c>）验证本机两级证书生成 +
+    /// <c>CryptUIWizDigitalSign</c> + <c>New-FileCatalog</c> 整条重签链路，不修改系统证书存储。
+    /// </summary>
+    public static bool SelfTestLocalSign(string dllPath, string infPath, Action<string> say)
+    {
+        string? stageDir = null;
+        try
+        {
+            (stageDir, _) = CreateAndSignLocalStagingPackage(
+                dllPath, infPath, installToLocalMachineStores: false, say);
+            string stageDll = Path.Combine(stageDir, "ScreenLinkHidUmdf.dll");
+            string stageCat = Path.Combine(stageDir, "ScreenLinkHidUmdf.cat");
+            using var dllSigner = TryGetSignerCert(stageDll);
+            using var catSigner = TryGetSignerCert(stageCat);
+            if (dllSigner is null || catSigner is null)
+            {
+                say("自检失败：重签后的 DLL 或 CAT 读取不到签名证书");
+                return false;
+            }
+
+            var embedded = new X509Certificate2Collection();
+            embedded.Import(File.ReadAllBytes(stageCat));
+            say($"自检通过：DLL/CAT 签名者 = {catSigner.Subject}，CAT 内嵌证书数 = {embedded.Count}");
+            return embedded.Count >= 2;
+        }
+        finally
+        {
+            if (stageDir is not null)
+            {
+                try { Directory.Delete(stageDir, recursive: true); } catch { }
+            }
+        }
+    }
+
+    private static (string StageDir, string StageInf) CreateAndSignLocalStagingPackage(
+        string dllPath,
+        string infPath,
+        bool installToLocalMachineStores,
+        Action<string> say)
+    {
+        // ---- 生成两级证书（与 MfTest\CertTool.cs 保持完全一致的约束）----
+        using var caRsa = RSA.Create(2048);
+        var caReq = new CertificateRequest(
+            "CN=ScreenLink Local Driver Root", caRsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        caReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        caReq.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+
+        DateTimeOffset notBefore = DateTimeOffset.UtcNow.AddDays(-1);
+        DateTimeOffset notAfter = DateTimeOffset.UtcNow.AddYears(10);
+        using var caCert = caReq.CreateSelfSigned(notBefore, notAfter);
+
+        using var leafRsa = RSA.Create(2048);
+        var leafReq = new CertificateRequest(
+            "CN=ScreenLink Local Driver Signer", leafRsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        leafReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        leafReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        leafReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new Oid("1.3.6.1.5.5.7.3.3") }, false));
+
+        using var leafNoKey = leafReq.Create(caCert, notBefore, notAfter, Guid.NewGuid().ToByteArray());
+        using var leafWithKey = leafNoKey.CopyWithPrivateKey(leafRsa);
+
+        // 仅导出公钥部分装进 LocalMachine 存储（不把私钥留在机器里）
+        using var caPublic = new X509Certificate2(caCert.Export(X509ContentType.Cert));
+        using var leafPublic = new X509Certificate2(leafWithKey.Export(X509ContentType.Cert));
+
+        if (installToLocalMachineStores)
+        {
+            EnsureCertInLocalMachineStore(caPublic, StoreName.Root);
+            EnsureCertInLocalMachineStore(leafPublic, StoreName.TrustedPublisher);
+            say($"已安装本机驱动根证书（thumb={caPublic.Thumbprint[..8]}…）");
+        }
+
+        // 准备干净的临时打包目录（只放 DLL + INF，避免 New-FileCatalog 把无关文件打进 .cat）
+        string stageDir = Path.Combine(
+            Path.GetTempPath(), $"screenlink-hid-stage-{Environment.ProcessId}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stageDir);
+
+        try
+        {
+            string stageDll = Path.Combine(stageDir, "ScreenLinkHidUmdf.dll");
+            string stageInf = Path.Combine(stageDir, InfFileName);
+            string stageCat = Path.Combine(stageDir, "ScreenLinkHidUmdf.cat");
+            File.Copy(dllPath, stageDll, overwrite: true);
+            File.Copy(infPath, stageInf, overwrite: true);
+
+            // 经 PFX 往返确保 CryptUIWizDigitalSign 可获取私钥句柄
+            string pfxPwd = Guid.NewGuid().ToString("N");
+            byte[] pfxBytes = new X509Certificate2Collection { leafWithKey, caPublic }
+                .Export(X509ContentType.Pfx, pfxPwd)!;
+
+            using var signingCert = LoadSigningCert(pfxBytes, pfxPwd);
+
+            // 1) 重签 DLL
+            SignFileWithCert(stageDll, signingCert, caPublic);
+            say("已使用本机证书重签 ScreenLinkHidUmdf.dll");
+
+            // 2) 生成 Catalog v2（与 build-umdf.ps1 保持一致）
+            string psScript =
+                $"New-FileCatalog -Path '{EscapePsSingleQuote(stageDir)}' " +
+                $"-CatalogFilePath '{EscapePsSingleQuote(stageCat)}' -CatalogVersion 2 | Out-Null";
+            var (rc, output) = RunTool("powershell.exe",
+                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{psScript}\"");
+            if (rc != 0 || !File.Exists(stageCat))
+                throw new InvalidOperationException($"New-FileCatalog 失败 (exit={rc}): {output}");
+
+            // 3) 签名 CAT
+            SignFileWithCert(stageCat, signingCert, caPublic);
+            say("已重新生成并签名 ScreenLinkHidUmdf.cat");
+
+            return (stageDir, stageInf);
+        }
+        catch
+        {
+            try { Directory.Delete(stageDir, recursive: true); } catch { }
+            throw;
+        }
+    }
+
+    private static X509Certificate2 LoadSigningCert(byte[] pfxBytes, string password)
+    {
+        // EphemeralKeySet 不落盘；若系统 CryptoAPI 拒绝内存密钥则退回 UserKeySet（Dispose 自动清理）
+        try
+        {
+            return new X509Certificate2(pfxBytes, password,
+                X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+        }
+        catch
+        {
+            return new X509Certificate2(pfxBytes, password,
+                X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
+        }
+    }
+
+    private static void SignFileWithCert(string filePath, X509Certificate2 signingCert, X509Certificate2 caCert)
+    {
+        IntPtr memStore = CertOpenStore(
+            new IntPtr(CertStoreProvMemory), 0, IntPtr.Zero, 0, IntPtr.Zero);
+        if (memStore == IntPtr.Zero)
+            throw new InvalidOperationException($"CertOpenStore 失败, err=0x{(uint)Marshal.GetLastWin32Error():X8}");
+
+        IntPtr hashOidPtr = IntPtr.Zero;
+        IntPtr extInfoPtr = IntPtr.Zero;
+        try
+        {
+            CertAddCertificateContextToStore(
+                memStore, caCert.Handle, CertStoreAddReplaceExisting, IntPtr.Zero);
+
+            hashOidPtr = Marshal.StringToHGlobalAnsi("2.16.840.1.101.3.4.2.1"); // SHA-256
+            var extInfo = new CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO
+            {
+                dwSize = (uint)Marshal.SizeOf<CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO>(),
+                dwAttrFlags = 0,
+                pwszDescription = IntPtr.Zero,
+                pwszMoreInfoLocation = IntPtr.Zero,
+                pszHashAlg = hashOidPtr,
+                pwszSigningCertDisplayString = IntPtr.Zero,
+                hAdditionalCertStore = memStore,
+                psAuthenticated = IntPtr.Zero,
+                psUnauthenticated = IntPtr.Zero,
+            };
+            extInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO>());
+            Marshal.StructureToPtr(extInfo, extInfoPtr, false);
+
+            var signInfo = new CRYPTUI_WIZ_DIGITAL_SIGN_INFO
+            {
+                dwSize = (uint)Marshal.SizeOf<CRYPTUI_WIZ_DIGITAL_SIGN_INFO>(),
+                dwSubjectChoice = CryptUiWizDigitalSignSubjectFile,
+                pwszFileName = filePath,
+                dwSigningCertChoice = CryptUiWizDigitalSignCert,
+                pSigningCertContext = signingCert.Handle,
+                pwszTimestampURL = null,
+                dwAdditionalCertChoice = CryptUiWizDigitalSignAddChain,
+                pSignExtInfo = extInfoPtr,
+            };
+
+            if (!CryptUIWizDigitalSign(CryptUiWizNoUi, IntPtr.Zero, null, ref signInfo, IntPtr.Zero))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException(
+                    $"CryptUIWizDigitalSign({Path.GetFileName(filePath)}) 失败, err=0x{(uint)err:X8} ({err})");
+            }
+        }
+        finally
+        {
+            if (extInfoPtr != IntPtr.Zero) Marshal.FreeHGlobal(extInfoPtr);
+            if (hashOidPtr != IntPtr.Zero) Marshal.FreeHGlobal(hashOidPtr);
+            CertCloseStore(memStore, 0);
+        }
+    }
+
+    private static string EscapePsSingleQuote(string value) => value.Replace("'", "''");
+
+    private static X509Certificate2? TryGetSignerCert(string signedFilePath)
+    {
+        try
+        {
+            using var basic = X509Certificate.CreateFromSignedFile(signedFilePath);
+            return new X509Certificate2(basic);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsTrustedInLocalMachineRoot(X509Certificate2 signerCert)
+    {
+        try
+        {
+            using var chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+            if (!chain.Build(signerCert) || chain.ChainElements.Count == 0)
+                return false;
+
+            // SetupAPI/PlugPlay 服务以 LocalSystem 运行，只认 LocalMachine\Root（不认 CurrentUser\Root）
+            X509Certificate2 root = chain.ChainElements[^1].Certificate;
+            return IsCertInLocalMachineStore(root, StoreName.Root);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static X509Certificate2? FindMatchingRootCa(
+        string dir, string catPath, X509Certificate2 signerCert)
+    {
+        var candidates = new List<X509Certificate2>();
+        try
+        {
+            // 1) 同目录 .cer 文件（优先 ScreenLinkHidUmdf.cer）
+            var cerFiles = Directory.EnumerateFiles(dir, "*.cer")
+                .OrderByDescending(f => string.Equals(
+                    Path.GetFileName(f), "ScreenLinkHidUmdf.cer", StringComparison.OrdinalIgnoreCase));
+            foreach (string cer in cerFiles)
+            {
+                try { candidates.Add(new X509Certificate2(cer)); } catch { }
+            }
+
+            // 2) .cat 内嵌证书链（如果构建时把根 CA 打进了签名里）
+            if (File.Exists(catPath))
+            {
+                try
+                {
+                    var embedded = new X509Certificate2Collection();
+                    embedded.Import(File.ReadAllBytes(catPath));
+                    foreach (var c in embedded)
+                        candidates.Add(new X509Certificate2(c));
+                }
+                catch { }
+            }
+
+            foreach (var cand in candidates)
+            {
+                if (!IsCertificateAuthority(cand)) continue;
+                if (!string.Equals(cand.Subject, signerCert.Issuer, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (VerifyChainWithExtraRoot(signerCert, cand))
+                {
+                    var match = new X509Certificate2(cand);
+                    return match;
+                }
+            }
+        }
+        finally
+        {
+            foreach (var c in candidates) c.Dispose();
+        }
+        return null;
+    }
+
+    private static bool IsCertificateAuthority(X509Certificate2 cert)
+    {
+        foreach (X509Extension ext in cert.Extensions)
+        {
+            if (ext is X509BasicConstraintsExtension bc)
+                return bc.CertificateAuthority;
+        }
+        return false;
+    }
+
+    private static bool VerifyChainWithExtraRoot(X509Certificate2 signerCert, X509Certificate2 caCert)
+    {
+        try
+        {
+            using var chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+            chain.ChainPolicy.ExtraStore.Add(caCert);
+            if (!chain.Build(signerCert) || chain.ChainElements.Count == 0)
+                return false;
+
+            X509Certificate2 root = chain.ChainElements[^1].Certificate;
+            return string.Equals(root.Thumbprint, caCert.Thumbprint, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCertInLocalMachineStore(X509Certificate2 cert, StoreName storeName)
+    {
+        try
+        {
+            using var store = new X509Store(storeName, StoreLocation.LocalMachine);
+            store.Open(OpenFlags.ReadOnly);
+            var found = store.Certificates.Find(X509FindType.FindByThumbprint, cert.Thumbprint, false);
+            return found.Count > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void EnsureCertInLocalMachineStore(X509Certificate2 cert, StoreName storeName)
+    {
+        if (IsCertInLocalMachineStore(cert, storeName)) return;
+        using var store = new X509Store(storeName, StoreLocation.LocalMachine);
+        store.Open(OpenFlags.ReadWrite);
+        store.Add(cert);
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -1006,4 +1474,75 @@ public static class VirtualHidDriverInstaller
     [DllImport("cfgmgr32.dll", SetLastError = true)]
     private static extern uint CM_Get_DevNode_Status(
         out uint status, out uint problemNumber, uint devInst, uint flags);
+
+    [DllImport("cfgmgr32.dll", SetLastError = true)]
+    private static extern uint CM_Get_Parent(
+        out uint parentDevInst, uint devInst, uint flags);
+
+    // ---- CryptoAPI / CryptUI（本机重签 UMDF 驱动包）----
+
+    private const uint CryptUiWizNoUi = 0x0001;
+    private const uint CryptUiWizDigitalSignSubjectFile = 0x01;
+    private const uint CryptUiWizDigitalSignCert = 0x01;
+    private const uint CryptUiWizDigitalSignAddChain = 0x01;
+    private const int CertStoreProvMemory = 2;
+    private const uint CertStoreAddReplaceExisting = 3;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CRYPTUI_WIZ_DIGITAL_SIGN_INFO
+    {
+        public uint dwSize;
+        public uint dwSubjectChoice;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string pwszFileName;
+        public uint dwSigningCertChoice;
+        public IntPtr pSigningCertContext;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? pwszTimestampURL;
+        public uint dwAdditionalCertChoice;
+        public IntPtr pSignExtInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO
+    {
+        public uint dwSize;
+        public uint dwAttrFlags;
+        public IntPtr pwszDescription;
+        public IntPtr pwszMoreInfoLocation;
+        public IntPtr pszHashAlg;
+        public IntPtr pwszSigningCertDisplayString;
+        public IntPtr hAdditionalCertStore;
+        public IntPtr psAuthenticated;
+        public IntPtr psUnauthenticated;
+    }
+
+    [DllImport("cryptui.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUIWizDigitalSign(
+        uint dwFlags,
+        IntPtr hwndParent,
+        [MarshalAs(UnmanagedType.LPWStr)] string? pwszWizardTitle,
+        ref CRYPTUI_WIZ_DIGITAL_SIGN_INFO pDigitalSignInfo,
+        IntPtr ppSignContext);
+
+    [DllImport("crypt32.dll", SetLastError = true)]
+    private static extern IntPtr CertOpenStore(
+        IntPtr lpszStoreProvider,
+        uint dwEncodingType,
+        IntPtr hCryptProv,
+        uint dwFlags,
+        IntPtr pvPara);
+
+    [DllImport("crypt32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CertAddCertificateContextToStore(
+        IntPtr hCertStore,
+        IntPtr pCertContext,
+        uint dwAddDisposition,
+        IntPtr ppStoreContext);
+
+    [DllImport("crypt32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CertCloseStore(IntPtr hCertStore, uint dwFlags);
 }

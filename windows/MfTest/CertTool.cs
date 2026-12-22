@@ -92,8 +92,11 @@ internal static class CertTool
             }
 
             // ---- 导出 ----
+            // ⚠️ PFX 必须同时包含叶子证书和根证书（X509Certificate2Collection），
+            //    这样签名产物里自带完整证书链；同时导出根证书 .cer 给目标机信任。
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(pfxPath))!);
-            File.WriteAllBytes(pfxPath, leafCert.Export(X509ContentType.Pfx, password));
+            var pfxCollection = new X509Certificate2Collection { leafCert, caCert };
+            File.WriteAllBytes(pfxPath, pfxCollection.Export(X509ContentType.Pfx, password)!);
             File.WriteAllBytes(cerPath, caCert.Export(X509ContentType.Cert));
 
             Console.WriteLine($"  根证书      : {caCert.Subject}");

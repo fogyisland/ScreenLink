@@ -208,6 +208,12 @@ public sealed class ScreenLinkWorker : BackgroundService
                 {
                     _agents.EnsureAgent();
                 }
+                else if (!_options.Enabled)
+                {
+                    // ⚠️ 配置热重载把 Enabled 改成 false 后，必须真正停掉正在跑的 Agent，
+                    //    否则用户关闭投屏后画面依然继续推送。
+                    _agents.StopAgent();
+                }
             }
             catch (Exception ex)
             {
@@ -222,11 +228,14 @@ public sealed class ScreenLinkWorker : BackgroundService
                 WriteLog($"Ctrl+Alt+Del（控制台会话）: {detail}");
             }
 
+            // ⚠️ 每轮循环只自增一次 tick（以前在 224 行和 262 行各写了 ++tick，一轮加了两次）
+            bool everyFiveSeconds = (++tick % 5 == 0);
+
             // 配置目录的 ACL 要**跟着登录状态走**：
             // 有人登录 → 给那个人写权限（界面进程要用）；
             // 人走了 → 收回来。
             // 每 5 秒看一眼就够（ACL 改动有开销，不能每秒做）。
-            if (++tick % 5 == 0) RefreshConfigDirectoryAcl();
+            if (everyFiveSeconds) RefreshConfigDirectoryAcl();
 
             // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
             //
@@ -261,7 +270,7 @@ public sealed class ScreenLinkWorker : BackgroundService
 
             // 发布会话目录：代理会把它转给平板端，平板端据此选择投哪个会话
             // （每 5 秒一次就够了，不用每秒写文件）
-            if (++tick % 5 == 0)
+            if (everyFiveSeconds)
             {
                 // 配置热重载：用户在主界面改了「启用/停用」「锁不锁会话」等服务端的项，
                 // 以前要重启服务才生效（实际是永远不生效）。
@@ -427,15 +436,17 @@ public sealed class ScreenLinkWorker : BackgroundService
 
         CaptureTarget target = picked ?? CaptureTarget.VirtualScreen();
 
-        // 3) 推流
+        // 3) 推流（WiFi 模式不依赖 adb）
         string? adbPath = AdbTunnel.FindAdb();
-        if (adbPath is null)
+        bool wifiOnly = (_options.LinkMode ?? "auto").Trim().ToLowerInvariant()
+            is "wifi" or "lan" or "network";
+        if (adbPath is null && !wifiOnly)
         {
             WriteLog("找不到 adb.exe，无法建立 USB 隧道");
             return;
         }
 
-        using var adb = new AdbTunnel(adbPath);
+        using var adb = new AdbTunnel(adbPath ?? "adb.exe");
         // 服务也没有控制台 —— AdbTunnel 的诊断要转发到服务日志
         adb.Log += WriteLog;
         var runner = new LinkSessionRunner(adb)
@@ -447,6 +458,15 @@ public sealed class ScreenLinkWorker : BackgroundService
             MaxHeight = _options.MaxHeight,
             TouchReturn = _options.TouchReturn,
             Target = target,
+            LinkMode = _options.LinkMode,
+            WifiHost = _options.WifiHost,
+            WifiPort = _options.WifiPort,
+            DiscoveryPort = _options.DiscoveryPort,
+            DiscoveryTimeoutMs = _options.DiscoveryTimeoutMs,
+            BroadcastMode = _options.BroadcastMode,
+            BroadcastMaxPeers = _options.BroadcastMaxPeers,
+            PairingCode = _options.PairingCode,
+            DeviceIdHex = _options.DeviceId,
             AndroidPackage = _options.AndroidPackage,
             AndroidActivity = _options.AndroidActivity,
         };

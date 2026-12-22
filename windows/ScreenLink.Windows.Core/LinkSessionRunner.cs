@@ -277,6 +277,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             Log?.Invoke($"平板主动连入（{who}），开始推流");
 
             await SendSessionListAsync(ct);
+            // ⚠️ 平板主动连入也必须发显示器列表 —— 以前漏了这一行，
+            //    导致平板手动连接 / 多实例模式下永远拿不到 DisplayList，顶栏「副屏」按钮始终置灰。
+            await SendDisplayListAsync(ct);
             await SendStatusAsync(ct);
 
             _capture.Paused = false;
@@ -743,6 +746,12 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     private DateTime _windowFallbackCooldownUntil = DateTime.MinValue;
 
+    /// <summary>连续抓到全黑屏幕帧的次数（避免冷启动或单帧黑屏误切到窗口模式）。</summary>
+    private int _screenBlankCount;
+
+    /// <summary>自动退回窗口采集前的原始屏幕/显示器目标，窗口不可用时还原回来。</summary>
+    private CaptureTarget? _fallbackOriginTarget;
+
     /// <summary>采集目标切换的冷却时间（秒）。</summary>
     private const int WindowFallbackCooldownSeconds = 10;
 
@@ -1138,43 +1147,27 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     /// <summary>
     /// 实际使用的帧间隔（毫秒）。
-    ///
-    /// 初始值 = 目标帧率对应的间隔；之后根据平板端上报的解码延迟做拥塞控制：
-    /// 平板端解码不过来时（队列积压 → 延迟变大）就放慢发送，
-    /// 等它消化掉积压再提速。这样端到端延迟不会无限累积。
+    /// <summary>
+    /// 目标帧间隔（毫秒），随 <see cref="Fps"/> 实时生效（界面调帧率滑块无需重连）。
     /// </summary>
-    private double _frameIntervalMs;
+    private double FrameIntervalMs => 1000.0 / Math.Max(1, Fps);
 
 
     /// <summary>
     /// 根据平板端上报的"在途帧数"做拥塞控制。
-    ///
-    /// ⚠️ 协议里的字段叫 decodeMs，但它实际承载的是**帧年龄**
-    ///    （从喂进解码器到出画），也就是端到端延迟 —— 不是解码耗时。
-    ///    这个语义以前被当成"解码耗时"，误导了整条链路的判断
-    ///    （比如以为"解码要 50ms"就一定是解码器慢，其实是端到端延迟）。
-    ///
-    /// 在途帧数 = 已经喂给解码器、但还没显示出来的帧数。
-    /// 这个信号比"延迟毫秒数"可靠得多：
-    ///   - 延迟在解码器空闲时是**陈旧值**（不会更新），
-    ///     两端会互相等待（我们等延迟下降，它等我们发帧）；
-    ///   - 在途帧数是实时的：多了说明我们发快了，少了说明它饿着了。
-    ///
-    /// 策略：
-    ///   - 在途 &gt; 目标深度 → 暂停一小会儿，让它把队列消化掉；
-    ///   - 在途 == 0 → 解码器饿着了 → 立刻恢复发送。
     /// </summary>
     private void AdjustForPendingFrames(int pending)
     {
         _pendingFrames = pending;
 
-        const int targetDepth = 2;
+        // 60fps 高帧率时，网络传输 + 硬解管线自然存在 2~3 帧在途，适当放宽避免误限流
+        int targetDepth = Fps >= 45 ? 3 : 2;
 
         if (pending > targetDepth)
         {
             // 按超出量决定暂停多久（解码器按帧间隔一个个消化）
             int over = pending - targetDepth;
-            int pauseMs = (int)Math.Clamp(over * _frameIntervalMs, 30, 800);
+            int pauseMs = (int)Math.Clamp(over * FrameIntervalMs, 10, 400);
             _pauseUntil = DateTime.UtcNow.AddMilliseconds(pauseMs);
         }
         else if (pending == 0)
@@ -1309,7 +1302,6 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
         _cts = new CancellationTokenSource();
         _link.TouchReturnEnabled = TouchReturn;
-        _frameIntervalMs = 1000.0 / Math.Max(1, Fps);
 
         _superviseTask = Task.Run(() => SuperviseAsync(_cts.Token));
 
@@ -1682,6 +1674,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             }
         }
 
+        bool usedConfiguredHost = !string.IsNullOrEmpty(host);
         if (string.IsNullOrEmpty(host))
         {
             // 广播发现期间也要盯着监听 socket —— 否则平板主动连进来
@@ -1718,8 +1711,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             {
                 if (!isLogged())
                 {
-                    Log?.Invoke("WiFi 模式：没找到平板。可以在平板上打开「网络模式」后" +
-                                "直接填这台机器的 IP 主动连过来（见设置窗口的「连接方式」）。");
+                    Log?.Invoke("WiFi 模式：没找到平板。请确认平板与电脑在同一局域网且平板端已开启「网络模式」，" +
+                                "或在平板上填本机 IP 主动连过来（见设置窗口的「连接方式」）。");
                     setLogged(true);
                 }
                 return false;
@@ -1735,28 +1728,30 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
         setLogged(false);
 
-        // 2. 连过去
-        if (!IPAddress.TryParse(host, out IPAddress? addr))
+        // 2. 连过去（若保存的旧 IP 连不上，自动再跑一次局域网 UDP 发现兜底，避免换 WiFi 后旧 IP 永久卡死）
+        async Task<IPAddress?> ResolveIpv4Async(string targetHost)
         {
-            // 主机名：解析成 IPv4
+            if (IPAddress.TryParse(targetHost, out IPAddress? parsedIp)) return parsedIp;
             try
             {
-                IPAddress[] all = await Dns.GetHostAddressesAsync(host, ct);
-                addr = all.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+                IPAddress[] all = await Dns.GetHostAddressesAsync(targetHost, ct);
+                return all.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
             }
             catch (Exception ex)
             {
-                Log?.Invoke($"WiFi 模式：解析主机名 {host} 失败: {ex.Message}");
-                return false;
+                Log?.Invoke($"WiFi 模式：解析主机名 {targetHost} 失败: {ex.Message}");
+                return null;
             }
         }
 
+        IPAddress? addr = await ResolveIpv4Async(host);
         if (addr is null)
         {
             Log?.Invoke($"WiFi 模式：找不到 {host} 的 IPv4 地址");
             return false;
         }
 
+        bool connectedOnce = false;
         try
         {
             ActiveTransport = "wifi";
@@ -1764,7 +1759,37 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             // WiFi 拨号：真实局域网地址，必须认证
             ApplyPairing(_link, usb: false);
 
-            await _link.ConnectAsync(addr, port, ct);
+            try
+            {
+                await _link.ConnectAsync(addr, port, ct);
+            }
+            catch (Exception firstEx) when (usedConfiguredHost && !ct.IsCancellationRequested && !ConsumeRestartRequest())
+            {
+                // 手填/缓存的旧地址连不上 → 自动广播找一次当前局域网里的平板
+                Log?.Invoke($"WiFi 连接 {addr}:{port} 失败（{firstEx.Message}），尝试局域网自动发现…");
+                _link.Disconnect();
+                var fallback = await LanDiscovery.DiscoverAsync(
+                    DiscoveryPort > 0 ? DiscoveryPort : 5001,
+                    DiscoveryTimeoutMs > 0 ? DiscoveryTimeoutMs : 3000,
+                    null, ct);
+                if (fallback is null || string.IsNullOrEmpty(fallback.Address))
+                    throw;
+
+                int fbPort = fallback.Port > 0 ? fallback.Port : port;
+                IPAddress? fbAddr = await ResolveIpv4Async(fallback.Address);
+                if (fbAddr is null || (fbAddr.Equals(addr) && fbPort == port))
+                    throw;
+
+                Log?.Invoke($"WiFi 自动发现平板新地址: {fallback.Name}（{fbAddr}:{fbPort}），正在连接…");
+                addr = fbAddr;
+                port = fbPort;
+                if (fallback.Name.Length > 0 && fallback.Name != fallback.Address)
+                    AdbDeviceName = fallback.Name;
+                ApplyPairing(_link, usb: false);
+                await _link.ConnectAsync(addr, port, ct);
+            }
+
+            connectedOnce = true;
             // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉
             PrimaryAddress = addr.ToString();
             Log?.Invoke($"已连接平板端，开始推流（WiFi {addr}:{port}）");
@@ -1789,9 +1814,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             {
                 Log?.Invoke("连接方式已变更，正在按新配置重新连接…");
             }
-            else
+            else if (!connectedOnce)
             {
                 Log?.Invoke($"WiFi 连接失败（{addr}:{port}）: {ex.Message}");
+            }
+            else
+            {
+                Log?.Invoke($"WiFi 推流中断（{addr}:{port}）: {ex.Message}");
             }
             return false;
         }
@@ -1816,40 +1845,42 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         var sw = Stopwatch.StartNew();
         long nextFrameTicks = 0;
 
+        // 重连后必须清零本次会话的计时基准，否则 sw 从 0 重新计时而 _lastStatusMs 仍保留上一次连接的值。
+        _lastStatusMs = 0;
+        _lastFrameSentAt = DateTime.UtcNow;
+
         // 重连后重新开始统计（旧的采样点属于上一条链路的时间轴）
         lock (_fpsWindow) _fpsWindow.Clear();
 
+        // 独立心跳后台任务：与采集/编码循环解耦，每 1.5 秒稳定发一次 Ping。
+        // 这样即使在切屏、锁屏、切分辨率或重建编码器期间，平板端 5 秒 STREAM_TIMEOUT 也不会误断链。
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var heartbeatTask = Task.Run(async () =>
+        {
+            while (!heartbeatCts.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(1500, heartbeatCts.Token);
+                    if (_link.State == LinkState.Connected && _link.IsAuthenticated)
+                    {
+                        uint id = Interlocked.Increment(ref _pingId);
+                        await _link.SendPingAsync(id, heartbeatCts.Token);
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch { /* 发送失败会由主循环/接收循环统一感知并重连 */ }
+            }
+        }, CancellationToken.None);
+
+        // 开启 1 ms 高精度系统定时器，彻底消除 Windows 默认 15.6 ms 睡眠粒度导致的帧率腰斩
+        Win32.BeginHighResTimer();
+        try
+        {
         while (!ct.IsCancellationRequested)
         {
-            // 链路断了 / **还没通过认证**都要主动退出推流循环，交给监督循环重连。
-            //
-            // **这一步不能省**：接收循环是在后台跑的，socket 断了它会抛异常，
-            // 但推流循环这边如果一帧都发不出去（比如采集目标没有画面，
-            // `au is null` 直接 continue），就永远碰不到"发送失败"，
-            // 于是链路死了代理还在傻等 —— 平板端重连后也接不上，
-            // 必须重启 Windows 服务才行。
-            //
-            // ⚠️ `IsAuthenticated` 也是判据：`State` 到 Connected 之前是 Authenticating，
-            //    但等待握手的那几秒里推流循环可能已经在跑（认证是同步等着的，
-            //    不过别的路径 —— 比如广播副屏 —— 会并发建链路）。
-            //    多加一道判断的代价是零，收益是"绝不给未认证的对端发一帧画面"。
             if (_link.State != LinkState.Connected || !_link.IsAuthenticated)
                 throw new IOException($"链路已断开（状态 {_link.State}），重新连接");
-
-            // 心跳：**必须放在"有没有画面"之外**。
-            //
-            // 采集目标没有画面时（比如控制台会话没人登录、屏幕没渲染），
-            // 一帧都发不出去 —— 如果心跳也跟着不发，平板端 5 秒后就超时断开，
-            // 于是变成"连上 → 超时 → 断开 → 重连"的死循环（实测 10 秒一轮）。
-            // 每 2 秒一个 Ping，平板端的读超时就不会触发。
-            if (sw.ElapsedMilliseconds - _lastPingMs >= 2000)
-            {
-                _lastPingMs = sw.ElapsedMilliseconds;
-                _ = _link.SendPingAsync(_pingId++, ct).ContinueWith(t =>
-                {
-                    if (t.Exception is null) return;
-                }, TaskScheduler.Default);
-            }
 
             // 每 5 秒同步一次运行状态（会话断开/恢复时平板端能及时知道）
             if (sw.ElapsedMilliseconds - _lastStatusMs >= 5000)
@@ -1858,26 +1889,24 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 try { await SendStatusAsync(ct); } catch { /* 忽略 */ }
             }
 
-            // 按目标帧率节流。
-            //
-            // 注意：Task.Delay(1) 在 Windows 上的实际粒度是 ~15ms（系统时钟分辨率），
-            // 用它轮询会让每帧白白多等 15ms，帧率直接腰斩。
-            // 这里改成"精确等到下一帧"：大部分时间用 Task.Delay，
-            // 最后 2ms 自旋，保证节流精度。
+            // 按目标帧率精确节流（相位锁定：不因单帧轻微超时而永久漂移）
+            long intervalTicks = (long)(FrameIntervalMs * Stopwatch.Frequency / 1000.0);
             long elapsed = sw.ElapsedTicks;
             if (elapsed < nextFrameTicks)
             {
                 await WaitUntilAsync(sw, nextFrameTicks, ct);
-                continue;
+                elapsed = sw.ElapsedTicks;
             }
-            nextFrameTicks = elapsed + (long)(_frameIntervalMs * Stopwatch.Frequency / 1000.0);
+            if (nextFrameTicks == 0 || elapsed - nextFrameTicks > intervalTicks)
+                nextFrameTicks = elapsed + intervalTicks;
+            else
+                nextFrameTicks += intervalTicks;
 
             // 拥塞控制：平板端积压时暂停发送，让它的解码队列排空
-            // （单纯降速不能减少延迟 —— 队列深度是固定的，帧率越低延迟越长）
             if (DateTime.UtcNow < _pauseUntil)
             {
-                await Task.Delay(20, ct);
-                nextFrameTicks = sw.ElapsedTicks + (long)(_frameIntervalMs * Stopwatch.Frequency / 1000.0);
+                await Task.Delay(8, ct);
+                nextFrameTicks = sw.ElapsedTicks + intervalTicks;
                 continue;
             }
 
@@ -1924,7 +1953,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                             if (Target.WindowHandle != IntPtr.Zero)
                                 _badWindows.Add(Target.WindowHandle);
 
-                            Target = CaptureTarget.VirtualScreen();
+                            Target = _fallbackOriginTarget ?? CaptureTarget.VirtualScreen();
+                            _fallbackOriginTarget = null;
+                            _screenBlankCount = 0;
                             _targetChanged = true;
 
                             // 冷却：别马上又切回窗口（切来切去每次都要重建编码器）
@@ -1933,10 +1964,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                             continue;
                         }
                     }
-                    else if (ScreenCapture.IsBlank(nv12))
+                    else if (ScreenCapture.IsBlank(nv12, w, h))
                     {
                         // 抓到窗口了但内容是全黑 —— 也算抓不到画面
-                        // （另一个桌面的窗口用 PrintWindow 抓出来就是这样）。
+                        // （另一个桌面的窗口或透明覆盖层用 PrintWindow 抓出来就是这样）。
                         // 连续黑很多次才放弃，避免正常的黑底应用被误伤。
                         _windowBlankCount++;
                         if (_windowBlankCount >= 30)
@@ -1948,7 +1979,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                             if (Target.WindowHandle != IntPtr.Zero)
                                 _badWindows.Add(Target.WindowHandle);
 
-                            Target = CaptureTarget.VirtualScreen();
+                            Target = _fallbackOriginTarget ?? CaptureTarget.VirtualScreen();
+                            _fallbackOriginTarget = null;
+                            _screenBlankCount = 0;
                             _targetChanged = true;
                             _windowFallbackCooldownUntil =
                                 DateTime.UtcNow.AddSeconds(WindowFallbackCooldownSeconds);
@@ -1978,7 +2011,17 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     // 来回切会把画面搞得不停闪。而且切过去又切回来会形成死循环
                     // （屏幕黑 → 切窗口 → 窗口也黑 → 切回屏幕 → 屏幕又黑 → …），
                     // 最后卡在"哪个都抓不到"的状态。
-                    bool treatAsBlank = ScreenCapture.IsBlank(nv12) || SimulateBlankCapture;
+                    // ⚠️ 关键：nv12 == null 仅代表后台采集线程（如 DXGI 首次初始化）还没产出第一帧，
+                    //    绝不是"屏幕采集返回全黑"！以前把 null 直接送给 IsBlank(null) == true，
+                    //    导致双显卡冷启动超过 200ms 时首帧立刻误判黑屏、强行切去抓透明窗口。
+                    bool frameIsBlank = nv12 is not null && w > 0 && h > 0 && ScreenCapture.IsBlank(nv12, w, h);
+                    if (frameIsBlank)
+                        _screenBlankCount++;
+                    else if (nv12 is not null && w > 0 && h > 0)
+                        _screenBlankCount = 0;
+
+                    // 必须连续多帧真的全黑才判定为远程桌面会话限制（避免切屏/冷启动偶发 1 帧全黑误切换）
+                    bool treatAsBlank = _screenBlankCount >= 15 || SimulateBlankCapture;
 
                     // 安全桌面（锁屏/登录界面）上画面偏黑是**正常内容**，不能退回抓窗口。
                     //
@@ -2031,6 +2074,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                             if (pick is not null)
                             {
                                 Log?.Invoke($"采集目标改为: {pick.Title} ({pick.Width}×{pick.Height})");
+                                _fallbackOriginTarget = Target;
+                                _screenBlankCount = 0;
                                 Target = new CaptureTarget
                                 {
                                     Kind = SourceKind.Window,
@@ -2144,6 +2189,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
                     // 告知平板端流参数（分辨率变化时平板会重建解码器）
                     await SendStreamParamsAsync(w, h, ct);
+                    // 重置看门狗计时起点：刚建好编码器还没送过帧，不能把建编码器的时间算作"卡死"
+                    _lastFrameSentAt = DateTime.UtcNow;
                 }
                 catch (Exception ex)
                 {
@@ -2162,6 +2209,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     Log?.Invoke($"分辨率变化: {w}x{h}");
 
                     await SendStreamParamsAsync(w, h, ct);
+                    _lastFrameSentAt = DateTime.UtcNow;
                 }
                 catch (Exception ex)
                 {
@@ -2207,7 +2255,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
             if (au is null || au.Length == 0)
             {
-                await Task.Delay(1, ct);
+                await Task.Yield();
                 continue;
             }
 
@@ -2243,10 +2291,14 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             // 自适应分辨率：保证目标帧率
             AdjustCaptureScale(LastCaptureMs + LastEncodeMs + LastSendMs);
         }
+        }
+        finally
+        {
+            Win32.EndHighResTimer();
+            heartbeatCts.Cancel();
+            try { await heartbeatTask; } catch { }
+        }
     }
-
-    /// <summary>上次发 Ping 的时刻（毫秒）。</summary>
-    private long _lastPingMs;
 
     /// <summary>上次同步运行状态的时刻（毫秒）。</summary>
     private long _lastStatusMs;
@@ -2269,15 +2321,15 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             if (remainTicks <= 0) return;
 
             double remainMs = remainTicks * 1000.0 / Stopwatch.Frequency;
-            if (remainMs > 3.0)
+            if (remainMs > 2.5)
             {
-                try { await Task.Delay((int)(remainMs - 2.0), ct); }
+                try { await Task.Delay((int)(remainMs - 1.5), ct); }
                 catch (OperationCanceledException) { return; }
             }
             else
             {
-                // 最后几毫秒自旋，保证帧间隔精确
-                Thread.SpinWait(200);
+                // 最后 2ms 内轻量自旋，保证 60/90fps 帧间隔精度
+                Thread.SpinWait(150);
             }
         }
     }
@@ -3039,6 +3091,34 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     /// <summary>枚举到的显示器列表变化时触发（给健康文件 / Windows 界面用）。</summary>
     public event Action<IReadOnlyList<Protocol.DisplayEntry>>? DisplaysChanged;
+
+    /// <summary>
+    /// 一键启用「扩展副屏」：把 Windows 切到扩展显示模式，重新扫描显示器，
+    /// 并将采集目标自动切到副屏，同时推送最新显示器列表给平板。
+    /// </summary>
+    public async Task<(bool Ok, DisplayInfo? Secondary, string Detail)> EnableExtendedSecondaryDisplayAsync()
+    {
+        bool ok = DisplayTopologyManager.EnsureExtendedSecondaryDisplay(out DisplayInfo? secondary, out string detail);
+        Log?.Invoke($"扩展副屏: {detail}");
+
+        await RefreshDisplaysAsync();
+
+        if (!ok || secondary is null)
+            return (false, null, detail);
+
+        Target = new CaptureTarget
+        {
+            Kind = SourceKind.Monitor,
+            X = secondary.Left,
+            Y = secondary.Top,
+            Width = secondary.Width,
+            Height = secondary.Height,
+            Title = $"{secondary.DeviceString}（{secondary.DeviceName} · 副屏）",
+            DisplayIndex = secondary.Index,
+        };
+        Log?.Invoke($"扩展副屏: 采集目标已自动切换到副屏 {secondary.DeviceString} ({secondary.Width}×{secondary.Height})");
+        return (true, secondary, detail);
+    }
 
     /// <summary>按显示器序号建采集目标（-1 = 整个虚拟桌面）。</summary>
     private CaptureTarget? BuildDisplayTarget(int index)

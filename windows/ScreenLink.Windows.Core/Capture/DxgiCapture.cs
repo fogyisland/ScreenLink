@@ -64,61 +64,171 @@ public sealed class DxgiCapture : IDisposable
     /// <summary>设备是不是被重置了（要重建整个对象）。</summary>
     public bool DeviceLost { get; private set; }
 
+    /// <summary>上次 <see cref="TryBeginFrame"/> 是否仅为画面无变化超时（DXGI_ERROR_WAIT_TIMEOUT）。</summary>
+    public bool TimedOut { get; private set; }
+
+    /// <summary>上次 <see cref="TryBeginFrame"/> 是否仅为鼠标指针移动而桌面像素未更新。</summary>
+    public bool PointerOnlyUpdate { get; private set; }
+
     private DxgiCapture() { }
 
     /// <summary>
-    /// 试着建一个 DXGI 桌面复制。失败返回 null（调用方退回 GDI）。
+    /// 试着建一个 DXGI 桌面复制（默认匹配第一块可用输出）。失败返回 null（调用方退回 GDI）。
     /// </summary>
-    public static DxgiCapture? TryCreate()
+    public static DxgiCapture? TryCreate() => TryCreate(0, 0, 0, 0);
+
+    /// <summary>
+    /// 试着为指定目标桌面区域建一个 DXGI 桌面复制。
+    ///
+    /// ⚠️ 以前写死了 <c>EnumAdapters1(0)</c> + <c>EnumOutputs(0)</c>（永远只抓主屏）：
+    ///    选择副屏或虚拟显示器（IddCx 往往挂在第二块独立适配器上）时，
+    ///    永远只能建出主屏的复制器 → 区域检查不匹配 → 释放 → 2 秒后再试，陷入死循环。
+    ///
+    /// 现在枚举**所有显卡适配器 × 所有输出**，找到覆盖 <c>(targetX, targetY, targetWidth, targetHeight)</c>
+    /// 的那一块显示器（传全 0 则回退到第一块已附着的输出）。
+    /// </summary>
+    public static DxgiCapture? TryCreate(int targetX, int targetY, int targetWidth, int targetHeight)
     {
         ID3D11Device? device = null;
         ID3D11DeviceContext? context = null;
         IDXGIOutputDuplication? dup = null;
         OutputDescription desc = default;
+        bool wantSpecificRect = targetWidth > 0 && targetHeight > 0;
+        string lastSkipReason = "";
+
+        // ⚠️ 混合 DPI 多屏（如主屏 2880×1800@175% + 虚拟副屏 1920×1080@100%）下，
+        //    调用 DuplicateOutput / DuplicateOutput1 的线程必须是 Per-Monitor V2 DPI Aware，
+        //    否则系统直接返回 E_INVALIDARG (0x80070057)！
+        IntPtr prevDpiCtx = IntPtr.Zero;
+        try { prevDpiCtx = Win32.SetThreadDpiAwarenessContext(Win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } catch { }
 
         try
         {
             using IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
-            if (factory.EnumAdapters1(0, out IDXGIAdapter1 adapter).Failure)
+
+            for (uint ai = 0; factory.EnumAdapters1(ai, out IDXGIAdapter1 adapter).Success; ai++)
             {
-                LastCreateError = "枚举不到显卡适配器";
-                return null;
+                using (adapter)
+                {
+                    for (uint oi = 0; adapter.EnumOutputs(oi, out IDXGIOutput output).Success; oi++)
+                    {
+                        if (output is null) continue;
+                        using (output)
+                        {
+                            var cand = output.Description;
+                            if (!cand.AttachedToDesktop) continue;
+
+                            int left = cand.DesktopCoordinates.Left;
+                            int top = cand.DesktopCoordinates.Top;
+                            int width = cand.DesktopCoordinates.Right - left;
+                            int height = cand.DesktopCoordinates.Bottom - top;
+                            if (width <= 0 || height <= 0) continue;
+
+                            if (wantSpecificRect)
+                            {
+                                bool contains =
+                                    targetX >= left &&
+                                    targetY >= top &&
+                                    targetX + targetWidth <= left + width &&
+                                    targetY + targetHeight <= top + height;
+                                if (!contains) continue;
+                            }
+
+                            // 输出被旋转过（显示设置里改了方向）→ 画面是转过来的，不能直接用
+                            if (cand.Rotation != ModeRotation.Identity && cand.Rotation != ModeRotation.Unspecified)
+                            {
+                                lastSkipReason = $"输出 {cand.DeviceName} 被旋转了（{cand.Rotation}）";
+                                if (wantSpecificRect) break;
+                                continue;
+                            }
+
+                            // ⚠️ featureLevels **不能传 null**（Vortice 会传空数组过去 → E_INVALIDARG）
+                            // ⚠️ DriverType 也**不能**用 Hardware（部分核显/虚拟显示驱动会直接
+                            //    返回 E_INVALIDARG）；用 Unknown + 显式指定适配器最稳。
+                            var dr = D3D11.D3D11CreateDevice(
+                                adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+                                new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0 },
+                                out device, out context);
+                            if (dr.Failure)
+                            {
+                                dr = D3D11.D3D11CreateDevice(
+                                    adapter, DriverType.Unknown, DeviceCreationFlags.None,
+                                    new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
+                                    out device, out context);
+                            }
+                            if (dr.Failure)
+                            {
+                                lastSkipReason = $"适配器#{ai} 创建 D3D11 设备失败：{dr}";
+                                try { context?.Dispose(); } catch { }
+                                try { device?.Dispose(); } catch { }
+                                device = null;
+                                context = null;
+                                if (wantSpecificRect) break;
+                                continue;
+                            }
+
+                            // 优先用 IDXGIOutput5::DuplicateOutput1 显式声明 BGRA8 格式：
+                            // 对 IddCx 虚拟显示器（MttVDD / HDR / 10-bit 输出）兼容性远优于旧版 DuplicateOutput。
+                            Exception? dupEx = null;
+                            try
+                            {
+                                using IDXGIOutput5? output5 = output.QueryInterfaceOrNull<IDXGIOutput5>();
+                                if (output5 is not null)
+                                {
+                                    dup = output5.DuplicateOutput1(
+                                        device, 0,
+                                        new[] { Format.B8G8R8A8_UNorm });
+                                }
+                            }
+                            catch (Exception ex5)
+                            {
+                                dupEx = ex5;
+                                dup = null;
+                            }
+
+                            if (dup is null)
+                            {
+                                try
+                                {
+                                    using IDXGIOutput1 output1 = output.QueryInterface<IDXGIOutput1>();
+                                    dup = output1.DuplicateOutput(device);
+                                }
+                                catch (Exception ex1)
+                                {
+                                    dupEx = ex1;
+                                    dup = null;
+                                }
+                            }
+
+                            if (dup is null)
+                            {
+                                lastSkipReason = $"输出 {cand.DeviceName} DuplicateOutput 失败：{dupEx?.Message}";
+                                LastCreateDetail = dupEx?.ToString() ?? "";
+                                try { context?.Dispose(); } catch { }
+                                try { device?.Dispose(); } catch { }
+                                device = null;
+                                context = null;
+                                if (wantSpecificRect) break;
+                                continue;
+                            }
+
+                            desc = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (dup is not null) break;
             }
 
-            using (adapter)
+            if (dup is null)
             {
-                // ⚠️ featureLevels **不能传 null**（Vortice 会传空数组过去 → E_INVALIDARG）
-                // ⚠️ DriverType 也**不能**用 Hardware（这台机器上 Intel 驱动会直接
-                //    返回 E_INVALIDARG）；用 Unknown + 显式指定适配器最稳。
-                var dr = D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.None,
-                                                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
-                                                 out device, out context);
-                if (dr.Failure)
-                {
-                    LastCreateError = $"创建 D3D11 设备失败：{dr}";
-                    return null;
-                }
-
-                if (adapter.EnumOutputs(0, out IDXGIOutput output).Failure || output is null)
-                {
-                    LastCreateError = "这块显卡没有输出（没接显示器？）";
-                    return null;
-                }
-
-                using (output)
-                {
-                    desc = output.Description;
-
-                    // 输出被旋转过（显示设置里改了方向）→ 画面是转过来的，不能直接用
-                    if (desc.Rotation != ModeRotation.Identity && desc.Rotation != ModeRotation.Unspecified)
-                    {
-                        LastCreateError = $"输出被旋转了（{desc.Rotation}）";
-                        return null;
-                    }
-
-                    using IDXGIOutput1 output1 = output.QueryInterface<IDXGIOutput1>();
-                    dup = output1.DuplicateOutput(device);
-                }
+                LastCreateError = lastSkipReason.Length > 0
+                    ? lastSkipReason
+                    : wantSpecificRect
+                        ? $"未找到覆盖区域 ({targetX},{targetY} {targetWidth}×{targetHeight}) 的单一 DXGI 显示输出（跨屏将使用 GDI）"
+                        : "枚举不到可用的显卡显示输出";
+                return null;
             }
 
             var cap = new DxgiCapture
@@ -130,6 +240,7 @@ public sealed class DxgiCapture : IDisposable
                 Height = desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top,
                 Left = desc.DesktopCoordinates.Left,
                 Top = desc.DesktopCoordinates.Top,
+                DeviceName = desc.DeviceName ?? "",
             };
 
             if (cap.Width <= 0 || cap.Height <= 0)
@@ -150,6 +261,10 @@ public sealed class DxgiCapture : IDisposable
         }
         finally
         {
+            if (prevDpiCtx != IntPtr.Zero)
+            {
+                try { Win32.SetThreadDpiAwarenessContext(prevDpiCtx); } catch { }
+            }
             // ⚠️ **失败时一定要把已经建好的对象放掉** ——
             //    D3D11 设备不释放会一直占着显卡资源，
             //    重试几次之后连正常的创建都会失败（E_INVALIDARG）。
@@ -160,6 +275,13 @@ public sealed class DxgiCapture : IDisposable
             }
         }
     }
+
+    /// <summary>当前 DXGI 输出的设备名（如 \\.\DISPLAY2）。</summary>
+    public string DeviceName { get; private set; } = "";
+
+    /// <summary>判断目标区域是否完整落在当前 DXGI 输出内。</summary>
+    public bool Covers(int x, int y, int width, int height) =>
+        x >= Left && y >= Top && x + width <= Left + Width && y + height <= Top + Height;
     /// <summary>最近一次创建失败的说明（空串 = 上次成功）。</summary>
     public static string LastCreateError { get; private set; } = "";
 
@@ -192,23 +314,46 @@ public sealed class DxgiCapture : IDisposable
                     return false;
                 }
 
-                var r = _duplication.AcquireNextFrame((uint)timeoutMs, out _, out IDXGIResource resource);
+                TimedOut = false;
+                PointerOnlyUpdate = false;
+                var r = _duplication.AcquireNextFrame((uint)timeoutMs, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
                 if (r.Failure)
                 {
-                    // DXGI_ERROR_ACCESS_LOST：设备被重置（显卡驱动重启 / 桌面切换）
+                    // DXGI_ERROR_WAIT_TIMEOUT：桌面画面未变化，不是错误
+                    if (r.Code == unchecked((int)0x887A0027))
+                    {
+                        TimedOut = true;
+                        LastError = "";
+                        return false;
+                    }
+                    // DXGI_ERROR_ACCESS_LOST：设备被重置（显卡驱动重启 / 桌面切换 / 扩展屏变更）
                     if (r.Code == unchecked((int)0x887A0006))
                         DeviceLost = true;
                     LastError = "没有新画面（画面没变化，或者设备被重置）";
                     return false;
                 }
 
+                // 仅鼠标移动/形态变化且无新桌面合成帧（AccumulatedFrames == 0 且已经取过至少一帧）：
+                // 避免在虚拟显示器驱动上复制未刷新的表面导致偶发黑块，直接交由上层复用缓存并重绘新光标位置！
+                if (FramesGrabbed > 0 && frameInfo.AccumulatedFrames == 0 && frameInfo.LastPresentTime == 0)
+                {
+                    try { resource.Dispose(); } catch { }
+                    try { _duplication.ReleaseFrame(); } catch { }
+                    PointerOnlyUpdate = true;
+                    LastError = "";
+                    return false;
+                }
+
                 _frameOpen = true;
 
-                using ID3D11Texture2D screen = resource.QueryInterface<ID3D11Texture2D>();
-
-                // 拷到 CPU 能读的那份（staging）
-                EnsureStaging(_device, screen);
-                _context.CopyResource(_staging, screen);
+                // ⚠️ resource 必须 Dispose —— 否则每帧泄漏一个 IDXGIResource COM 引用
+                using (resource)
+                using (ID3D11Texture2D screen = resource.QueryInterface<ID3D11Texture2D>())
+                {
+                    // 拷到 CPU 能读的那份（staging）
+                    EnsureStaging(_device, screen);
+                    _context.CopyResource(_staging, screen);
+                }
 
                 MappedSubresource mapped = _context.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
                 data = mapped.DataPointer;

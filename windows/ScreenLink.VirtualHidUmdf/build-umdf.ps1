@@ -219,33 +219,58 @@ Write-Host "  INF     : $infOut (UmdfLibraryVersion = $umdfFull, DriverVer = $da
 #    文件系统上的原样大小写。所以 INF 本身就叫全小写
 #    （screenlinkhidumdf.inf），别用驼峰。
 $pfx = Join-Path $Root "ScreenLinkHidUmdf.pfx"
-if (-not (Test-Path $pfx)) { $pfx = "D:\Screen\windows\ScreenLink.VirtualHid\out\ScreenLinkVirtualHid.pfx" }
+$cer = Join-Path $Root "ScreenLinkHidUmdf.cer"
 $signtool = Get-ChildItem "$KitsRoot\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+
+if (-not $NoSign -and -not (Test-Path $pfx)) {
+    # 没有签名证书时，优先调用 MfTest.exe cert 生成两级测试证书（根 CA + 代码签名叶子，PFX 含完整链 + 导出 .cer）
+    $repoRoot = Split-Path -Parent (Split-Path -Parent $Root)
+    $mfTest = Join-Path $repoRoot "windows\MfTest\bin\Release\net8.0-windows\win-x64\MfTest.exe"
+    if (Test-Path $mfTest) {
+        Write-Host "== 自动生成两级测试签名证书 =="
+        & $mfTest cert "CN=ScreenLink Virtual HID Root" "CN=ScreenLink Virtual HID Test" $pfx $cer "screenlink" 2>&1 |
+            ForEach-Object { "  $_" }
+    }
+}
 
 if ($NoSign) {
     Write-Host "== 跳过签名（-NoSign）=="
 } elseif (-not (Test-Path $pfx)) {
-    Write-Warning "找不到签名证书（$pfx），跳过签名 —— 装不上：test 模式也要签名"
-} elseif (-not $signtool) {
-    Write-Warning "找不到 signtool.exe，跳过签名"
+    Write-Warning "找不到签名证书（$pfx），请先运行 MfTest.exe cert 生成两级证书（或安装时由产品代码自动重签）"
 } else {
     Write-Host "== 签名 =="
-    & $signtool.FullName sign /fd sha256 /f $pfx /p screenlink /a $dll 2>&1 |
-        ForEach-Object { "  $_" }
-    if ($LASTEXITCODE -ne 0) { throw "签名 DLL 失败" }
+    if ($signtool) {
+        & $signtool.FullName sign /fd sha256 /f $pfx /p screenlink /a $dll 2>&1 |
+            ForEach-Object { "  $_" }
+        if ($LASTEXITCODE -ne 0) { throw "签名 DLL 失败" }
+    } else {
+        $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, "screenlink")
+        $sig1 = Set-AuthenticodeSignature -FilePath $dll -Certificate $certObj -HashAlgorithm SHA256 -IncludeChain All
+        if ($sig1.Status -eq 'HashMismatch' -or -not $sig1.SignerCertificate) { throw "签名 DLL 失败: $($sig1.StatusMessage)" }
+    }
 
     $cat = Join-Path $Out "ScreenLinkHidUmdf.cat"
     # New-FileCatalog 会把**目录里所有文件**都收进 cat（含 .obj/.lib/.exp），
-    # 所以先只留下 dll + inf，做完 cat 再把 .obj 之类放回去也无所谓（构建会重生成）。
+    # 所以先只留下 dll + inf，做完 cat 再把 .cer 放进去（不进 catalog，供目标机导入受信任根）。
     $stale = Get-ChildItem $Out -File | Where-Object { $_.Name -notin @("ScreenLinkHidUmdf.dll", "screenlinkhidumdf.inf") }
     foreach ($s in $stale) { Remove-Item $s.FullName -Force }
 
     New-FileCatalog -Path $Out -CatalogFilePath $cat -CatalogVersion 2 | Out-Null
-    & $signtool.FullName sign /fd sha256 /f $pfx /p screenlink /a $cat 2>&1 |
-        ForEach-Object { "  $_" }
-    if ($LASTEXITCODE -ne 0) { throw "签名 catalog 失败" }
+    if ($signtool) {
+        & $signtool.FullName sign /fd sha256 /f $pfx /p screenlink /a $cat 2>&1 |
+            ForEach-Object { "  $_" }
+        if ($LASTEXITCODE -ne 0) { throw "签名 catalog 失败" }
+    } else {
+        $certObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, "screenlink")
+        $sig2 = Set-AuthenticodeSignature -FilePath $cat -Certificate $certObj -HashAlgorithm SHA256 -IncludeChain All
+        if ($sig2.Status -eq 'HashMismatch' -or -not $sig2.SignerCertificate) { throw "签名 catalog 失败: $($sig2.StatusMessage)" }
+    }
 
+    if (Test-Path $cer) {
+        Copy-Item $cer (Join-Path $Out "ScreenLinkHidUmdf.cer") -Force
+        Write-Host "  cer     : $(Join-Path $Out 'ScreenLinkHidUmdf.cer')"
+    }
     Write-Host "  cat     : $cat（$((Get-Item $cat).Length) 字节）"
 }
 

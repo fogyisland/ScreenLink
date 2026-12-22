@@ -56,7 +56,7 @@ public static class LanDiscovery
         string? preferredHost = null,
         CancellationToken ct = default)
     {
-        var all = await DiscoverAllAsync(discoveryPort, timeoutMs, preferredHost, ct);
+        var all = await DiscoverCoreAsync(discoveryPort, timeoutMs, preferredHost, stopOnFirst: true, ct);
         return all.Count > 0 ? all[0] : null;
     }
 
@@ -74,11 +74,19 @@ public static class LanDiscovery
     /// 结果按**首次应答顺序**返回（不是按地址排序）——
     /// 这样"第一台"就是最先应答的那台，和单台模式的直觉一致。
     /// </summary>
-    public static async Task<List<FoundTablet>> DiscoverAllAsync(
+    public static Task<List<FoundTablet>> DiscoverAllAsync(
         int discoveryPort = 5001,
         int timeoutMs = 3000,
         string? preferredHost = null,
         CancellationToken ct = default)
+        => DiscoverCoreAsync(discoveryPort, timeoutMs, preferredHost, stopOnFirst: false, ct);
+
+    private static async Task<List<FoundTablet>> DiscoverCoreAsync(
+        int discoveryPort,
+        int timeoutMs,
+        string? preferredHost,
+        bool stopOnFirst,
+        CancellationToken ct)
     {
         var result = new List<FoundTablet>();
 
@@ -123,7 +131,11 @@ public static class LanDiscovery
                 if (t is null) continue;   // 不是我们的协议包 → 继续等
 
                 // 同一台平板可能因为多网卡 / 定向广播回了两次 → 按地址去重
-                if (seen.Add(t.Address)) result.Add(t);
+                if (seen.Add(t.Address))
+                {
+                    result.Add(t);
+                    if (stopOnFirst) break;
+                }
             }
         }
         catch (OperationCanceledException) { /* 窗口到了，正常结束 */ }

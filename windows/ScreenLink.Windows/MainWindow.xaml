@@ -766,8 +766,9 @@
                                                 点「扫描」让代理重新枚举一遍。
                                             -->
                                             <StackPanel x:Name="DisplayPickRow" Orientation="Horizontal" Margin="26,6,0,0">
+                                                <!-- ⚠️ DisplayChoice 是私有嵌套类，用 ToString() 展示，不能写 DisplayMemberPath -->
                                                 <ComboBox x:Name="DisplayCombo" Width="300" Height="32"
-                                                          SelectionChanged="OnDisplaySelected" DisplayMemberPath="Display"/>
+                                                          SelectionChanged="OnDisplaySelected"/>
                                                 <Button x:Name="DisplayScanButton" Content="{loc:Loc Key=Main_Display_Scan}"
                                                         Padding="10,4" Margin="8,0,0,0" Click="OnScanDisplays"/>
                                             </StackPanel>
@@ -788,15 +789,37 @@
                                                 </Grid.RowDefinitions>
 
                                                 <TextBlock Grid.Row="0" Grid.Column="0" Text="X" Style="{StaticResource FieldLabel}" Width="34"/>
-                                                <TextBox  Grid.Row="0" Grid.Column="1" x:Name="RegionX" Width="76" Text="0" Margin="0,0,12,6"/>
+                                                <TextBox  Grid.Row="0" Grid.Column="1" x:Name="RegionX" Width="76" Text="0" Margin="0,0,12,6" LostFocus="OnRegionChanged"/>
                                                 <TextBlock Grid.Row="0" Grid.Column="2" Text="Y" Style="{StaticResource FieldLabel}" Width="34"/>
-                                                <TextBox  Grid.Row="0" Grid.Column="3" x:Name="RegionY" Width="76" Text="0" Margin="0,0,12,6"/>
+                                                <TextBox  Grid.Row="0" Grid.Column="3" x:Name="RegionY" Width="76" Text="0" Margin="0,0,12,6" LostFocus="OnRegionChanged"/>
 
                                                 <TextBlock Grid.Row="1" Grid.Column="0" Text="{loc:Loc Key=Main_Field_Width}" Style="{StaticResource FieldLabel}" Width="34"/>
-                                                <TextBox  Grid.Row="1" Grid.Column="1" x:Name="RegionW" Width="76" Text="1280" Margin="0,0,12,6"/>
+                                                <TextBox  Grid.Row="1" Grid.Column="1" x:Name="RegionW" Width="76" Text="1280" Margin="0,0,12,6" LostFocus="OnRegionChanged"/>
                                                 <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Loc Key=Main_Field_Height}" Style="{StaticResource FieldLabel}" Width="34"/>
-                                                <TextBox  Grid.Row="1" Grid.Column="3" x:Name="RegionH" Width="76" Text="720" Margin="0,0,12,6"/>
+                                                <TextBox  Grid.Row="1" Grid.Column="3" x:Name="RegionH" Width="76" Text="720" Margin="0,0,12,6" LostFocus="OnRegionChanged"/>
                                             </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- 扩展副屏模式（真正的第二块独立屏幕：一键切扩展 + 虚拟显示器驱动入口） -->
+                                    <Border Style="{StaticResource Card}">
+                                        <StackPanel>
+                                            <TextBlock Text="{loc:Loc Key=Main_Extend_Title}" Style="{StaticResource CardTitle}"/>
+                                            <TextBlock x:Name="ExtendStatusText" Text="—" FontSize="13" FontWeight="SemiBold"
+                                                       Foreground="#7FD1A0" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="ExtendHintText" Style="{StaticResource CardHint}"
+                                                       Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                                <Button x:Name="BtnEnableExtend"
+                                                        Content="{loc:Loc Key=Main_Extend_Btn_Enable}"
+                                                        Style="{StaticResource PrimaryButton}"
+                                                        Padding="14,7" FontSize="12.5"
+                                                        Click="OnEnableExtendDisplay"/>
+                                                <Button x:Name="BtnInstallVdd"
+                                                        Content="{loc:Loc Key=Main_Extend_Btn_InstallVdd}"
+                                                        Margin="10,0,0,0"
+                                                        Click="OnInstallVirtualDisplay"/>
+                                            </StackPanel>
                                         </StackPanel>
                                     </Border>
 
@@ -834,7 +857,7 @@
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
                                                 <TextBlock Grid.Column="0" Text="{loc:Loc Key=Main_Quality_Fps}" Style="{StaticResource FieldLabel}"/>
-                                                <Slider   Grid.Column="1" x:Name="FpsSlider" Minimum="5" Maximum="60" Value="30"
+                                                <Slider   Grid.Column="1" x:Name="FpsSlider" Minimum="5" Maximum="90" Value="60"
                                                           TickFrequency="5" ValueChanged="OnFpsChanged" Margin="0,0,14,0"/>
                                                 <TextBlock Grid.Column="2" x:Name="FpsText" Text="30 fps" Style="{StaticResource ValueBadge}"/>
                                             </Grid>

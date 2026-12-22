@@ -133,9 +133,11 @@ if (-not $SkipWindows) {
     $hid = Join-Path $repo 'windows\ScreenLink.VirtualHidUmdf\out'
     if (Test-Path (Join-Path $hid 'screenlinkhidumdf.inf')) {
         Say "复制虚拟 HID 驱动包（可选组件）..."
-        # ⚠️ 只拷这三个文件，不用 -Recurse 整目录拷：out\ 里混进旧名字的
+        # ⚠️ 只拷白名单文件，不用 -Recurse 整目录拷：out\ 里混进旧名字的
         #    文件（ScreenLinkVhfUmdf.*）或 .obj/.lib 中间产物时，会静默进绿色版。
+        #    ScreenLinkHidUmdf.cer 是根 CA 公钥（可选），带上后目标机可直接信任无需重签。
         $hidFiles = @('ScreenLinkHidUmdf.dll', 'screenlinkhidumdf.inf', 'ScreenLinkHidUmdf.cat')
+        $hidOptional = @('ScreenLinkHidUmdf.cer')
         $dstVhf = Join-Path $winDir 'vhf'
         New-Item -ItemType Directory -Force -Path $dstVhf | Out-Null
         foreach ($n in $hidFiles) {
@@ -143,13 +145,36 @@ if (-not $SkipWindows) {
             if (Test-Path $s) { Copy-Item $s (Join-Path $dstVhf $n) -Force }
             else { Warn "驱动包缺少 $n" }
         }
-        $extra = Get-ChildItem $hid -File | Where-Object { $_.Name -notin $hidFiles }
+        foreach ($n in $hidOptional) {
+            $s = Join-Path $hid $n
+            if (Test-Path $s) { Copy-Item $s (Join-Path $dstVhf $n) -Force }
+        }
+        $allowed = $hidFiles + $hidOptional
+        $extra = Get-ChildItem $hid -File | Where-Object { $_.Name -notin $allowed }
         if ($extra) {
             Warn ("out\ 里有非预期文件（不会被打包）: " + (($extra | ForEach-Object { $_.Name }) -join ', '))
         }
     }
     else {
         Warn "虚拟 HID 驱动包还没构建（windows\ScreenLink.VirtualHidUmdf\build-umdf.ps1）"
+    }
+
+    # ---- 可选：虚拟显示器驱动包（IddCx / MIT Virtual Display Driver）----
+    # 随程序包内置到 vdd\ 目录，用户点击「安装虚拟显示器驱动」或「一键切换为扩展副屏」即可全自动安装。
+    $vdd = Join-Path $repo 'windows\ScreenLink.VirtualDisplay\out'
+    if (Test-Path $vdd) {
+        $vddInf = Get-ChildItem $vdd -Filter '*.inf' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($vddInf) {
+            Say "复制虚拟显示器驱动包（vdd\）..."
+            $dstVdd = Join-Path $winDir 'vdd'
+            New-Item -ItemType Directory -Force -Path $dstVdd | Out-Null
+            foreach ($f in (Get-ChildItem $vdd -File)) {
+                Copy-Item $f.FullName (Join-Path $dstVdd $f.Name) -Force
+            }
+        }
+    }
+    else {
+        Warn "未找到内置虚拟显示器驱动包（windows\ScreenLink.VirtualDisplay\out）"
     }
 
     # ---- 清理 pdb 等调试文件 ----
@@ -167,25 +192,35 @@ if (-not $SkipAndroid) {
     if (Test-Path $andDir) { Remove-Item $andDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $andDir | Out-Null
 
-    $javaHome = 'C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot'
-    if ((Test-Path $javaHome) -and -not $env:JAVA_HOME) {
-        $env:JAVA_HOME = $javaHome
-        $env:PATH = "$javaHome\bin;$env:PATH"
+    $packager = 'D:\packageAPK\package-apk.ps1'
+    $dstApk = Join-Path $andDir 'ScreenLink.apk'
+    if (Test-Path $packager) {
+        Say "通过 D:\packageAPK 构建 APK（release）..."
+        & $packager -ProjectDir (Join-Path $repo 'android') -BuildType release -OutputFile $dstApk
+        if ($LASTEXITCODE -ne 0) { throw "APK 构建失败（exit=$LASTEXITCODE）" }
+    }
+    else {
+        $javaHome = 'C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot'
+        if ((Test-Path $javaHome) -and -not $env:JAVA_HOME) {
+            $env:JAVA_HOME = $javaHome
+            $env:PATH = "$javaHome\bin;$env:PATH"
+        }
+
+        Say "构建 APK（release）..."
+        Push-Location (Join-Path $repo 'android')
+        try {
+            & .\gradlew.bat :app:assembleRelease --offline 2>&1 |
+                Select-String -Pattern "BUILD (SUCCESSFUL|FAILED)|error:" | Select-Object -First 5 |
+                ForEach-Object { Write-Host ("      " + $_.Line.Trim()) }
+            if ($LASTEXITCODE -ne 0) { throw "APK 构建失败（exit=$LASTEXITCODE）" }
+        } finally { Pop-Location }
+
+        $apk = Join-Path $repo 'android\app\build\outputs\apk\release\app-release.apk'
+        if (-not (Test-Path $apk)) { throw "找不到 $apk" }
+        Copy-Item $apk $dstApk -Force
     }
 
-    Say "构建 APK（release）..."
-    Push-Location (Join-Path $repo 'android')
-    try {
-        & .\gradlew.bat :app:assembleRelease --offline 2>&1 |
-            Select-String -Pattern "BUILD (SUCCESSFUL|FAILED)|error:" | Select-Object -First 5 |
-            ForEach-Object { Write-Host ("      " + $_.Line.Trim()) }
-        if ($LASTEXITCODE -ne 0) { throw "APK 构建失败（exit=$LASTEXITCODE）" }
-    } finally { Pop-Location }
-
-    $apk = Join-Path $repo 'android\app\build\outputs\apk\release\app-release.apk'
-    if (-not (Test-Path $apk)) { throw "找不到 $apk" }
-    Copy-Item $apk (Join-Path $andDir 'ScreenLink.apk') -Force
-    $len = (Get-Item (Join-Path $andDir 'ScreenLink.apk')).Length / 1MB
+    $len = (Get-Item $dstApk).Length / 1MB
     Ok ("android\   ScreenLink.apk，{0:N2} MB" -f $len)
 }
 

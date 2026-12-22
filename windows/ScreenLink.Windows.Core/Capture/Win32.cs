@@ -19,6 +19,40 @@ public static class Win32
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
+    public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TRANSPARENT = 0x00000020;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_LAYERED = 0x00080000;
+    private const int DWMWA_CLOAKED = 14;
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    /// <summary>
+    /// 判断窗口是否为不可见的 DWM 隐藏（Cloaked）窗口，或点击穿透的透明覆盖层
+    /// （如 NVIDIA GeForce Overlay / 游戏 HUD / 录屏覆盖层）。
+    /// 抓取这类窗口只会得到全黑画面。
+    /// </summary>
+    public static bool IsOverlayOrCloakedWindow(IntPtr hWnd)
+    {
+        try
+        {
+            if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                return true;
+        }
+        catch { /* 忽略非 DWM 环境 */ }
+
+        int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+        // 透明 + 点击穿透（典型全屏 GPU 覆盖层，如 NVIDIA GeForce Overlay）
+        if ((exStyle & WS_EX_TRANSPARENT) != 0 && (exStyle & WS_EX_LAYERED) != 0)
+            return true;
+
+        return false;
+    }
+
     /// <summary>窗口是否仍然存在。</summary>
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
@@ -65,6 +99,74 @@ public static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new(-4);
+
+    // ---------- 鼠标光标采集（补全 DXGI 桌面复制与 GDI BitBlt 缺失的硬件光标） ----------
+
+    public const int CURSOR_SHOWING = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CURSORINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hCursor;
+        public POINT ptScreenPos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ICONINFO
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAP
+    {
+        public int bmType;
+        public int bmWidth;
+        public int bmHeight;
+        public int bmWidthBytes;
+        public ushort bmPlanes;
+        public ushort bmBitsPixel;
+        public IntPtr bmBits;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
+
+    [DllImport("gdi32.dll", EntryPoint = "GetObjectW")]
+    public static extern int GetObjectBitmap(IntPtr hObject, int cbBuffer, out BITMAP lpvObject);
+
+    // ---------- 高精度系统定时器（1 ms，避免 Thread.Sleep / Task.Delay 默认 15.6 ms 量化拖垮帧率） ----------
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll", ExactSpelling = true)]
+    private static extern uint timeEndPeriod(uint uPeriod);
+
+    public static void BeginHighResTimer()
+    {
+        try { timeBeginPeriod(1); } catch { }
+    }
+
+    public static void EndHighResTimer()
+    {
+        try { timeEndPeriod(1); } catch { }
+    }
 
     // ---------- 屏幕 ----------
 

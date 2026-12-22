@@ -76,14 +76,15 @@ object LanAddress {
      */
     private fun fromNetworkInterfaces(): Info? {
         try {
+            var p2pFallback: Info? = null
             for (nic in java.net.NetworkInterface.getNetworkInterfaces()) {
                 if (!nic.isUp || nic.isLoopback) continue
 
                 val name = nic.name ?: ""
-                // 虚拟网卡：VPN（tun/ppp）、热点、蓝牙
+                // 跳过纯虚拟隧道/移动数据网卡（VPN、蓝牙、dummy、蜂窝）
                 if (name.startsWith("tun") || name.startsWith("ppp") ||
-                    name.startsWith("bt-") || name.startsWith("p2p") ||
-                    name.startsWith("dummy")
+                    name.startsWith("bt-") || name.startsWith("dummy") ||
+                    name.startsWith("rmnet") || name.startsWith("ccmni")
                 ) continue
 
                 for (addr in nic.inetAddresses) {
@@ -91,10 +92,18 @@ object LanAddress {
                     if (ip is java.net.Inet4Address && ip.isSiteLocalAddress &&
                         !ip.isLoopbackAddress
                     ) {
-                        return Info(ip.hostAddress ?: continue, name)
+                        val host = ip.hostAddress ?: continue
+                        // 部分平板（如小米 HyperOS / Wi-Fi Direct / 热点组网）局域网 IP 挂在 p2p0 上：
+                        // 优先返回 wlan/eth 等常规网卡，若没有则回退到 p2p*
+                        if (name.startsWith("p2p")) {
+                            if (p2pFallback == null) p2pFallback = Info(host, name)
+                        } else {
+                            return Info(host, name)
+                        }
                     }
                 }
             }
+            return p2pFallback
         } catch (e: Exception) {
         }
         return null

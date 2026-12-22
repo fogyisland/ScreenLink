@@ -1,25 +1,31 @@
-﻿# 构建 Android 端（Kotlin/Gradle）
-# 用法: powershell -File tools\build-android.ps1
+﻿# 构建 Android 端（统一调用 D:\packageAPK 工具链）
+# 用法: powershell -ExecutionPolicy Bypass -File tools\build-android.ps1 [debug|release]
 param(
-    [string]$Config = "debug"
+    [ValidateSet('debug', 'release')]
+    [string]$Config = "debug",
+    [switch]$Test,
+    [switch]$Install,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $root = Split-Path $PScriptRoot -Parent
-$javaHome = 'C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot'
+$androidDir = Join-Path $root 'android'
+$packager = 'D:\packageAPK\package-apk.ps1'
 
-if (Test-Path $javaHome) { $env:JAVA_HOME = $javaHome }
-$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
-
-Set-Location "$root\android"
-
-Write-Host "==> gradlew assemble$($Config.Substring(0,1).ToUpper() + $Config.Substring(1))"
-& ".\gradlew.bat" "assemble$($Config.Substring(0,1).ToUpper() + $Config.Substring(1))" --no-daemon
-
-$apk = "$root\android\app\build\outputs\apk\$Config\app-$Config.apk"
-if (Test-Path $apk) {
-    Write-Host "==> 完成: $apk"
-} else {
-    Write-Host "==> 未找到 APK，请检查构建日志"
+if (-not (Test-Path $packager)) {
+    throw "找不到统一安卓打包工具: $packager"
 }
+
+$argsMap = @{
+    ProjectDir = $androidDir
+    BuildType  = $Config
+}
+if ($Test)    { $argsMap['Test']    = $true }
+if ($Install) { $argsMap['Install'] = $true }
+if ($Offline) { $argsMap['Offline'] = $true }
+
+& $packager @argsMap
+exit $LASTEXITCODE

@@ -123,7 +123,7 @@ public sealed class ServiceOptions
     public RegionOptions Region { get; set; } = new();
 
     /// <summary>推流帧率。</summary>
-    public int Fps { get; set; } = 30;
+    public int Fps { get; set; } = 60;
 
     /// <summary>
     /// 目标码率（bps）。

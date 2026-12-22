@@ -85,6 +85,7 @@ class H264Decoder(
     private var activeCsd1: ByteArray? = null
     private var outWidth = 0
     private var outHeight = 0
+    private val bufferInfo = MediaCodec.BufferInfo()
 
     /** 帧时间戳队列：保留最近若干帧的入队时刻（诊断用）。 */
     private val tsQueue = ArrayDeque<Long>()
@@ -253,15 +254,52 @@ class H264Decoder(
     }
 
     /**
-     * 提交一个 Annex-B 访问单元。队列满时丢弃最旧的帧，保证延迟不累积。
+     * 提交一个 Annex-B 访问单元。
+     * 队列满时按关键帧安全策略淘汰旧帧：
+     *   - 若新帧是 IDR/SPS 关键帧，清空积压的旧 P 帧立刻入队最新关键帧；
+     *   - 若新帧是普通 P 帧，优先淘汰队列里的旧非关键帧，绝不误丢在途的关键帧导致后续 2 秒花屏。
      */
     fun submitFrame(accessUnit: ByteArray) {
         if (!running) return
+        if (isKeyOrConfigFrame(accessUnit)) {
+            if (!frameQ.offer(accessUnit)) {
+                frameQ.clear()
+                frameQ.offer(accessUnit)
+            }
+            return
+        }
         if (!frameQ.offer(accessUnit)) {
-            // 丢弃最旧的一帧，保留最新画面（实时投屏优先保证低延迟）
+            val head = frameQ.peek()
+            if (head != null && isKeyOrConfigFrame(head)) {
+                // 队头是关键帧，宁可丢弃当前非关键帧也不能丢关键帧
+                return
+            }
             frameQ.poll()
             frameQ.offer(accessUnit)
         }
+    }
+
+    /** 快速扫描 Annex-B 起始码，判断是否含 SPS(7)/PPS(8)/IDR(5)。 */
+    private fun isKeyOrConfigFrame(au: ByteArray): Boolean {
+        val len = au.size
+        var i = 0
+        while (i + 4 < len) {
+            if (au[i] == 0.toByte() && au[i + 1] == 0.toByte()) {
+                val nalStart = when {
+                    au[i + 2] == 1.toByte() -> i + 3
+                    au[i + 2] == 0.toByte() && au[i + 3] == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (nalStart in 0 until len) {
+                    val nalType = au[nalStart].toInt() and 0x1F
+                    if (nalType == 5 || nalType == 7) return true
+                    i = nalStart + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 
     // ------------------------------------------------------------------
@@ -270,10 +308,15 @@ class H264Decoder(
 
     private fun decodeLoop() {
         try {
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (ignored: Throwable) {
+            }
             while (running) {
                 lastLoopTickNanos = System.nanoTime()
                 applyCommands()
-                val au = frameQ.poll(50, TimeUnit.MILLISECONDS)
+                val pollMs = if (pendingCounter.get() > 0) 8L else 30L
+                val au = frameQ.poll(pollMs, TimeUnit.MILLISECONDS)
                 if (au != null) {
                     processAccessUnit(au)
                 } else {
@@ -537,17 +580,22 @@ class H264Decoder(
         }
 
         try {
-            val format = MediaFormat.createVideoFormat("video/avc", w, h)
-            // 输入缓冲上限：按 2 字节/像素 预留，足以容纳高码率 I 帧
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h * 2, 512 * 1024))
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, cfgFps)
-            // csd-0 = SPS / csd-1 = PPS，都带 4 字节起始码
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(s))
-            format.setByteBuffer("csd-1", ByteBuffer.wrap(p))
+            val baseFormat = buildBaseFormat(w, h, s, p)
+            val tunedFormat = buildBaseFormat(w, h, s, p).apply {
+                // 实时优先级 + 最高工作频率 + 低延迟模式 + 全范围 BT.709 色彩：
+                // 消除高通/联发科解码器降频与内部参考帧重排缓冲，并保持文字黑白色阶锐利
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                }
+            }
 
-            val mc = createDecoder()
-            mc.configure(format, surf, null, 0)
-            mc.start()
+            val mc = createAndStartDecoder(tunedFormat, baseFormat, surf)
             codec = mc
             activeCsd0 = s
             activeCsd1 = p
@@ -591,20 +639,60 @@ class H264Decoder(
      *
      * 挑错了也不要紧：configure 失败会自动退回下一个候选（见 createDecoder）。
      */
-    private fun createDecoder(): MediaCodec {
+    private fun buildBaseFormat(w: Int, h: Int, s: ByteArray, p: ByteArray): MediaFormat {
+        return MediaFormat.createVideoFormat("video/avc", w, h).apply {
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h * 2, 512 * 1024))
+            setInteger(MediaFormat.KEY_FRAME_RATE, cfgFps)
+            setByteBuffer("csd-0", ByteBuffer.wrap(s))
+            setByteBuffer("csd-1", ByteBuffer.wrap(p))
+        }
+    }
+
+    /**
+     * 按低延迟优先依次尝试候选解码器：优先用全量低延迟/高频率/色彩参数配置，
+     * 若某款 OEM 解码器拒绝扩展键则自动回退到基础 format，再不行换下一个候选解码器。
+     */
+    private fun createAndStartDecoder(
+        tunedFormat: MediaFormat,
+        baseFormat: MediaFormat,
+        surf: Surface,
+    ): MediaCodec {
         val candidates = decoderCandidates()
+        var lastErr: Exception? = null
         for (name in candidates) {
-            try {
-                val mc = MediaCodec.createByCodecName(name)
-                decoderName = name
-                Log.i(TAG, "${tag}选用解码器: $name")
-                return mc
-            } catch (e: Exception) {
-                Log.w(TAG, "${tag}解码器 $name 创建失败: ${e.message}")
+            for (fmt in arrayOf(tunedFormat, baseFormat)) {
+                var mc: MediaCodec? = null
+                try {
+                    mc = MediaCodec.createByCodecName(name)
+                    mc.configure(fmt, surf, null, 0)
+                    mc.start()
+                    decoderName = if (fmt === tunedFormat) "$name (low-latency)" else name
+                    Log.i(TAG, "${tag}选用解码器: $decoderName")
+                    return mc
+                } catch (e: Exception) {
+                    lastErr = e
+                    try { mc?.release() } catch (ignored: Exception) {}
+                }
             }
         }
-        decoderName = "默认(video/avc)"
-        return MediaCodec.createDecoderByType("video/avc")
+        val mc = MediaCodec.createDecoderByType("video/avc")
+        try {
+            mc.configure(tunedFormat, surf, null, 0)
+            mc.start()
+            decoderName = "默认(video/avc, low-latency)"
+            return mc
+        } catch (e: Exception) {
+            try { mc.reset() } catch (ignored: Exception) {}
+            try {
+                mc.configure(baseFormat, surf, null, 0)
+                mc.start()
+                decoderName = "默认(video/avc)"
+                return mc
+            } catch (e2: Exception) {
+                try { mc.release() } catch (ignored: Exception) {}
+                throw lastErr ?: e2
+            }
+        }
     }
 
     /** 按"低延迟优先"的顺序列出候选解码器名。 */
@@ -709,7 +797,7 @@ class H264Decoder(
      */
     private fun drainOutput(render: Boolean) {
         val c = codec ?: return
-        val info = android.media.MediaCodec.BufferInfo()
+        val info = bufferInfo
         try {
             while (true) {
                 val index = c.dequeueOutputBuffer(info, 0)

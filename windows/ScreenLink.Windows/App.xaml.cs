@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using ScreenLink.Windows.Core.Capture;
 using ScreenLink.Windows.Core.Input;
 using ScreenLink.Windows.Localization;
 
@@ -84,6 +85,14 @@ public partial class App : System.Windows.Application
                                           StringComparison.OrdinalIgnoreCase)))
         {
             Environment.Exit(VirtualHidDriverInstaller.RunWorker(e.Args));
+            return;
+        }
+
+        // ---- 提权子进程（安装虚拟显示器驱动 IddCx）----
+        if (e.Args.Any(a => string.Equals(a, VirtualDisplayDriverInstaller.WorkerArg,
+                                          StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.Exit(VirtualDisplayDriverInstaller.RunWorker(e.Args));
             return;
         }
 

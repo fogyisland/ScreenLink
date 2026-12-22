@@ -54,12 +54,12 @@ namespace ScreenLink.Windows.Core.Media;
 /// </summary>
 internal sealed class ICodecApi : IDisposable
 {
-    /// <summary>ICodecAPI 的 IID。</summary>
-    public static readonly Guid IID = new Guid("b4c70001-901d-31ce-a241-85dc8fa0bf41");
+    /// <summary>ICodecAPI 的 IID（来自 Windows SDK strmif.h / icodecapi.h）。</summary>
+    public static readonly Guid IID = new Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
 
     // ---- codecapi.h 里的属性 GUID ----
 
-    /// <summary>码率控制方式（0=CBR 1=Peak/VBR 2=Unconstrained/VBR 3=ICQ 4=Quality）。</summary>
+    /// <summary>码率控制方式（0=CBR 1=Peak/VBR 2=Unconstrained/VBR 3=Quality/ICQ 4=LowDelayVBR）。</summary>
     public static readonly Guid RateControlMode = new Guid("1c0608e9-370c-4710-8a58-cb6181c42423");
 
     /// <summary>目标码率（bit/s）。</summary>
@@ -77,8 +77,24 @@ internal sealed class ICodecApi : IDisposable
     /// <summary>码率控制的 QP 值（ICQ 模式下是 ICQ 质量值，越小越清晰）。</summary>
     public static readonly Guid QP = new Guid("9c62ee2b-f1cd-4f70-9e2b-a32b2c8b3e2a");
 
+    /// <summary>低延迟模式（CODECAPI_AVLowLatencyMode，VT_BOOL）：关闭内部多帧攒包缓冲，每输入 1 帧立刻吐出 1 帧。</summary>
+    public static readonly Guid LowLatencyMode = new Guid("9c27891a-ed7a-40e1-88e8-b22727a024ee");
+
+    /// <summary>默认 B 帧数量（CODECAPI_AVEncMPVDefaultBPictureCount，VT_UI4）：设为 0 消除重排延迟。</summary>
+    public static readonly Guid DefaultBPictureCount = new Guid("8d390aac-dc5c-4200-b57f-814d04babab2");
+
+    /// <summary>质量等级（CODECAPI_AVEncCommonQuality，VT_UI4，0~100，越大越清晰）。</summary>
+    public static readonly Guid CommonQuality = new Guid("fcbf57a3-7ea5-4b0c-9644-69b40c39c391");
+
+    /// <summary>H.264 CABAC 熵编码开关（CODECAPI_AVEncH264CABACEnable，VT_BOOL）：显著提升文字边缘清晰度与压缩效率。</summary>
+    public static readonly Guid H264CabacEnable = new Guid("ee6cad62-d305-4248-a50e-e1b255f7caf8");
+
+    /// <summary>质量与速度权衡（CODECAPI_AVEncCommonQualityVsSpeed，VT_UI4，0=最快 100=最高画质）。</summary>
+    public static readonly Guid QualityVsSpeed = new Guid("98332df8-03cd-476b-89fa-3f9e442dec9f");
+
     // ---- VARIANT（VARTYPE 枚举值）----
     private const short VT_I4 = 3;
+    private const short VT_BOOL = 11;
     private const short VT_UI4 = 19;
     private const short VT_I8 = 20;
     private const short VT_UI8 = 21;
@@ -96,43 +112,35 @@ internal sealed class ICodecApi : IDisposable
     private static extern int VariantClear(IntPtr pv);
 
     private readonly Interop.ICodecAPI _api;
-    private readonly object _rcw;
     private bool _disposed;
 
-    private ICodecApi(Interop.ICodecAPI api, object rcw)
+    private ICodecApi(Interop.ICodecAPI api)
     {
         _api = api;
-        _rcw = rcw;
     }
 
     /// <summary>
     /// 从一个 transform 上取 ICodecAPI。
     /// </summary>
+    /// <remarks>
+    /// ⚠️ 不能对共享的 RCW 调 <c>Marshal.FinalReleaseComObject</c>：
+    ///    在 .NET COM Interop 里，同一底层 COM 对象的所有接口共享同一个 RCW，
+    ///    调 FinalReleaseComObject 会直接把外层 <c>_transform</c> 一起拆毁，
+    ///    报 "COM object that has been separated from its underlying RCW"。
+    ///    生命周期统一由 <see cref="H264Encoder"/> 释放 <c>_transform</c> 负责。
+    /// </remarks>
     /// <returns>取不到返回 null（说明这个编码器不支持 ICodecAPI）。</returns>
     public static ICodecApi? TryFrom(object transform)
     {
-        IntPtr unk = IntPtr.Zero;
-        IntPtr pApi = IntPtr.Zero;
         try
         {
-            unk = Marshal.GetIUnknownForObject(transform);
-            Guid iid = IID;
-            int hr = Marshal.QueryInterface(unk, ref iid, out pApi);
-            if (hr != 0 || pApi == IntPtr.Zero) return null;
-
-            // RCW 自己会 AddRef 一次；finally 里把我们 QI 出来的那份引用还回去。
-            object rcw = Marshal.GetObjectForIUnknown(pApi);
-            if (rcw is not Interop.ICodecAPI api) return null;
-            return new ICodecApi(api, rcw);
+            if (transform is Interop.ICodecAPI api)
+                return new ICodecApi(api);
+            return null;
         }
         catch
         {
             return null;
-        }
-        finally
-        {
-            if (pApi != IntPtr.Zero) Marshal.Release(pApi);
-            if (unk != IntPtr.Zero) Marshal.Release(unk);
         }
     }
 
@@ -147,6 +155,29 @@ internal sealed class ICodecApi : IDisposable
             Zero(p);
             Marshal.WriteInt16(p, 0, VT_UI4);
             Marshal.WriteInt32(p, ValueOffset, unchecked((int)value));
+            return _api.SetValue(id, p);
+        }
+        catch
+        {
+            return -1;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    /// <summary>设置一个 VARIANT_BOOL 属性（如 <see cref="LowLatencyMode"/>），返回 HRESULT（0 = 成功）。</summary>
+    public int SetBoolValue(Guid id, bool value)
+    {
+        if (_disposed) return -1;
+
+        IntPtr p = Marshal.AllocHGlobal(VariantSize);
+        try
+        {
+            Zero(p);
+            Marshal.WriteInt16(p, 0, VT_BOOL);
+            Marshal.WriteInt16(p, ValueOffset, value ? (short)-1 : (short)0);
             return _api.SetValue(id, p);
         }
         catch
@@ -198,9 +229,7 @@ internal sealed class ICodecApi : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
         _disposed = true;
-        try { Marshal.FinalReleaseComObject(_rcw); } catch { }
     }
 
     /// <summary>把 VARIANT 清成全 0（等价于 VariantInit）。</summary>

@@ -126,8 +126,9 @@ class ConsoleInputView @JvmOverloads constructor(
 
             // 平板组合模式：字符键一律不转发（中文由 commitText 送出，
             // 否则拼音会先一步发到 Windows，变成 "zhongwen" 而不是 "中文"）；
-            // 非字符键（回车/方向键）单独转发 —— 它们不经过 commitText。
+            // 非字符键（回车/方向键）仅在 ACTION_DOWN 时转发 —— 避免 DOWN+UP 触发两次。
             return guard("sendKeyEvent") {
+                if (keyEvent.action != KeyEvent.ACTION_DOWN) return@guard true
                 val unicode = keyEvent.unicodeChar
                 val isChar = unicode != 0 && unicode != 0xFFFF
                 if (!isChar && keyEvent.keyCode != KeyEvent.KEYCODE_DEL) {

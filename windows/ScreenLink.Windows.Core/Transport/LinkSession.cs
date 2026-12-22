@@ -542,7 +542,17 @@ public sealed class LinkSession : IAsyncDisposable
         SetState(LinkState.Connecting);
 
         var client = new TcpClient();
-        client.NoDelay = true; // 实时投屏必须关闭 Nagle
+        client.NoDelay = true;
+        try
+        {
+            client.SendBufferSize = 512 * 1024;
+            client.ReceiveBufferSize = 256 * 1024;
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch { } // 实时投屏必须关闭 Nagle
         await client.ConnectAsync(address, port, cancellationToken);
 
         await AttachClientAsync(client, cancellationToken);
@@ -559,6 +569,16 @@ public sealed class LinkSession : IAsyncDisposable
     public async Task AttachClientAsync(TcpClient client, CancellationToken cancellationToken = default)
     {
         client.NoDelay = true;
+        try
+        {
+            client.SendBufferSize = 512 * 1024;
+            client.ReceiveBufferSize = 256 * 1024;
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+        }
+        catch { }
 
         // ⚠️ 必须先作废上一条连接的接收循环。
         //

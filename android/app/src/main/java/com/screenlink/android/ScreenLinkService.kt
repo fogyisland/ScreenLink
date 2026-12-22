@@ -228,6 +228,93 @@ class ScreenLinkService : Service() {
         }.getOrNull()
     )
 
+    /** Wi-Fi 低延迟锁：有活跃投屏连接时阻止平板 Wi-Fi 进入 PS-Poll 省电休眠（消除 100~250ms 抖动与掉线）。 */
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private val wifiLockGuard = Any()
+
+    private fun updateWifiLock() {
+        val hasActive = synchronized(sessionLock) { links.isNotEmpty() }
+        synchronized(wifiLockGuard) {
+            if (hasActive) {
+                if (wifiLock == null) {
+                    try {
+                        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                        @Suppress("DEPRECATION")
+                        val mode = if (Build.VERSION.SDK_INT >= 29) {
+                            android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        } else {
+                            android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                        }
+                        wifiLock = wm?.createWifiLock(mode, "ScreenLink:LowLatency")?.apply {
+                            setReferenceCounted(false)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "创建 WifiLock 失败（忽略）: ${e.message}")
+                    }
+                }
+                try {
+                    if (wifiLock?.isHeld == false) {
+                        wifiLock?.acquire()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "获取 WifiLock 失败（忽略）: ${e.message}")
+                }
+            } else {
+                try {
+                    if (wifiLock?.isHeld == true) {
+                        wifiLock?.release()
+                    }
+                } catch (ignored: Exception) {
+                }
+            }
+            Unit
+        }
+    }
+
+    /**
+     * 获取平板真实物理面板像素尺寸（按当前横竖屏方向排列）。
+     *
+     * ⚠️ 不能用 Service.resources.displayMetrics：在 Android 11+/HyperOS 平板上，
+     *    它常返回扣掉系统栏或缩放后的兼容尺寸（如小米平板 6S Pro 报 2200×1467 而非真实 3048×2032），
+     *    导致 Windows 端主动压低推流分辨率、平板再二次拉伸引起字体发虚。
+     */
+    private fun getPhysicalScreenSize(): Pair<Int, Int> {
+        var pw = 0
+        var ph = 0
+        try {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
+            val display = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    val mode = display.mode
+                    pw = mode.physicalWidth
+                    ph = mode.physicalHeight
+                }
+                if (pw <= 0 || ph <= 0) {
+                    val real = android.util.DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    display.getRealMetrics(real)
+                    pw = real.widthPixels
+                    ph = real.heightPixels
+                }
+            }
+        } catch (ignored: Exception) {
+        }
+
+        if (pw <= 0 || ph <= 0) {
+            val resDm = resources.displayMetrics
+            pw = resDm.widthPixels
+            ph = resDm.heightPixels
+        }
+
+        val isLandscape = resources.configuration.orientation ==
+                android.content.res.Configuration.ORIENTATION_LANDSCAPE ||
+                resources.displayMetrics.widthPixels >= resources.displayMetrics.heightPixels
+        val longSide = maxOf(pw, ph)
+        val shortSide = minOf(pw, ph)
+        return if (isLandscape) Pair(longSide, shortSide) else Pair(shortSide, longSide)
+    }
+
     /**
      * **当前聚焦的那一路**（界面正在看/正在操作的那条链路）。
      *
@@ -474,12 +561,13 @@ class ScreenLinkService : Service() {
         super.onCreate()
         deviceName = buildDeviceName()
 
-        // 读回上次选的连接方式（默认 USB —— 插线即用，也更安全）
+        // 读回上次选的连接方式（默认开启网络模式：同时支持 USB 线与 WiFi 局域网，
+        // USB 127.0.0.1 免配对，WiFi 局域网自动强制 HMAC-SHA256 配对码认证）
         try {
             networkMode = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(KEY_NETWORK_MODE, false)
+                .getBoolean(KEY_NETWORK_MODE, DEFAULT_NETWORK_MODE)
         } catch (e: Exception) {
-            networkMode = false
+            networkMode = DEFAULT_NETWORK_MODE
         }
         Log.i(TAG, "连接方式: ${if (networkMode) "网络（WiFi）" else "USB 线"}")
 
@@ -518,6 +606,13 @@ class ScreenLinkService : Service() {
     override fun onDestroy() {
         serverRunning = false
         statsRunning = false
+        try {
+            synchronized(wifiLockGuard) {
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+                wifiLock = null
+            }
+        } catch (ignored: Exception) {
+        }
         try {
             discovery.stop()
         } catch (ignored: Exception) {
@@ -1994,10 +2089,16 @@ class ScreenLinkService : Service() {
 
         try {
             socket.tcpNoDelay = true
-            socket.receiveBufferSize = 1 shl 20
-            socket.sendBufferSize = 1 shl 16
+            socket.keepAlive = true
+            socket.receiveBufferSize = 2 shl 20
+            socket.sendBufferSize = 256 shl 10
         } catch (ignored: Exception) {
         }
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+        } catch (ignored: Throwable) {
+        }
+        updateWifiLock()
 
         val isShown = synchronized(sessionLock) { session === s }
         Log.i(TAG, "Windows 端已连接${st.tag}: $remote（${links.size}/$maxLinks 路" +
@@ -2030,7 +2131,8 @@ class ScreenLinkService : Service() {
         var helloReceived = false
         var streaming = false
         try {
-            val reader = FrameReader(socket.getInputStream())
+            // 128KB 读缓冲：大幅减少高帧率下每帧 2 次 socket.read 系统调用开销
+            val reader = FrameReader(java.io.BufferedInputStream(socket.getInputStream(), 128 * 1024))
 
             // ⚠️ 这里**不能**用 serverRunning 当条件！
             //
@@ -2661,6 +2763,7 @@ class ScreenLinkService : Service() {
                     true
                 } else false
             }
+            updateWifiLock()
             // 断开后解码器重置，等待下一次握手带来的 SPS/PPS
             st.decoder?.reset()
             st.decoder?.stop()
@@ -2932,9 +3035,7 @@ class ScreenLinkService : Service() {
         val w = streamWidth
         val h = streamHeight
         if (w <= 0 || h <= 0) return 1f
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
+        val (screenW, screenH) = getPhysicalScreenSize()
         if (screenW <= 0 || screenH <= 0) return 1f
         val scale = maxOf(screenW.toFloat() / w, screenH.toFloat() / h)
         return if (scale > 0f) scale else 1f
@@ -3106,10 +3207,21 @@ class ScreenLinkService : Service() {
 
         private val writerThread = Thread({
             try {
-                val out = socket.getOutputStream()
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                } catch (ignored: Throwable) {
+                }
+                val out = java.io.BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
                 while (!closed) {
-                    val msg = outQ.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    var msg = outQ.poll(200, TimeUnit.MILLISECONDS) ?: continue
                     out.write(msg)
+                    // 合并同一时刻排队的触摸/控制包，一次 flush 发出，降低 syscall 与延迟
+                    var drained = 0
+                    while (drained < 16) {
+                        msg = outQ.poll() ?: break
+                        out.write(msg)
+                        drained++
+                    }
                     out.flush()
                 }
             } catch (e: Exception) {
@@ -3148,15 +3260,15 @@ class ScreenLinkService : Service() {
 
         /** Ready(0x11): version + nameLen + name + screenW + screenH + auth + nonce */
         fun sendReady(name: String) {
-            // 报告平板的原生分辨率，Windows 端据此把视频调到 1:1 像素，避免拉伸发虚
-            val metrics = this@ScreenLinkService.resources.displayMetrics
+            // 报告平板的真实物理面板像素分辨率，Windows 端据此按 1:1 像素推流，彻底消除二次拉伸发虚
+            val (screenW, screenH) = getPhysicalScreenSize()
             // auth + nonce 追加在**尾部**：v1 的电脑端读完 screenH 就结束，
             // 多出来的字节它直接忽略（不过 v1 对端反正会因为版本号被拒）。
             val payload = buildReady(
                 version = PROTOCOL_VERSION,
                 name = name,
-                screenW = metrics.widthPixels,
-                screenH = metrics.heightPixels,
+                screenW = screenW,
+                screenH = screenH,
                 authKind = if (state.requiresAuth) AUTH_KIND_REQUIRED else AUTH_KIND_NONE,
                 nonce = if (state.requiresAuth) state.authNonce else ByteArray(LinkAuth.NONCE_SIZE),
             )
@@ -3347,8 +3459,9 @@ class ScreenLinkService : Service() {
         /** 存设置用的 SharedPreferences 名（与 MainActivity 共用）。 */
         const val PREFS = "screenlink"
 
-        /** 「连接方式」是否网络模式的键（false = USB，默认）。 */
+        /** 「连接方式」是否网络模式的键（true = 同时支持 USB + WiFi，WiFi 强制配对码认证）。 */
         const val KEY_NETWORK_MODE = "network_mode"
+        const val DEFAULT_NETWORK_MODE = true
 
         /** 通知栏「退出」按钮用的 action。 */
         private const val ACTION_EXIT = "com.screenlink.android.action.EXIT"

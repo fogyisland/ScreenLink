@@ -29,10 +29,9 @@
         不碰 Android 的 MediaProjection。所以这里既没有
         FOREGROUND_SERVICE_MEDIA_PROJECTION，也没有 mediaProjection 前台服务类型。
     -->
-    <!--
-        ⚠️ 以前这里声明了 WAKE_LOCK，但全项目**一处都没用**（grep 无 PowerManager/WakeLock）。
-           多申请一个用不上的权限只是让权限面看起来更大 —— 删掉。
-    -->
+    <!-- Wi-Fi 低延迟锁需要 WAKE_LOCK，防止投屏时平板 Wi-Fi 进入省电休眠导致延迟飙升或断链 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <!-- 开机自启：平板重启后自动把投屏服务拉起来 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

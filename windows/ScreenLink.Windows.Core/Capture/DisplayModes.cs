@@ -126,12 +126,12 @@ public static class DisplayModes
     }
 
     /// <summary>
-    /// 列出可用模式（只列宽 >= 1280 的，免得刷屏）。
+    /// 列出指定显示器的可用模式（只列宽 >= 1280 的，免得刷屏）。
     /// </summary>
-    public static List<string> List()
+    public static List<string> ListForDevice(string? deviceName)
     {
         var result = new List<string>();
-        string? dev = PrimaryDevice();
+        string? dev = string.IsNullOrWhiteSpace(deviceName) ? PrimaryDevice() : deviceName;
 
         var seen = new HashSet<string>();
         var dm = NewDevMode();
@@ -146,14 +146,25 @@ public static class DisplayModes
     }
 
     /// <summary>
-    /// 切到指定模式。
+    /// 列出主屏可用模式（只列宽 >= 1280 的，免得刷屏）。
+    /// </summary>
+    public static List<string> List() => ListForDevice(PrimaryDevice());
+
+    /// <summary>
+    /// 切主屏到指定模式。
     ///
     /// 返回 (是否成功, 说明)。失败时说明里带 Windows 的错误码含义 ——
     /// "模式不存在"和"驱动拒绝"要能一眼分清。
     /// </summary>
     public static (bool ok, string message) Set(int width, int height, int hz = 0)
+        => SetForDevice(PrimaryDevice(), width, height, hz);
+
+    /// <summary>
+    /// 把指定显示器（主屏或副屏）切到指定分辨率与刷新率。
+    /// </summary>
+    public static (bool ok, string message) SetForDevice(string? deviceName, int width, int height, int hz = 0)
     {
-        string? dev = PrimaryDevice();
+        string? dev = string.IsNullOrWhiteSpace(deviceName) ? PrimaryDevice() : deviceName;
         if (dev is null) return (false, "找不到连着桌面的显示设备");
 
         // 先确认这个模式真的在列表里 —— 不在的话直接切换会得到

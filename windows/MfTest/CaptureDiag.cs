@@ -34,6 +34,18 @@ internal static class CaptureDiag
 
         // 4) 看看 GDI 错误码
         Console.WriteLine($"\nGetLastWin32Error = {Marshal.GetLastWin32Error()}");
+
+        // 5) DXGI 枚举 + 副屏 DuplicateOutput / DuplicateOutput1 诊断
+        Console.WriteLine("\n=== DXGI 适配器与输出 ===");
+        foreach (var d in ScreenCapture.ListDisplays().Where(d => d.IsAttached))
+        {
+            Console.WriteLine($"GDI Display[{d.Index}] {d.DeviceName} {d.Width}x{d.Height} @({d.Left},{d.Top}) Primary={d.IsPrimary} {d.DeviceString}");
+            var cap = DxgiCapture.TryCreate(d.Left, d.Top, d.Width, d.Height);
+            Console.WriteLine($"  DxgiCapture.TryCreate => {(cap != null ? $"OK {cap.DeviceName} {cap.Width}x{cap.Height}" : "FAIL: " + DxgiCapture.LastCreateError)}");
+            if (cap == null && !string.IsNullOrEmpty(DxgiCapture.LastCreateDetail))
+                Console.WriteLine($"  Detail: {DxgiCapture.LastCreateDetail}");
+            cap?.Dispose();
+        }
     }
 
     private static int GetSM(int i) => Win32.GetSystemMetrics(i);

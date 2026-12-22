@@ -48,15 +48,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "vdddriver"; Description: "安装虚拟显示器驱动（将平板作为独立扩展副屏，推荐）"; \
+    GroupDescription: "可选组件"
 Name: "hiddriver"; Description: "安装虚拟 HID 驱动（可在 Windows 登录界面打字；不装则用 SendInput）"; \
     GroupDescription: "可选组件"; Flags: unchecked
 
 [Files]
-; 发布产物（build-installer.ps1 负责准备 staging\）
+; 发布产物（build-installer.ps1 负责准备 staging\，若存在 staging\vhf\ 也会一并打包到 {app}\vhf\，
+; 以便用户在界面上随时点击「安装驱动」，不再依赖安装时勾选项或失效的运行期 {src}\staging 检查）
 Source: "staging\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; 可选的虚拟 HID 驱动包（没有就跳过）
-Source: "staging\vhf\*"; DestDir: "{app}\vhf"; Flags: ignoreversion recursesubdirs createallsubdirs; \
-    Tasks: hiddriver; Check: VhfFilesExist
 
 [InstallDelete]
 ; 旧版（VHF 时代）的驱动包残留。
@@ -85,12 +85,6 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   ServiceInstalled: Boolean;
-
-(* [Files] 段里的 Check：驱动包在 staging 里就复制，没有就跳过。 *)
-function VhfFilesExist: Boolean;
-begin
-  Result := FileExists(ExpandConstant('{src}\staging\vhf\screenlinkhidumdf.inf'));
-end;
 
 (* 安装虚拟 HID 驱动。
 
@@ -169,6 +163,57 @@ begin
   DeleteFile(OutFile);
 end;
 
+(* 自动安装内置的虚拟显示器驱动（IddCx / MttVDD，由 ScreenLink.exe --install-vdd-worker 执行）。
+   安装器本身已具备管理员权限，因此不会再次弹出 UAC。 *)
+procedure InstallVddDriver;
+var
+  Res: Integer;
+  Exe: String;
+  OutFile: String;
+  ResultText: AnsiString;
+begin
+  Exe := ExpandConstant('{app}\ScreenLink.exe');
+  if not FileExists(Exe) then Exit;
+
+  OutFile := ExpandConstant('{tmp}\screenlink-vdd-install.txt');
+  DeleteFile(OutFile);
+
+  Res := 0;
+  Exec(Exe, '--install-vdd-worker --out "' + OutFile + '"',
+       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Res);
+
+  if FileExists(OutFile) then
+  begin
+    ResultText := '';
+    if not LoadStringFromFile(OutFile, ResultText) then
+      ResultText := '(读取结果文件失败)';
+    Log('虚拟显示器驱动：安装结果 = ' + ResultText);
+    DeleteFile(OutFile);
+  end
+  else
+    Log('虚拟显示器驱动：安装退出码 = ' + IntToStr(Res));
+end;
+
+(* 卸载时清理虚拟显示器设备节点与驱动包。 *)
+procedure RemoveVddDriver;
+var
+  Res: Integer;
+  Exe: String;
+  OutFile: String;
+begin
+  Exe := ExpandConstant('{app}\ScreenLink.exe');
+  if not FileExists(Exe) then Exit;
+
+  OutFile := ExpandConstant('{tmp}\screenlink-vdd-remove.txt');
+  DeleteFile(OutFile);
+
+  Res := 0;
+  Exec(Exe, '--install-vdd-worker --remove --out "' + OutFile + '"',
+       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Res);
+  Log('虚拟显示器驱动：卸载退出码 = ' + IntToStr(Res));
+  DeleteFile(OutFile);
+end;
+
 { 安装完：注册服务（自动启动 + 失败重启）并启动它 }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -211,8 +256,11 @@ begin
     Exec(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', '', SW_HIDE,
          ewWaitUntilTerminated, Res);
 
-    { 用户勾了"安装虚拟 HID 驱动"才装（默认不勾 —— 它需要签名，
-      没签名过的驱动在某些机器上会被 HVCI / Secure Boot 拦下） }
+    { 用户勾了"安装虚拟显示器驱动"则在安装过程中全自动静默安装（默认勾选） }
+    if WizardIsTaskSelected('vdddriver') then
+      InstallVddDriver;
+
+    { 用户勾了"安装虚拟 HID 驱动"才装（默认不勾） }
     if WizardIsTaskSelected('hiddriver') then
       InstallHidDriver;
   end;
@@ -245,6 +293,7 @@ begin
           usUninstall 阶段文件尚未删除（Inno 在 usUninstall 之后才清目录），
           所以 ScreenLink.exe 还能调。RemoveHidDriver 里已有 FileExists 兜底。 *)
     RemoveHidDriver;
+    RemoveVddDriver;
   end;
 end;
 
