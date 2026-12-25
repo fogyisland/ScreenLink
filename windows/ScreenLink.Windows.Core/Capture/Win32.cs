@@ -13,6 +13,16 @@ public static class Win32
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+
+    /// <summary>
+    /// 按**设备名**创建显示设备 DC（CreateDC("DISPLAY", "\\.\DISPLAY105")）。
+    ///
+    /// 它直接映射显示驱动自己的帧缓冲，**不经过 DWM 合成** ——
+    /// 对 IddCx 虚拟显示器来说，这条路可能比屏幕 DC 快很多。
+    /// </summary>
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateDCW(string lpDriverName, string? lpDeviceName, IntPtr lpDevAttr, IntPtr lpSecurityAttributes);
+
     [DllImport("user32.dll")]
     public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 

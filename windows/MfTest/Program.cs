@@ -363,7 +363,23 @@ internal static class Program
             return CertTool.Run(args.Skip(1).ToArray());
         }
 
-        if (args.Length > 0 && args[0] == "dcbench")
+        if (args.Length > 0 && args[0] == "frameidle")
+    {
+        string dev = args.Length > 1 ? args[1] : null;
+        int cnt = args.Length > 2 ? int.Parse(args[2]) : 30;
+        int gap = args.Length > 3 ? int.Parse(args[3]) : 50;
+        Console.WriteLine(ScreenLink.Windows.Core.Tools.FrameIdleProbe.Run(dev, cnt, gap));
+        return 0;
+    }
+
+if (args.Length > 0 && args[0] == "dcdot")
+    {
+        string dev = args.Length > 1 ? args[1] : null;
+        Console.WriteLine(ScreenLink.Windows.Core.Tools.DisplayDcProbe.Run(dev));
+        return 0;
+    }
+
+if (args.Length > 0 && args[0] == "dcbench")
         {
             return DcBench.Run();
         }

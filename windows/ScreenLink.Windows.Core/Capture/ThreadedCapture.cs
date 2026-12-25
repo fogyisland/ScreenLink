@@ -527,8 +527,18 @@ internal sealed class ThreadedCapture : IDisposable
         if (remain <= 0.5) return;
         int sleepMs = (int)(remain - 1.2);
         if (sleepMs >= 1) Thread.Sleep(sleepMs);
+
+        // ⚠️ **不要忙等**（SpinWait）—— 2026-12-25 改
+        //
+        // 以前最后这 1~2 ms 用 `Thread.SpinWait(64)` 死等：
+        //   那是**纯烧 CPU**（2 个采集线程 × 每轮 1~2 ms × 帧率 ≈ 0.05 核，
+        //   画面越静止、采集越频繁，烧得越多）。
+        //
+        // 代理进程已经开了高精度定时器（`Win32.BeginHighResTimer()` → 1 ms 分辨率），
+        // 所以 `Thread.Sleep(1)` 的误差就 1 ms 左右 —— 帧率节奏完全够用，
+        // 而且线程是**睡着**的，不占 CPU。
         while (cycle.Elapsed.TotalMilliseconds < targetMs)
-            Thread.SpinWait(64);
+            Thread.Sleep(1);
     }
 
     /// <summary>最近一帧 DXGI 输出的 NV12 缓存（用于画面静止超时时 0.2 ms 快速复用）。</summary>

@@ -303,15 +303,27 @@ internal static partial class Program
         }
 
         // ---- 落盘 ----
+        //
+        // ⚠️⚠️ **必须以磁盘上的最新值为基准**（2026-12-25 修）
+        //
+        // 以前这里写的是 `options.MaxWidth / options.Fps` —— 那是**代理启动时**
+        // 读进内存的那份配置。用户后来在界面里改了帧率/分辨率（或者别的进程改了），
+        // 这里一写就把用户的设置**悄悄冲回旧值**。
+        // （实测：用户刚把 Fps 改成 20、分辨率上限改成 2880×1800，
+        //   代理跑一次副屏同步就写回 60 / 2560×1440。）
+        //
+        // 现在：只写这次操作**真的要改**的字段（副屏分辨率），
+        // 其余字段保持磁盘上的值；只有用户选了「不限」(0) 才跟随副屏原生分辨率。
         var cfg = OptionsStore.Load();
         cfg.SecondaryResolution = want;
-        // ⚠️ **MaxWidth/MaxHeight 只在"用户本来就限了"的时候才写**。
-        //    上面把 0（不限）补成了副屏原生分辨率 —— 那是**推导出来的值**，
-        //    写回配置会把用户的「不限」变成硬编码，界面下拉就再也选不回「跟随」了。
-        if (userMaxWidth > 0) cfg.MaxWidth = userMaxWidth;
-        if (userMaxHeight > 0) cfg.MaxHeight = userMaxHeight;
-        cfg.Fps = options.Fps;
+        if (cfg.MaxWidth <= 0) cfg.MaxWidth = width;
+        if (cfg.MaxHeight <= 0) cfg.MaxHeight = height;
         OptionsStore.TrySave(cfg);
+
+        // 采集上限/帧率用**磁盘上的最新值**同步给运行中的 runner
+        runner.MaxWidth = cfg.MaxWidth;
+        runner.MaxHeight = cfg.MaxHeight;
+        runner.Fps = cfg.Fps;
 
         // ---- 重新切一次扩展 + 把采集源指回副屏 ----
         // 改分辨率可能要让虚拟屏设备节点重启 → 它会掉出扩展拓扑；

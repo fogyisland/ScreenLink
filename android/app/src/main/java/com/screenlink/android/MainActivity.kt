@@ -4351,7 +4351,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val current = service?.selectedDisplayIndex ?: -1
         val byName = windowsDisplays.firstOrNull { it.deviceName == currentDisplayDeviceName }
         val byIndex = windowsDisplays.firstOrNull { it.index == current }
-        val fallback = windowsDisplays.firstOrNull { !it.isPrimary }
+        val fallback = pickSecondaryDisplay()
         val targetEntry = byName ?: byIndex ?: fallback
         val chosen = displayChoices.firstOrNull { it.index == (targetEntry?.index ?: -1) } ?: displayChoices.first()
         currentDisplayDeviceName = targetEntry?.deviceName ?: ""
@@ -4403,7 +4403,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     private fun updateSecondaryButton() {
         val btn = findViewById<Button>(R.id.btnSecondary) ?: return
-        val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
+        val secondary = pickSecondaryDisplay()
         val active = secondary != null && service?.selectedDisplayIndex == secondary.index
         btn.text = if (secondary == null) {
             getString(R.string.btn_secondary)
@@ -4427,8 +4427,25 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      * 第一次点 = 切到副屏（平板变成 Windows 的第二块屏幕）；
      * 已经副屏了再点 = 切回主屏 / 整个桌面。
      */
+    /**
+     * 挑"副屏"（本产品的投屏对象）。
+     *
+     * ⚠️ **不能只取"第一个非主显示器"**（2026-12-25 修）：
+     * 这台机器上有三块屏 —— 主屏(AMD 2880×1800)、独显屏(NVIDIA 1920×1080)、
+     * 虚拟屏(MttVDD 2880×1800)。取"第一个非主屏"会挑到**独显屏** →
+     * 平板收到的流变成 1920×1072（又虚、又和电脑主屏分辨率不一致）。
+     *
+     * 优先级：**虚拟屏** > 面积最大的非主屏。
+     */
+    private fun pickSecondaryDisplay(): DisplayEntry? {
+        val nonPrimary = windowsDisplays.filter { !it.isPrimary }
+        if (nonPrimary.isEmpty()) return null
+        return nonPrimary.firstOrNull { it.isVirtual }
+            ?: nonPrimary.maxByOrNull { it.width.toLong() * it.height }
+    }
+
     private fun toggleSecondaryDisplay() {
-        val secondary = windowsDisplays.firstOrNull { !it.isPrimary }
+        val secondary = pickSecondaryDisplay()
         if (secondary == null) {
             Toast.makeText(
                 this,

@@ -398,7 +398,14 @@ data class DisplayEntry(
     val top: Int,
     val width: Int,
     val height: Int,
-    val isPrimary: Boolean
+    val isPrimary: Boolean,
+    /**
+     * 是不是**虚拟显示器**（协议 flags 的 bit1，2026-12-25 新增）。
+     *
+     * 用来认出"我们的副屏"：Windows 那边有多块屏时，光靠"第一个非主显示器"
+     * 会挑到另一块物理屏 → 平板收到的流分辨率就错了。
+     */
+    val isVirtual: Boolean = false
 ) {
     /**
      * 简短描述（**语言无关，仅用于日志/调试**），例如 `primary · 1920×1080`。
@@ -437,7 +444,14 @@ fun parseDisplayList(payload: ByteArray): List<DisplayEntry> {
         val nameLen = r.u16()
         if (r.remaining < nameLen) return result
         val name = r.utf8(nameLen)
-        result.add(DisplayEntry(index, name, left, top, width, height, (flags and 1) != 0))
+        result.add(
+            DisplayEntry(
+                index, name, left, top, width, height,
+                (flags and 1) != 0,
+                // bit1 = isVirtual（2026-12-25 新增，老 Windows 端发 0 → 兼容）
+                (flags and 2) != 0
+            )
+        )
     }
     return result
 }

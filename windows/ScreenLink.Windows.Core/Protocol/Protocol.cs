@@ -820,7 +820,9 @@ public static class ProtocolCodec
             BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(p), d.Top); p += 4;
             BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)d.Width); p += 4;
             BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(p), (uint)d.Height); p += 4;
-            payload[p++] = (byte)(d.IsPrimary ? 1 : 0);
+            byte entryFlags = (byte)(d.IsPrimary ? 1 : 0);
+            if (d.IsVirtual) entryFlags |= 2;      // bit1 = isVirtual
+            payload[p++] = entryFlags;
             BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(p), (ushort)name.Length); p += 2;
             name.CopyTo(payload.AsSpan(p));
             p += name.Length;
@@ -847,7 +849,9 @@ public static class ProtocolCodec
             int top = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(p)); p += 4;
             int width = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(p)); p += 4;
             int height = (int)BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(p)); p += 4;
-            bool isPrimary = (payload[p] & 1) != 0; p += 1;
+            byte entryFlags = payload[p]; p += 1;
+            bool isPrimary = (entryFlags & 1) != 0;
+            bool isVirtual = (entryFlags & 2) != 0;
             int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(p)); p += 2;
 
             if (p + nameLen > payload.Length) break;
@@ -863,6 +867,7 @@ public static class ProtocolCodec
                 Width = width,
                 Height = height,
                 IsPrimary = isPrimary,
+                IsVirtual = isVirtual,
             });
         }
 
@@ -1224,6 +1229,18 @@ public sealed record DisplayEntry
 
     /// <summary>是否是主显示器（Windows 的"主屏"，任务栏在它上面）。</summary>
     public bool IsPrimary { get; init; }
+
+    /// <summary>
+    /// 是不是**虚拟显示器**（IddCx 内核 Indirect Display Driver）。
+    /// </summary>
+    /// <remarks>
+    /// 协议里是 flags 的 bit1（2026-12-25 新增）。
+    /// 平板端靠它认出"我们的副屏"—— 否则它只能挑"第一个非主显示器"，
+    /// 在多屏机器上会挑到另一块物理屏（2026-12-25 实测：挑到了 1920×1080 的独显屏，
+    /// 平板收到的流变成 1920×1072，又虚、又和电脑主屏分辨率不一致）。
+    /// 老版本 Windows 端发的 flags=0/1 → 老平板忽略未知位 → 兼容。
+    /// </remarks>
+    public bool IsVirtual { get; init; }
 }
 
 /// <summary>

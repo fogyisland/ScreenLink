@@ -1148,6 +1148,42 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>上次编码耗时（毫秒）。</summary>
     public double LastEncodeMs { get; private set; }
 
+    // ★ 静止画面优化（2026-12-25）：桌面静止时相邻帧**完全一样**
+    //   （实测抽样 29/29 相同），但代理每秒还在重复编码 20 帧一模一样的画面
+    //   —— 编码那一段是 ~1.2 个核的纯浪费。
+    //   做法：编码前逐字节比较，画面没变就**直接重发上一帧的编码结果**。
+    private byte[]? _lastEncodedInput;      // 上次编码用的 NV12（副本，用于"画面有没有变"的比对）
+    private int _lastEncodedInputLen;
+    private int _frameUnchangedCount;       // 连续多少次"画面没变"
+    private int _frameEncodeCount;          // 真编码了几帧
+
+    /// <summary>"画面没变"的帧数 —— 代理状态日志里会显示。</summary>
+    public int FrameUnchangedCount => _frameUnchangedCount;
+
+    // ★ 静止时**降低采集频率**（2026-12-25）。
+    //   静止帧跳过编码之后，剩下的最大开销是"BitBlt 读一个没变化的屏幕"
+    //   （实测 44~51 ms/帧，20 fps ≈ 1.2 个核）。
+    //   屏幕没变化时改成 5 fps 读屏，其余轮次直接重发缓存帧 ——
+    //   平板那边帧率照旧（还是每轮都收东西）、画面不变。
+    private const int StaticFrameIntervalMs = 200;     // 静止时整个循环的间隔（5 fps）
+    private const int StaticEnterDelayMs = 1000;       // 连续多久没变化算"静止"
+    private bool _screenStatic;
+    private DateTime _lastScreenChangeAt = DateTime.UtcNow;
+    private DateTime _nextStaticCaptureAt = DateTime.MinValue;
+    private DateTime _staticSince = DateTime.MinValue;
+    private int _lastFrameWidth, _lastFrameHeight;
+    private bool _staticModeLogged;
+
+    /// <summary>现在是不是"静止模式"（降频读屏）。</summary>
+    public bool ScreenStatic => _screenStatic;
+
+    /// <summary>真正编码的帧数。</summary>
+    public int FrameEncodeCount => _frameEncodeCount;
+
+    /// <summary>静止模式下实际跑的帧率（0 = 没在静止模式）。</summary>
+    public int StaticFps => _screenStatic ? 1000 / StaticFrameIntervalMs : 0;
+
+
     /// <summary>上次发送耗时（毫秒）。</summary>
     public double LastSendMs { get; private set; }
 
@@ -2142,6 +2178,71 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     }
 
     /// <summary>推流循环：采集 → 编码 → 发送。</summary>
+    /// <summary>
+    /// 画面和上次编码的那一帧**逐字节完全一样**时，直接重发上次的编码结果。
+    ///
+    /// <para>为什么值得：虚拟屏相邻帧实测 100% 相同（桌面静止时），
+    /// 而编码一段要 ~1.2 个核。跳过它 = 白捡 40% 的代理 CPU。</para>
+    ///
+    /// <para>为什么安全：
+    /// * 比较是**逐字节**的，不会漏掉任何变化（光标、时钟、任何像素变化都会被发现）；
+    /// * 重发的是同一个 P 帧 —— 解码器解出来就是同一画面；
+    /// * 编码器的参考帧和��板显示的画面始终一致（跳过的帧内容本来就一样）。</para>
+    /// </summary>
+    private bool IsFrameUnchanged(byte[] nv12, int w, int h)
+    {
+        if (_lastEncodedInput is null) return false;
+
+        int len = w * h * 3 / 2;
+        if (len <= 0 || _lastEncodedInputLen != len) return false;
+        if (_lastEncodedInput.Length < len || nv12.Length < len) return false;
+
+        // 7.7 MB 的 memcmp ≈ 0.8 ms —— 相比编码（~6 ms 墙钟 / 几十 ms CPU）可以忽略
+        return _lastEncodedInput.AsSpan(0, len).SequenceEqual(nv12.AsSpan(0, len));
+    }
+
+    /// <summary>记住"刚编码的这一帧"，供下一帧比较；同时缓存可重发的 P 帧。</summary>
+    private void RememberEncodedFrame(byte[] nv12, int w, int h, byte[] au)
+    {
+        _frameEncodeCount++;
+
+        int len = w * h * 3 / 2;
+        if (len <= 0) return;
+        if (_lastEncodedInput is null || _lastEncodedInput.Length < len)
+            _lastEncodedInput = new byte[len];
+        Buffer.BlockCopy(nv12, 0, _lastEncodedInput, 0, len);
+        _lastEncodedInputLen = len;
+
+        // ⚠️ **不再缓存"可重发帧"**（2026-12-25 修）
+        //   重发 P 帧是**码流语义错误**：P 帧的残差相对"编码器的参考帧"算，
+        //   解码器拿它当参考反复解 → 残差被反复叠加 → 画面漂移出彩色噪点。
+        //   现在静止时改成"整个循环降速"，每次都真编码 → 码流链始终一致。
+    }
+
+    /// <summary>编码器重建 / 分辨率变了 → 缓存作废（尺寸对不上、参考帧也变了）。</summary>
+    private void InvalidateFrameCache()
+    {
+        _lastEncodedInput = null;
+        _lastEncodedInputLen = 0;
+    }
+
+    /// <summary>Annex-B 里有没有 IDR（NAL 类型 5）→ 有就是关键帧。</summary>
+    private static bool IsIdrFrame(byte[] data)
+    {
+        for (int i = 0; i + 3 < data.Length; i++)
+        {
+            if (data[i] != 0 || data[i + 1] != 0) continue;
+            int p = i + 2;
+            if (data[p] == 0) p++;                 // 00 00 00 01
+            if (p + 1 >= data.Length) break;
+            if (data[p] != 1) continue;            // 起始码
+            int type = data[p + 1] & 0x1F;
+            if (type == 5) return true;           // IDR
+            i = p;
+        }
+        return false;
+    }
+
     private async Task StreamLoopAsync(CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -2192,7 +2293,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             }
 
             // 按目标帧率精确节流（相位锁定：不因单帧轻微超时而永久漂移）
-            long intervalTicks = (long)(FrameIntervalMs * Stopwatch.Frequency / 1000.0);
+            // ★ 静止模式下**整个循环降速**（采集+编码+发送一起）——
+            //   这样每次都真编码、码流链始终一致（画面精确），
+            //   同时把最贵的两件事（BitBlt 55 ms + 软件编码 ~70 ms）都省下来。
+            double effectiveIntervalMs = _screenStatic ? StaticFrameIntervalMs : FrameIntervalMs;
+            long intervalTicks = (long)(effectiveIntervalMs * Stopwatch.Frequency / 1000.0);
             long elapsed = sw.ElapsedTicks;
             if (elapsed < nextFrameTicks)
             {
@@ -2224,6 +2329,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             byte[]? nv12 = null;
             int w = 0, h = 0;
             var capSw = Stopwatch.StartNew();
+
             try
             {
                 var (limW, limH) = EffectiveLimits(SourceWidth, SourceHeight);
@@ -2303,8 +2409,10 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 }
                 else
                 {
+                    // 静止时采集也降到 5 fps（采集引擎自己的限速）
+                    int captureFps = _screenStatic ? 1000 / StaticFrameIntervalMs : Fps;
                     nv12 = _capture.CaptureRegion(Target.X, Target.Y, Target.Width, Target.Height, out w, out h, limW, limH,
-                                                 Sharpen, Fps);
+                                                 Sharpen, captureFps);
 
                     // 远程桌面会话里屏幕 DC 是空的（BitBlt 出来全黑）。
                     // 检测到就自动退回到"抓前台窗口"（PrintWindow 能拿到画面）。
@@ -2529,6 +2637,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             {
                 _encoder.Dispose();
                 _encoder = null;
+                InvalidateFrameCache();
                 Log?.Invoke($"采集源已切换: {Target.Title}");
             }
 
@@ -2539,6 +2648,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 _encoderRebuildRequested = false;
                 _encoder.Dispose();
                 _encoder = null;
+                InvalidateFrameCache();
                 Log?.Invoke("编码器参数已更新，重建编码器");
             }
 
@@ -2550,6 +2660,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     _encoder = H264Encoder.Create(w, h, Fps, Bitrate, EncoderPreference, BuildTuning());
 
                     VideoSize = (w, h);
+                    InvalidateFrameCache();
                     Log?.Invoke($"编码器就绪: {_encoder.EncoderName} {w}x{h}@{Fps}" +
                                 (_encoder.SupportsCodecApi
                                     ? $"（支持 ICodecAPI，可调码率/QP/GOP）"
@@ -2574,6 +2685,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 {
                     _encoder.Resize(w, h);
                     VideoSize = (w, h);
+                    InvalidateFrameCache();
                     Log?.Invoke($"分辨率变化: {w}x{h}");
 
                     await SendStreamParamsAsync(w, h, ct);
@@ -2607,6 +2719,26 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 continue;
             }
 
+            // ⚠️ **每一帧都真编码** —— 码流链必须始终一致
+            //   （重发缓存 P 帧会让残差反复叠加 → 画面漂移出彩色噪点，2026-12-25 实测踩过）。
+            //   省 CPU 靠的是"静止时整个循环降速"，不是"跳过编码"。
+            bool unchanged = IsFrameUnchanged(nv12, w, h);
+            if (unchanged)
+            {
+                _frameUnchangedCount++;
+            }
+            else
+            {
+                _frameUnchangedCount = 0;
+                _lastScreenChangeAt = DateTime.UtcNow;
+                if (_screenStatic)
+                {
+                    _screenStatic = false;
+                    _staticModeLogged = false;
+                    Log?.Invoke("画面有变化 → 恢复全速");
+                }
+            }
+
             try
             {
                 au = _encoder.Encode(nv12);
@@ -2618,6 +2750,23 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 _encoder = null;
                 await Task.Delay(200, ct);
                 continue;
+            }
+            if (au is not null && au.Length > 0)
+            {
+                RememberEncodedFrame(nv12, w, h, au);
+            }
+
+            // 连续 1 秒画面没变 → 进入静止模式（整个循环降到 5 fps）
+            if (!_screenStatic &&
+                (DateTime.UtcNow - _lastScreenChangeAt).TotalMilliseconds >= StaticEnterDelayMs)
+            {
+                _screenStatic = true;
+                _staticSince = DateTime.UtcNow;
+                if (!_staticModeLogged)
+                {
+                    _staticModeLogged = true;
+                    Log?.Invoke($"画面静止 → 整个循环降到 1/{StaticFrameIntervalMs / 1000.0:F1} 秒一次（省 CPU）");
+                }
             }
             LastEncodeMs = encSw.Elapsed.TotalMilliseconds;
 
@@ -3356,6 +3505,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     Width = d.Width,
                     Height = d.Height,
                     IsPrimary = d.IsPrimary,
+                    // bit1：告诉平板"这块是虚拟屏"（否则它会挑错副屏）
+                    IsVirtual = DisplayTopologyManager.IsVirtualDisplayDevice(d),
                 })
                 .ToList();
 
@@ -4189,6 +4340,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     private void OnInput(InputEvent ev)
     {
+        // ★ 平板一有输入 → **立刻退出静止模式**（恢复全速采集/编码）。
+        //   静止模式把循环降到 5 fps（省 CPU），但用户正在平板上操作时
+        //   必须立刻跟手 —— 靠这条输入钩子做到"零延迟恢复"。
+        if (_screenStatic)
+        {
+            _screenStatic = false;
+            _staticModeLogged = false;
+            _lastScreenChangeAt = DateTime.UtcNow;
+        }
+
         if (!TouchReturn) return;
 
         // 平板端发送的是"视频内容区域"内的归一化坐标（0..1）。

@@ -736,7 +736,10 @@ internal static partial class Program
                             + $" | 采集 {runner.LastCaptureMs:F1} ms, 编码 {runner.LastEncodeMs:F1} ms, 发送 {runner.LastSendMs:F1} ms"
                             + $" | 链路往返(RTT) {runner.LinkRttMs:F1} ms"
                             + $" | 已发 {runner.FramesSent} 帧"
-                            + $" | 实测码率 {mbps:F1} Mbps (设定 {runner.Bitrate / 1_000_000:F1} Mbps, 均帧 {avgFrameKB:F0} KB)");
+                            + $" | 实测码率 {mbps:F1} Mbps (设定 {runner.Bitrate / 1_000_000:F1} Mbps, 均帧 {avgFrameKB:F0} KB)"
+                            + $"| 画面未变 {runner.FrameUnchangedCount} / 实编码 {runner.FrameEncodeCount}"
+                            + (runner.ScreenStatic ? " | 静止降速中" : "")
+                            + (runner.StaticFps > 0 ? $" | 静止时 {runner.StaticFps} fps" : ""));
 
                         if (!string.IsNullOrEmpty(runner.LastCaptureTimings))
                         {
