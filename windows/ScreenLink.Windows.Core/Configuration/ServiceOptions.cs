@@ -806,6 +806,41 @@ public static class OptionsStore
     public static string LastSaveWarning { get; private set; } = "";
 
     /// <summary>
+    /// **只读**地把配置读成 JSON 文本。
+    ///
+    /// <para>给"只想瞄一眼配置"的场合用（比如找日志目录在哪）。
+    /// ⚠️ 不能用 <see cref="Load"/>：它**有副作用**（缺配对凭据时会写回配置），
+    ///    一个"取个路径"的调用不该改用户的配置。</para>
+    ///
+    /// <para>配置加密时：只有本进程**有密钥**才读得到；
+    /// 没密钥就返回 false（调用方退回默认路径）。</para>
+    /// </summary>
+    public static bool TryReadConfigJson(out string json)
+    {
+        json = "";
+        try
+        {
+            if (!File.Exists(ConfigPath)) return false;
+
+            if (ConfigCrypto.IsEncryptedFile(ConfigPath))
+            {
+                byte[]? key = _sessionKey ?? ServiceKeyStore.TryLoadKey();
+                if (key is null || key.Length == 0) return false;
+                json = Encoding.UTF8.GetString(ConfigCrypto.DecryptFromFile(ConfigPath, key));
+                return true;
+            }
+
+            json = ReadAllTextShared(ConfigPath);
+            return true;
+        }
+        catch
+        {
+            json = "";
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 读文本文件，**允许别的进程同时改名**（见 <see cref="AtomicFile"/> 的说明）。
     ///
     /// ⚠️ 不能用 <c>File.ReadAllText</c>：它的共享模式不含 Delete，

@@ -28,10 +28,12 @@ public static class LogPaths
         {
             try
             {
-                string cfg = OptionsStore.ConfigPath;
-                if (File.Exists(cfg))
+                // ⚠️ 配置可能是**加密**的（设置锁启用后）——
+                //    直接 JsonDocument.Parse 会炸。用 OptionsStore 的只读接口，
+                //    它认得加密格式；没密钥就返回 false → 退回默认目录。
+                if (OptionsStore.TryReadConfigJson(out string text))
                 {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(cfg));
+                    using var doc = JsonDocument.Parse(text);
                     if (doc.RootElement.TryGetProperty("LogDirectory", out var v) &&
                         v.ValueKind == JsonValueKind.String)
                     {

@@ -3289,12 +3289,11 @@ public partial class MainWindow : Window
         int curW = 2560, curH = 1440;
         try
         {
-            string cfg = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "ScreenLink", "screenlink.json");
-            if (File.Exists(cfg))
+            // ⚠️ 配置可能是**加密**的（设置锁启用后）——
+            //    直接当 JSON 解析会炸。用 OptionsStore 的只读接口（它认得加密格式）。
+            if (ScreenLink.Windows.Core.Configuration.OptionsStore.TryReadConfigJson(out string text))
             {
-                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfg));
+                using var doc = System.Text.Json.JsonDocument.Parse(text);
                 if (doc.RootElement.TryGetProperty("MaxWidth", out var w) && w.TryGetInt32(out int mw)) curW = mw;
                 if (doc.RootElement.TryGetProperty("MaxHeight", out var h) && h.TryGetInt32(out int mh)) curH = mh;
             }

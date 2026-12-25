@@ -564,6 +564,46 @@ Get-Content "$env:ProgramData\ScreenLink\screenlink.json" -TotalCount 1
 * 双击图标走的就是 `ShowFromTray`（单实例：第二个进程通知第一个显示窗口），
   所以**双击照样要密码** ✓。
 
+#### ⚠️⚠️ 加密的配置**不能**挂成 `Microsoft.Extensions.Hosting` 的宿主配置
+
+```csharp
+// ❌❌❌ 千万别这么写（我们踩过）
+builder.Configuration.AddJsonFile(
+    Path.Combine(OptionsStore.ConfigDirectory, ServiceOptions.FileName),
+    optional: true, reloadOnChange: true);
+```
+
+设置锁启用后 `screenlink.json` 是**加密**的（文件头 `"SCFG1\0"`），
+而 `Microsoft.Extensions.Configuration` 的 JSON provider **只会当普通 JSON 解析**
+→ 宿主构建时抛
+
+```
+System.IO.InvalidDataException: Failed to load configuration from file
+'C:\ProgramData\ScreenLink\screenlink.json'.
+ ---> JsonReaderException: 'S' is an invalid start of a value.   ← 那个 S 就是 SCFG1 的 S
+```
+
+→ **服务进程起不来**。
+
+**症状极具迷惑性**（这是最坑的地方）：
+
+| 场景 | 看到的现象 | 真正的根因 |
+|---|---|---|
+| MSI 安装 | `ServiceInstall` **成功**，但 **StartServices 等 60 秒超时** → **Error 1920**（"无法安装服务"）→ 整个安装回滚 → **装完等于没装** | 服务进程启动就崩了 |
+| 平时运行 | 服务崩溃循环 | 同上 |
+
+⇒ 看到 1920 **先去看服务有没有崩**（事件日志 → 应用程序 → ".NET Runtime" 事件 1026，
+那里有完整堆栈），别盯着"服务名冲突"查 —— 我为这个查了好几轮。
+
+**修法**：不挂。配置的读取**统一走 `OptionsStore`**（它认识加密格式、也管
+"本进程没有密钥"这种情况）。服务里没有任何人读 `IConfiguration`，不挂就是对的。
+
+⚠️ 同类问题还有两处（已一起修）：直接 `JsonDocument.Parse(File.ReadAllText(config))`
+读配置的地方 —— `LogPaths.Directory`（找日志目录）和界面里的分辨率下拉框。
+现在统一走 `OptionsStore.TryReadConfigJson(out string json)`：
+**只读**、认加密格式、没密钥就返回 false（调用方退回默认值）。
+⚠️ 不能用 `OptionsStore.Load()` 干这事 —— 它**有副作用**（缺配对凭据时会写回配置）。
+
 #### 自测
 
 ```powershell
