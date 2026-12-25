@@ -2261,6 +2261,77 @@ cd windows\MfTest\bin\Release\net8.0-windows\win-x64
 ⚠️ `cfgtool` 的密码从 **stdin** 读（不进命令行 —— 命令行里别的进程能看见），
 改完会把配置密钥重新交接给服务（否则服务读不懂加密后的配置）。
 
+### 4.9 连接审计日志（来源 IP / 连接时间 / 连接时长 + 配对操作）
+
+`%ProgramData%\ScreenLink\logs\audit-YYYYMMDD.log`（按天分文件），一行一条：
+
+```
+2026-12-25 20:26:58  配对成功      传输=-       来源IP=127.0.0.1  设备=Xiaomi Pad 6S Pro 12.4
+2026-12-25 20:26:58  连接建立      传输=usb     来源IP=127.0.0.1  设备=Xiaomi Pad 6S Pro 12.4  认证=通过
+2026-12-25 20:31:12  连接结束      传输=usb     来源IP=127.0.0.1  设备=Xiaomi Pad 6S Pro 12.4  时长=4分14秒
+```
+
+- 写入点：`LinkSessionRunner`（WiFi 平板连入 / USB 隧道两条路）+ 配对成功/失败两处。
+- ⚠️ **配对码本身不记**（只记成功/失败）—— 审计日志在配置目录里（普通用户可读），
+  记配对码等于把凭据写在半公开的地方。
+- 界面：托盘右键「审计日志…」（独立窗口，只读）+ 命令行 `ScreenLink.exe --audit-log`。
+- 写日志**绝不能影响主流程**：异常全吞（`ConnectionAudit.Write` 里 try/catch）。
+
+### 4.10 DXGI 在"有虚拟屏的机器"上原生崩溃 → 有虚拟屏就整块不用 DXGI
+
+**症状**：Agent 进程每 ~7 秒崩一次（`0xC0000005` = 原生 AV，.NET Core 抓不住），
+服务重启 5 次就放弃 → **平板黑屏**。
+
+**为什么之前的"跳过挂虚拟屏的那个适配器"不够**（2026-12-25 实测）：
+崩在**别的适配器**上（这台机器 AMD + NVIDIA 两块，虚拟屏挂其中一块）。
+而且**坐标判定也不可靠**：采集目标是**相对该显示器**的 (0,0)，
+而显示器在虚拟桌面上的位置是 (2880,0) —— 用绝对矩形判"包含"永远不命中。
+
+**修法**：**本机只要挂着虚拟显示器（IddCx）就整块不用 DXGI**（`DxgiCapture.TryCreate` 里
+先查 `ScreenCapture.ListDisplays()`，有虚拟屏就 `return null` → 上层退回 GDI BitBlt）。
+
+代价：有虚拟屏的机器上**物理屏也跟着走 GDI**（实测 ~17 ms/帧，1080p ≈ 58 fps，够用）。
+而 GDI 在虚拟屏上**反而更快**（60 fps vs DXGI 40~42 fps，第九节）⇒ 这不是退而求其次，是更优解。
+
+> 另有应急开关 `SCREENLINK_NO_DXGI=1`（环境变量）→ 完全禁用 DXGI。
+
+### 4.11 服务「模式总控」：session0 模式以前是**进死胡同**
+
+`Source=session0`（**默认值**）时服务走的是 session0 采集路径，而那条路径**直接 `return`** ——
+主循环（重读配置 / 起 Agent / 取密钥）**永远不跑**。后果：
+
+- 用户在界面里把采集源改成"副屏"**不生效**，Agent 也起不来（只能重启服务）；
+- 更糟的是**死锁**：配置读不出来 → 退回默认值 `session0` → 进这条路 →
+  这条路又永远不取密钥 → 永远读不出配置（§4.6 那个坑）。
+
+**修法**：两种模式进同一个「模式总控」循环，任一模式发现配置变了就退出、由总控重选：
+
+```csharp
+while (!stoppingToken.IsCancellationRequested)
+{
+    RefreshServiceConfigKey();
+    bool wantSession0 = _options.Enabled && _options.Source == "session0";
+    if (wantSession0) { await RunSession0ModeAsync(ct); continue; }   // 内部盯着配置，变了就 return
+    await RunAgentModeAsync(ct);                                     // 同上
+}
+```
+
+实测：改 `Source=display` → 服务**几秒内自己切过去并把 Agent 拉起来** ✓（以前必须重启服务）。
+
+### 4.12 平板端：输入配对码后按回车会点到「取消」
+
+`AlertDialog` 的初始焦点常常落在**按钮**上，输入法的「回车」（`IME_ACTION_DONE`）
+就走成了**取消** —— 用户输完码一按回车，配对框直接关掉。
+
+**修法**（配对码对话框 + 自动登录对话框都改了）：
+1. 输入框 `isFocusableInTouchMode = true` + `requestFocus()`（先拿到焦点）；
+2. `imeOptions = IME_ACTION_DONE` + `setOnEditorActionListener` → **显式转成「点确定」**；
+3. 两个按钮 `isFocusable = false`（回车/方向键不该落到「取消」上）；
+4. 对话框显示时 `SOFT_INPUT_STATE_ALWAYS_VISIBLE`。
+
+⚠️ 注意：`AlertDialog` 的 positive 按钮如果被**自己接管**（输错不关窗），
+默认的「回车 = dismiss」就等于"输了码什么都没发生" —— 必须显式接管。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。

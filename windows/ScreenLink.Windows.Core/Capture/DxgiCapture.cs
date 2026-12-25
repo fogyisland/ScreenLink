@@ -89,6 +89,19 @@ public sealed class DxgiCapture : IDisposable
     /// </summary>
     public static DxgiCapture? TryCreate(int targetX, int targetY, int targetWidth, int targetHeight)
     {
+        // ⚠️ 应急开关：SCREENLINK_NO_DXGI=1 → **完全不用 DXGI**（上层退回 GDI BitBlt）。
+        //
+        // 为什么需要：机器上**挂了 IddCx 虚拟显示器**时，某些适配器一被 DXGI 访问
+        // 就**原生崩溃**（Vortice 的 AccessViolationException，.NET Core 抓不住 →
+        // 代理进程直接死，退出码 0xC0000005；服务重启 5 次就放弃 → 平板黑屏）。
+        // 绕开"含虚拟显示器的适配器"仍不够 —— 崩在别的适配器上也有可能。
+        // 而 GDI 在虚拟屏上实测**反而更快**（60 fps vs DXGI 40~42 fps）。
+        if (Environment.GetEnvironmentVariable("SCREENLINK_NO_DXGI") == "1")
+        {
+            Trace?.Invoke("DXGI: 被 SCREENLINK_NO_DXGI=1 禁用（改走 GDI）");
+            return null;
+        }
+
         ID3D11Device? device = null;
         ID3D11DeviceContext? context = null;
         IDXGIOutputDuplication? dup = null;
@@ -124,6 +137,27 @@ public sealed class DxgiCapture : IDisposable
             //    见 AGENTS.md 第九节）。
             List<DisplayInfo> knownDisplays = SafeListDisplays();
             HashSet<uint> adaptersWithVirtualOutput = FindAdaptersWithVirtualOutput(factory, knownDisplays);
+
+            // ⚠️⚠️ 本机**挂了虚拟显示器（IddCx）**时 → **整块不用 DXGI**（直接退回 GDI）。
+            //
+            // 为什么不能只"跳过挂虚拟屏的那个适配器"：
+            //    实测（2026-12-25）那样**照样原生崩溃**（0xC0000005）——
+            //    崩在**别的适配器**上（这台机器有 AMD + NVIDIA 两块，虚拟屏挂其中一块）。
+            //    .NET Core 抓不住原生 AV → 代理进程直接死 → 服务重启 5 次就放弃 → 平板黑屏。
+            //
+            //    而 GDI BitBlt 在虚拟屏上实测**反而更快**（60 fps vs DXGI 40~42 fps，
+            //    见 AGENTS.md 第九节）—— 所以这里不是"退而求其次"，是更优解。
+            //
+            //    代价：有虚拟屏的机器上，**物理屏**也跟着走 GDI（实测 ~17 ms/帧，
+            //    1080p 约 58 fps，够用）。宁可慢一点也不崩。
+            foreach (DisplayInfo d in knownDisplays)
+            {
+                if (d.IsAttached && DisplayTopologyManager.IsVirtualDisplayDevice(d))
+                {
+                    Trace?.Invoke("DXGI: 本机有虚拟显示器 → 整块不走 DXGI（原生崩溃风险；GDI 反而更快）");
+                    return null;
+                }
+            }
 
             for (uint ai = 0; factory.EnumAdapters1(ai, out IDXGIAdapter1 adapter).Success; ai++)
             {

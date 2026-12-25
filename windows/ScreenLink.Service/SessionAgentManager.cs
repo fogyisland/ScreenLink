@@ -1129,6 +1129,7 @@ public sealed class SessionAgentManager : IDisposable
         Add("ProgramFiles", Environment.GetEnvironmentVariable("ProgramFiles") ?? @"C:\Program Files");
         Add("ProgramData", Environment.GetEnvironmentVariable("ProgramData") ?? @"C:\ProgramData");
         Add("PUBLIC", Environment.GetEnvironmentVariable("PUBLIC") ?? @"C:\Users\Public");
+
         Add("USERPROFILE", Environment.GetEnvironmentVariable("SystemDrive") is string drive
             ? Path.Combine(drive + @"\", "Windows", "System32", "config", "systemprofile")
             : @"C:\Windows\System32\config\systemprofile");
