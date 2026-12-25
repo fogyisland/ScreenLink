@@ -124,6 +124,36 @@ namespace ScreenLink.Windows.Core.Configuration
         }
 
         /// <summary>
+        /// 确保 <c>svc\</c> 目录存在、且**拥有者能写**。
+        ///
+        /// <para>⚠️ 谁来调用很重要：
+        ///    目录的**所有者是 SYSTEM**（谁创建的谁是所有者），
+        ///    所以**拥有者（界面）自己改不了它的 DACL** ——
+        ///    改 ACL 需要 WRITE_DAC 权限，那是**所有者或管理员**才有的。
+        ///    ⇒ 「把权限摆对」这件事只能由**服务（SYSTEM）**做，
+        ///    界面只能在服务没跑起来时干瞪眼。</para>
+        ///
+        /// <para>为什么拥有者需要**写**权限：界面要能把配置密钥
+        /// **直接写进**这个目录（见 <see cref="PublishKey"/>），
+        /// 否则密钥只能写到别处、再让服务去"捡"（交接机制 → 一堆坑）。</para>
+        /// </summary>
+        public static bool EnsureKeyDirectory()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(KeyPath)!;
+                Directory.CreateDirectory(dir);
+                RestrictToSystemAndOwner(dir);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 准备 svc 目录失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// **把配置密钥直接写进 <see cref="KeyPath"/>**（界面写，服务/代理读）。
         ///
         /// <para>⚠️ 为什么密钥不能"写进程序本体"（安装目录 / HKLM / 内嵌资源）：
@@ -148,9 +178,7 @@ namespace ScreenLink.Windows.Core.Configuration
         {
             try
             {
-                string dir = Path.GetDirectoryName(KeyPath)!;
-                Directory.CreateDirectory(dir);
-                RestrictToSystemAndOwner(dir);
+                EnsureKeyDirectory();
 
                 byte[] blob = Dpapi.Protect(configKey, currentUser: false);
                 string tmp = KeyPath + ".tmp";
@@ -161,7 +189,11 @@ namespace ScreenLink.Windows.Core.Configuration
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 写配置密钥失败: {ex.Message}");
-                return false;
+
+                // ⚠️ 写不进去（多半是 svc 目录的权限还没摆对 —— 那是服务该干的活）
+                //    → 退回"交接文件"：服务会捡走（session0 模式也会捡）。
+                try { return PublishHandOff(configKey); }
+                catch { return false; }
             }
         }
 
@@ -180,7 +212,27 @@ namespace ScreenLink.Windows.Core.Configuration
         }
 
         /// <summary>
-        /// 服务侧：捡起交接文件（**已废弃** —— 现在界面直接写 <see cref="KeyPath"/>）。
+        /// 写交接文件（用户自己的 AppData）—— 只在界面写不进 <c>svc\</c> 目录时用作**兜底**。
+        /// </summary>
+        public static bool PublishHandOff(byte[] configKey)
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(HandOffPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                byte[] blob = Dpapi.Protect(configKey, currentUser: false);
+                File.WriteAllBytes(HandOffPath, blob);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 写交接文件失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 服务侧：捡起交接文件（**兜底**用 —— 正常路径是界面直接写 <see cref="KeyPath"/>）。
         /// </summary>
         [Obsolete("界面现在直接把密钥写进 svc\\key.dat，不再需要交接文件")]
         public static byte[]? ConsumeHandOff()

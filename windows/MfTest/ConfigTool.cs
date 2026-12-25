@@ -26,6 +26,7 @@ public static class ConfigTool
 
         bool show = args.Contains("--show");
         bool diag = args.Contains("--diag");
+        bool publish = args.Contains("--publish");
         var sets = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
@@ -110,6 +111,14 @@ public static class ConfigTool
                     Console.WriteLine($"  用 {name} 钥匙解密配置: ❌ {ex.GetType().Name}");
                 }
             }
+        }
+
+        if (publish)
+        {
+            bool ok = UiLock.PublishKeyToService();
+            Console.WriteLine(ok
+                ? "已把配置密钥写进 svc\\key.dat（服务/代理会自动读取）"
+                : "写入 svc\\key.dat 失败");
         }
 
         var cfg = OptionsStore.Load();

@@ -591,10 +591,21 @@ class H264Decoder(
                 }
                 if (android.os.Build.VERSION.SDK_INT >= 24) {
                     // 与 Windows 端 SPS VUI 保持一致（SpsVuiPatcher 写的是
-                    // full_range=1 / BT.709 primaries / transfer=5 / matrix=1）。
-                    // 多数芯片的 Surface 输出路径以码流 VUI 为准，这里是双保险。
+                    // full_range=1 / primaries=1 / transfer=5 / **matrix=6（BT.601）**）。
+                    //
+                    // ⚠️⚠️ 为什么是 BT.601 而不是 BT.709（2026-12-25 实测）：
+                    //    解码端**根本不按码流 VUI 里的 matrix 解** —— 实测：
+                    //    · 我们的数据按 BT.709 解 = 精确还原（ffmpeg 强制 bt709 → 254,0,0 ✓）
+                    //    · 我们的数据按 BT.601 解 = 偏色（ffmpeg 默认 → 232,0,2；
+                    //      平板实测 233,51,35）—— 红变暗、绿变黄，正是"发灰"的观感
+                    //    · 平板的灰阶完全正确 → 它认得了 full_range，**只是没认 matrix**
+                    //    ⇒ 送 BT.601 数据，认不认 VUI 的解码器都能解对。
+                    //    这里也必须写 BT.601：认**容器声明**的解码器（比认 VUI 的多）
+                    //    要和数据一致，否则解出来是错的。
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    // ⚠️ Android 里没有 COLOR_STANDARD_BT601，只有 _NTSC / _PAL 两个。
+                    //    我们用的是 BT.601 的 **NTSC 亮度权重**（0.299/0.587/0.114），对应 NTSC 那个。
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 }
             }

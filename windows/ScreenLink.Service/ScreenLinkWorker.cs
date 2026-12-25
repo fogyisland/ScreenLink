@@ -395,6 +395,10 @@ public sealed class ScreenLinkWorker : BackgroundService
             // 否则这几秒里配置读不出来（代理会拿默认值当真实配置用）。
             RefreshServiceConfigKey();
 
+            // 把 svc 目录的权限摆对（只有 SYSTEM 能改 DACL ——
+            // 界面要把密钥直接写进去，就得给拥有者写权限）
+            if (everyFiveSeconds) EnsureConfigKeyDirectory();
+
             // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
             //
             // ⚠️ 顺序很重要：**必须登录成功才清标记**。
@@ -536,6 +540,25 @@ public sealed class ScreenLinkWorker : BackgroundService
     /// ⚠️ 界面设锁/改密码时会把密钥用机器密钥包一份，放到用户自己的 AppData；
     ///    服务（SYSTEM）捡起来存进只有它能读的目录，然后就能照常读写加密配置。
     /// </summary>
+    /// <summary>
+    /// 把「配置密钥目录」的权限摆对。
+    ///
+    /// <para>⚠⚠ <b>只能由服务（SYSTEM）做</b>：目录的所有者是 SYSTEM，
+    /// 拥有者（界面）自己改不了 DACL（需要 WRITE_DAC）。
+    /// 界面要能把密钥**直接写进去**，就得给拥有者写权限。</para>
+    /// </summary>
+    private void EnsureConfigKeyDirectory()
+    {
+        try
+        {
+            ScreenLink.Windows.Core.Configuration.ServiceKeyStore.EnsureKeyDirectory();
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"准备配置密钥目录失败: {ex.Message}");
+        }
+    }
+
     private void RefreshServiceConfigKey()
     {
         try
@@ -767,6 +790,7 @@ public sealed class ScreenLinkWorker : BackgroundService
                 //      交接密钥永远没人捡 → 代理读不懂配置 → 平板上画面都不对。）
                 if ((++s0tick % 5) == 0)
                 {
+                    EnsureConfigKeyDirectory();
                     RefreshServiceConfigKey();
                     ReloadOptions();
                 }

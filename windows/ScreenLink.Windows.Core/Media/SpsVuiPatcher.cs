@@ -145,7 +145,7 @@ namespace ScreenLink.Windows.Core.Media
                 int afterPos = r.Pos;
 
                 // 已经是目标值 → 不动
-                if (fullRange == 1 && colourDesc == 1 && matrix == 1 && primaries == 1 && transfer == 5)
+                if (fullRange == 1 && colourDesc == 1 && matrix == 6 && primaries == 1 && transfer == 5)
                     return null;
 
                 var bits = new List<int>(rbsp.Length * 8 + 32);
@@ -159,15 +159,17 @@ namespace ScreenLink.Windows.Core.Media
                     bits.InsertRange(colourDescPos + 1, new[] {
                         0,0,0,0,0,0,0,1,   // colour_primaries = 1 (BT.709)
                         0,0,0,0,0,1,0,1,   // transfer_characteristics = 5 (BT.709)
-                        0,0,0,0,0,0,0,1,   // matrix_coefficients = 1 (BT.709)
+                        0,0,0,0,0,0,1,6,   // matrix_coefficients = 6 (BT.601)
                     });
                     bits[colourDescPos] = 1;
                 }
                 else
                 {
                     // 已有描述但值不对 → 原位覆盖（位宽不变）
+                    // ⚠️ matrix 必须是 **6（BT.601）** —— 和上面插入分支写的一致，
+                    //    否则"编码器自己写了 colour_description"的那条路上会退回 BT.709。
                     int p = afterPos - 24;
-                    Write8(bits, p, 1); Write8(bits, p + 8, 5); Write8(bits, p + 16, 1);
+                    Write8(bits, p, 1); Write8(bits, p + 8, 5); Write8(bits, p + 16, 6);
                 }
 
                 while (bits.Count % 8 != 0) bits.Add(0);

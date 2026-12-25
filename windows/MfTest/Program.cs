@@ -246,6 +246,12 @@ internal static class Program
             return ConfigTool.Run(args.Skip(1).ToArray());
         }
 
+        // 色彩链路二分测试（纯色由生产编码器编码，外部解码器解回来对照）
+        if (args.Length > 0 && args[0] == "encsolid")
+        {
+            return EncodeSolidTest.Run(args.Skip(1).ToArray());
+        }
+
         if (args.Length > 0 && args[0] == "locktest")
         {
             return ConfigCryptoTest.Run();

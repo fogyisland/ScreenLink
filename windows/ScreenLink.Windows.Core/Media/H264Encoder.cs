@@ -799,9 +799,9 @@ public sealed class H264Encoder : IDisposable
             if (withColor)
             {
                 inType.SetUINT32(MF.MF_MT_VIDEO_NOMINAL_RANGE, MF.MFNominalRange_0_255);
-                inType.SetUINT32(MF.MF_MT_YUV_MATRIX, MF.MFVideoTransferMatrix_BT709);
+                inType.SetUINT32(MF.MF_MT_YUV_MATRIX, MF.MFVideoTransferMatrix_BT601);
                 outType.SetUINT32(MF.MF_MT_VIDEO_NOMINAL_RANGE, MF.MFNominalRange_0_255);
-                outType.SetUINT32(MF.MF_MT_YUV_MATRIX, MF.MFVideoTransferMatrix_BT709);
+                outType.SetUINT32(MF.MF_MT_YUV_MATRIX, MF.MFVideoTransferMatrix_BT601);
             }
 
             IntPtr pIn = Marshal.GetComInterfaceForObject(inType, typeof(IMFMediaType));

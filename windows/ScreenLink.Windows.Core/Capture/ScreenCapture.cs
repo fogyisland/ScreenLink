@@ -1191,8 +1191,8 @@ public sealed class ScreenCapture : IDisposable
                         int avgG = (g00 + g01 + g10 + g11) >> 2;
                         int avgR = (r00 + r01 + r10 + r11) >> 2;
 
-                        uvRow[x]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
-                        uvRow[x + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
+                        uvRow[x]     = ClampByte(((-43 * avgR - 85 * avgG + 128 * avgB) >> 8) + 128);
+                        uvRow[x + 1] = ClampByte(((128 * avgR - 107 * avgG - 21 * avgB) >> 8) + 128);
                     }
                 }
             };
@@ -1301,17 +1301,17 @@ public sealed class ScreenCapture : IDisposable
                     byte* p11 = row1 + (long)x1 * 4;
 
                     // BT.709 全范围（见 BgraToNv12(byte[]...) 的注释）
-                    yRow[x]   = ClampByte(((54 * p00[2] + 183 * p00[1] + 18 * p00[0] + 128) >> 8));
-                    yRow[x1]  = ClampByte(((54 * p01[2] + 183 * p01[1] + 18 * p01[0] + 128) >> 8));
-                    yRow1[x]  = ClampByte(((54 * p10[2] + 183 * p10[1] + 18 * p10[0] + 128) >> 8));
-                    yRow1[x1] = ClampByte(((54 * p11[2] + 183 * p11[1] + 18 * p11[0] + 128) >> 8));
+                    yRow[x]   = ClampByte(((77 * p00[2] + 150 * p00[1] + 29 * p00[0] + 128) >> 8));
+                    yRow[x1]  = ClampByte(((77 * p01[2] + 150 * p01[1] + 29 * p01[0] + 128) >> 8));
+                    yRow1[x]  = ClampByte(((77 * p10[2] + 150 * p10[1] + 29 * p10[0] + 128) >> 8));
+                    yRow1[x1] = ClampByte(((77 * p11[2] + 150 * p11[1] + 29 * p11[0] + 128) >> 8));
 
                     int avgB = (p00[0] + p01[0] + p10[0] + p11[0]) >> 2;
                     int avgG = (p00[1] + p01[1] + p10[1] + p11[1]) >> 2;
                     int avgR = (p00[2] + p01[2] + p10[2] + p11[2]) >> 2;
 
-                    uvRow[x]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
-                    uvRow[x + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
+                    uvRow[x]     = ClampByte(((-43 * avgR - 85 * avgG + 128 * avgB) >> 8) + 128);
+                    uvRow[x + 1] = ClampByte(((128 * avgR - 107 * avgG - 21 * avgB) >> 8) + 128);
                 }
             };
 
@@ -1394,7 +1394,7 @@ public sealed class ScreenCapture : IDisposable
                         byte* p10 = row1 + (long)x * 4;
                         byte* p11 = row1 + (long)x1 * 4;
 
-                        // BT.709 **全范围**（0~255）—— 见方法注释③
+                        // BT.601 **全范围**（0~255）—— 见方法注释③
                         //
                         // 系数（8.8 定点，缩放 256 倍后取整）：
                         //   Y  = ( 54R + 183G +  18B + 128) >> 8   → 0.2109/0.7148/0.0703
@@ -1403,10 +1403,10 @@ public sealed class ScreenCapture : IDisposable
                         //
                         // ⚠️ 这里**不能加 16 / 减 16**：那是 limited range 的做法，
                         //    会白白吃掉 36 级亮度（= 色深变浅 + 渐变出台阶）。
-                        yRow[x]  = ClampByte(((54 * p00[2] + 183 * p00[1] + 18 * p00[0] + 128) >> 8));
-                        yRow[x1] = ClampByte(((54 * p01[2] + 183 * p01[1] + 18 * p01[0] + 128) >> 8));
-                        yRow1[x] = ClampByte(((54 * p10[2] + 183 * p10[1] + 18 * p10[0] + 128) >> 8));
-                        yRow1[x1] = ClampByte(((54 * p11[2] + 183 * p11[1] + 18 * p11[0] + 128) >> 8));
+                        yRow[x]  = ClampByte(((77 * p00[2] + 150 * p00[1] + 29 * p00[0] + 128) >> 8));
+                        yRow[x1] = ClampByte(((77 * p01[2] + 150 * p01[1] + 29 * p01[0] + 128) >> 8));
+                        yRow1[x] = ClampByte(((77 * p10[2] + 150 * p10[1] + 29 * p10[0] + 128) >> 8));
+                        yRow1[x1] = ClampByte(((77 * p11[2] + 150 * p11[1] + 29 * p11[0] + 128) >> 8));
 
                         // 色度：4 个像素平均
                         int avgB = (p00[0] + p01[0] + p10[0] + p11[0]) >> 2;
@@ -1420,8 +1420,8 @@ public sealed class ScreenCapture : IDisposable
                         //    写成 (-29R-99G+128B+128) >> 8 等于把偏移也除了 256
                         //    → Cb 变成 ~1 而不是 ~129 → **整个画面发绿**（踩过）。
                         int ci = (y / 2) * width + (x / 2) * 2;
-                        dst[ySize + ci]     = ClampByte(((-29 * avgR - 99 * avgG + 128 * avgB) >> 8) + 128);
-                        dst[ySize + ci + 1] = ClampByte(((128 * avgR - 116 * avgG - 12 * avgB) >> 8) + 128);
+                        dst[ySize + ci]     = ClampByte(((-43 * avgR - 85 * avgG + 128 * avgB) >> 8) + 128);
+                        dst[ySize + ci + 1] = ClampByte(((128 * avgR - 107 * avgG - 21 * avgB) >> 8) + 128);
                     }
                 }
             }
