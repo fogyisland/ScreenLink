@@ -45,6 +45,9 @@ namespace ScreenLink.Windows.Core.Configuration
         /// <summary>本次进程内是否已解锁。</summary>
         public static bool IsUnlocked { get; private set; }
 
+        /// <summary>本次进程持有的**配置密钥**（用来加密/解密配置文件）。</summary>
+        private static byte[]? _configKey;
+
         /// <summary>当前用户是不是配置的**拥有者**（拥有者才能设置/修改/移除锁）。</summary>
         public static bool IsOwner =>
             !string.IsNullOrEmpty(OwnerSid) &&
@@ -124,6 +127,7 @@ namespace ScreenLink.Windows.Core.Configuration
                 File.WriteAllBytes(LockPath, cipher);
 
                 // ① 用新密钥把当前配置加密落盘（明文配置从此不再留在盘上）
+                _configKey = configKey;
                 OptionsStore.SetSessionKey(configKey);
                 OptionsStore.EncryptCurrentConfigInPlace();
 
@@ -148,6 +152,7 @@ namespace ScreenLink.Windows.Core.Configuration
                 // 配置先解密回明文（用当前的会话密钥）
                 OptionsStore.DecryptCurrentConfigInPlace();
                 OptionsStore.SetSessionKey(null);
+                _configKey = null;
 
                 if (File.Exists(LockPath)) File.Delete(LockPath);
                 // 告诉服务：不用加密了
@@ -195,6 +200,7 @@ namespace ScreenLink.Windows.Core.Configuration
                     Encoding.UTF8.GetBytes(password), keySalt, record.Iterations, HashAlgorithmName.SHA256, KeyBytes);
                 byte[] configKey = UnwrapKey(kek, Convert.FromBase64String(record.WrappedKey));
 
+                _configKey = configKey;
                 OptionsStore.SetSessionKey(configKey);
                 IsUnlocked = true;
                 return true;
@@ -204,6 +210,18 @@ namespace ScreenLink.Windows.Core.Configuration
                 // 解不开（不是拥有者的账户 / 文件损坏）→ 视为"密码不对或不是这把钥匙"
                 return false;
             }
+        }
+
+        /// <summary>
+        /// 把本进程持有的配置密钥**交接给服务**（机器包装 + SYSTEM 专属目录）。
+        ///
+        /// <para>什么时候要调：解锁之后、每次保存配置之后 ——
+        /// 服务可能刚重启过，它自己存的密钥副本要重新拿到。</para>
+        /// </summary>
+        public static bool PublishKeyToService()
+        {
+            if (_configKey is null || _configKey.Length == 0) return false;
+            return ServiceKeyStore.PublishHandOff(_configKey);
         }
 
         /// <summary>当前用户是否**被挡住**：锁启用且本次进程还没解锁。</summary>

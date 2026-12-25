@@ -1554,6 +1554,10 @@ public partial class MainWindow : Window
             o.DisplayMode = mode;
             ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
 
+            // 配置已保存 → 再把密钥交接给服务（服务可能刚重启过，
+            // 它自己存的密钥副本要重新拿到，否则读不懂加密配置）。
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
+
             AppendLog(string.IsNullOrEmpty(mode)
                 ? Loc.Get("Main_Log_DisplayModeNone")
                 : Loc.Get("Main_Log_DisplayModeSwitch", mode));
@@ -1925,6 +1929,10 @@ public partial class MainWindow : Window
             else o.Source = "screen";
 
             ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
+
+            // 配置已保存 → 再把密钥交接给服务（服务可能刚重启过，
+            // 它自己存的密钥副本要重新拿到，否则读不懂加密配置）。
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
             if (announce)
             {
                 AppendLog(Loc.Get("Main_Log_Saved",
@@ -3579,6 +3587,10 @@ public partial class MainWindow : Window
             // 把所有电脑的记录都丢掉（不只是这一台）。换配对码就够作废旧密钥了。
             o.PairingCode = ScreenLink.Windows.Core.Protocol.LinkAuth.NewPairingCode();
             ScreenLink.Windows.Core.Configuration.OptionsStore.TrySave(o);
+
+            // 配置已保存 → 再把密钥交接给服务（服务可能刚重启过，
+            // 它自己存的密钥副本要重新拿到，否则读不懂加密配置）。
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
 
             // 代理那侧的退避表是按旧码的失败次数记的 —— 不清的话用户输对新码
             // 也可能先等 30 秒（"我明明输对了却连不上"）。

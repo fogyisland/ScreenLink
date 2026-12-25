@@ -146,6 +146,10 @@ public partial class App : System.Windows.Application
                 Environment.Exit(0);
                 return;
             }
+
+            // 解锁成功 → 立刻把配置密钥交接给服务（服务/代理是 SYSTEM，
+            // 拿不到用户的密码；没有这把密钥它们读不懂加密后的配置）。
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
         }
 
         // ---- 单实例 ----
