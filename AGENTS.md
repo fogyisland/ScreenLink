@@ -444,7 +444,7 @@ foreach($b in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btn
 
 ```powershell
 cd windows\MfTest\bin\Release\net8.0-windows\win-x64
-.\MfTest.exe locktest          # 配置加密的自测（5 个用例）
+.\MfTest.exe locktest          # 配置加密的自测（29 个用例）
 # 盘上是不是加密的：
 Get-Content "$env:ProgramData\ScreenLink\screenlink.json" -TotalCount 1
 # 应该是乱码二进制，而不是 "{"
@@ -508,7 +508,7 @@ Get-Content "$env:ProgramData\ScreenLink\screenlink.json" -TotalCount 1
 
 ```powershell
 cd windows\MfTest\bin\Release\net8.0-windows\win-x64
-.\MfTest.exe locktest      # 23 个用例
+.\MfTest.exe locktest      # 29 个用例
 ```
 
 覆盖：加密往返 / 认文件头 / 错密钥 / 篡改 / 换密钥 /
@@ -529,7 +529,7 @@ cd windows\MfTest\bin\Release\net8.0-windows\win-x64
 > - **`HMAC.TransformBlock(..., null, 0)` 会抛 ArgumentNullException**（输出缓冲不能传 null）。
 >   `ConfigCrypto.DeriveKey` 一开始就踩了这个：锁文件写出来了、配置却没加密，
 >   而且只在"装完 + 点一次设锁"之后才暴露 → 现在有自测守着：
->   **`MfTest.exe locktest`**（5 个用例：往返 / 认文件头 / 错密钥 / 篡改 / 换密钥）。
+>   **`MfTest.exe locktest`**（往返 / 认文件头 / 错密钥 / 篡改 / 换密钥 …）。
 
 ### 5. ANSI 工具读的文件必须是纯 ASCII（2026-12-05 踩到）
 
