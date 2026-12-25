@@ -60,6 +60,7 @@ public sealed partial class TrayIcon : IDisposable
     private readonly ToolStripMenuItem _connectItem;
     private readonly ToolStripMenuItem _fileTransferItem;
     private readonly ToolStripMenuItem _logItem;
+    private readonly ToolStripMenuItem _uiLockItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _installItem;
     private readonly ToolStripMenuItem _startItem;
@@ -110,6 +111,9 @@ public sealed partial class TrayIcon : IDisposable
     /// <summary>点击菜单「退出」时触发。</summary>
     public event Action? ExitRequested;
 
+    /// <summary>打开「设置锁」窗口。</summary>
+    public event Action? UiLockRequested;
+
     public TrayIcon()
     {
         _status = Loc.Get("Tray_Status_Starting");
@@ -131,6 +135,9 @@ public sealed partial class TrayIcon : IDisposable
 
         _logItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_OpenLogs"));
         _logItem.Click += (_, _) => OpenLogFolderRequested?.Invoke();
+
+        _uiLockItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_UiLock"));
+        _uiLockItem.Click += (_, _) => UiLockRequested?.Invoke();
 
         _installItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Install"));
         _installItem.Click += (_, _) => InstallServiceRequested?.Invoke();
@@ -164,6 +171,7 @@ public sealed partial class TrayIcon : IDisposable
         menu.Items.Add(_connectItem);
         menu.Items.Add(_fileTransferItem);
         menu.Items.Add(_logItem);
+        menu.Items.Add(_uiLockItem);
         menu.Items.Add(_autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_installItem);
@@ -225,6 +233,7 @@ public sealed partial class TrayIcon : IDisposable
             _connectItem.Text = Loc.Get("Tray_Menu_Connect");
             _fileTransferItem.Text = Loc.Get("Tray_Menu_FileTransfer");
             _logItem.Text = Loc.Get("Tray_Menu_OpenLogs");
+        _uiLockItem.Text = Loc.Get("Tray_Menu_UiLock");
             _autoStartItem.Text = Loc.Get("Tray_Menu_AutoStart");
             _installItem.Text = Loc.Get("Tray_Menu_Install");
             _startItem.Text = Loc.Get("Tray_Menu_StartSvc");

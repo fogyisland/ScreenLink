@@ -40,6 +40,9 @@ public partial class App : System.Windows.Application
     /// <summary>本次启动是否要直接打开「文件传递」窗口。</summary>
     public static bool StartWithFileTransfer { get; private set; }
 
+    /// <summary>启动时直接开「设置锁」窗口（--ui-lock）。</summary>
+    public static bool StartWithUiLock { get; private set; }
+
     private Mutex? _instanceMutex;
     private EventWaitHandle? _showEvent;
     private EventWaitHandle? _fileEvent;
@@ -66,6 +69,11 @@ public partial class App : System.Windows.Application
                 // 「文件传递」快捷方式：直接开那个窗口，不进主界面
                 StartWithFileTransfer = true;
                 StartInTray = true;
+            }
+            else if (string.Equals(arg, "--ui-lock", StringComparison.OrdinalIgnoreCase))
+            {
+                // 直接开「设置锁」窗口（排障 / 批处理用）
+                StartWithUiLock = true;
             }
         }
 
@@ -104,6 +112,40 @@ public partial class App : System.Windows.Application
         {
             Environment.Exit(VirtualDisplayDriverInstaller.RunWorker(e.Args));
             return;
+        }
+
+        // ---- 「设置锁」窗口（--ui-lock）----
+        // ⚠️ 它**不走单实例**：锁窗口是独立的小窗，跟主界面并存没关系；
+        //    而且排障时经常需要在主界面已经开着的情况下单独打开它。
+        if (StartWithUiLock)
+        {
+            try
+            {
+                var lockWindow = new UiLockWindow();
+                lockWindow.ShowDialog();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("[App] 打开设置锁窗口失败: " + ex.Message);
+            }
+            Environment.Exit(0);
+            return;
+        }
+
+        // ---- 设置锁：启用后**必须先输入密码**才能打开界面 ----
+        // ⚠️ 必须在建主窗口之前（StartupUri 是在 OnStartup 返回后才建 MainWindow 的）。
+        //    密码不对 / 用户取消 → 直接退出，界面一点都不给看。
+        //    解锁成功后进程里就有了配置密钥 → 主界面读配置是明文（内存里），
+        //    盘上的 screenlink.json 仍然是加密的。
+        if (ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled && !ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked)
+        {
+            string? pwd = PasswordPromptWindow.Ask(null);
+            if (pwd is null || !ScreenLink.Windows.Core.Configuration.UiLock.Unlock(pwd))
+            {
+                // 密码不对（或用户取消）→ 不进界面
+                Environment.Exit(0);
+                return;
+            }
         }
 
         // ---- 单实例 ----

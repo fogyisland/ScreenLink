@@ -1,0 +1,218 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+
+namespace ScreenLink.Windows.Core.Configuration
+{
+    /// <summary>
+    /// **服务侧**的配置密钥仓库。
+    ///
+    /// <para><b>为什么需要它</b>：配置启用锁之后是**用密码派生的密钥加密**的，
+    /// 而服务/代理（SYSTEM 身份）拿不到用户的密码。
+    /// → 界面在设锁/改密码时，把同一把密钥用**机器密钥**（DPAPI LocalMachine）包一份，
+    /// 放在「只有 SYSTEM 能读」的地方；服务取出来就能照常读写加密配置。</para>
+    ///
+    /// <para><b>交接流程</b>：</para>
+    /// <list type="number">
+    /// <item>界面写 <see cref="HandOffPath"/>（用户自己的 AppData，别的用户读不到）；</item>
+    /// <item>服务每秒扫一次，捡到就写进 <see cref="KeyPath"/> 并**删掉交接文件**（明文密钥不在盘上久留）；</item>
+    /// <item>服务/代理启动时从 <see cref="KeyPath"/> 读出密钥 → 就能解密配置。</item>
+    /// </list>
+    ///
+    /// <para>⚠️ <see cref="KeyPath"/> 所在目录的 ACL 只给 SYSTEM —— 别的本机用户读不到它，
+    /// 就拿不到密钥，也就读不懂加密后的配置（配对码、共享目录都在里面）。</para>
+    /// </summary>
+    public static class ServiceKeyStore
+    {
+        private const string KeyFileName = "key.dat";
+        private const string SecureDirName = "svc";
+        private const string HandOffFileName = "key-share.dat";
+
+        /// <summary>服务侧密钥文件（只有 SYSTEM 能读）。</summary>
+        public static string KeyPath =>
+            Path.Combine(OptionsStore.ConfigDirectory, SecureDirName, KeyFileName);
+
+        /// <summary>界面 → 服务的密钥交接文件（放在用户自己的 AppData 里）。</summary>
+        public static string HandOffPath =>
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ScreenLink", HandOffFileName);
+
+        /// <summary>
+        /// 写交接文件（界面设锁/改密码时调用）。
+        /// </summary>
+        public static bool PublishHandOff(byte[] configKey)
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(HandOffPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                byte[] blob = Dpapi.Protect(configKey, currentUser: false);
+                File.WriteAllBytes(HandOffPath, blob);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 写交接文件失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 服务侧：捡起交接文件（写进 <see cref="KeyPath"/> 并删掉交接文件）。
+        /// </summary>
+        /// <returns>新拿到的密钥；没有交接文件 → null。</returns>
+        public static byte[]? ConsumeHandOff()
+        {
+            try
+            {
+                if (!File.Exists(HandOffPath)) return null;
+                byte[] blob = File.ReadAllBytes(HandOffPath);
+                byte[] key = Dpapi.Unprotect(blob, currentUser: false);
+                SaveKey(key);
+                try { File.Delete(HandOffPath); } catch { }
+                return key;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 处理交接文件失败: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>服务侧：读取已保存的密钥。</summary>
+        public static byte[]? TryLoadKey()
+        {
+            try
+            {
+                if (!File.Exists(KeyPath)) return null;
+                return Dpapi.Unprotect(File.ReadAllBytes(KeyPath), currentUser: false);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>服务侧：保存密钥（目录 ACL 收紧到 SYSTEM）。</summary>
+        public static void SaveKey(byte[] key)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(KeyPath)!;
+                Directory.CreateDirectory(dir);
+                byte[] blob = Dpapi.Protect(key, currentUser: false);
+                string tmp = KeyPath + ".tmp";
+                File.WriteAllBytes(tmp, blob);
+                File.Move(tmp, KeyPath, overwrite: true);
+                RestrictToSystem(dir);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 保存密钥失败: {ex.Message}");
+            }
+        }
+
+        /// <summary>服务侧：删掉密钥（用户移除锁时）。</summary>
+        public static void ClearKey()
+        {
+            try { if (File.Exists(KeyPath)) File.Delete(KeyPath); } catch { }
+        }
+
+        /// <summary>把目录 ACL 收紧到 SYSTEM（断开继承）。</summary>
+        private static void RestrictToSystem(string dir)
+        {
+            try
+            {
+                var acl = new DirectorySecurity();
+                acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                acl.SetOwner(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null));
+                acl.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                new DirectoryInfo(dir).SetAccessControl(acl);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 收紧目录权限失败: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// DPAPI（CryptProtectData / CryptUnprotectData）的最小封装。
+    ///
+    /// ⚠️ 为什么不直接用 <c>System.Security.Cryptography.ProtectedData</c>：
+    ///    那个包在 .NET Core 里被拆出去了，要额外引 NuGet 依赖；
+    ///    这里直接 P/Invoke 系统 API，零依赖。
+    /// </summary>
+    internal static class Dpapi
+    {
+        private const int CRYPTPROTECT_UI_FORBIDDEN = 0x1;
+        private const int CRYPTPROTECT_LOCAL_MACHINE = 0x4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DATA_BLOB
+        {
+            public int cbData;
+            public IntPtr pbData;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptProtectData(
+            ref DATA_BLOB pDataIn, string? szDataDescr, IntPtr pOptionalEntropy,
+            IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptUnprotectData(
+            ref DATA_BLOB pDataIn, IntPtr ppszDataDescr, IntPtr pOptionalEntropy,
+            IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool LocalFree(IntPtr hMem);
+
+        /// <summary>加密（currentUser=true 时密钥绑定当前 Windows 账户）。</summary>
+        public static byte[] Protect(byte[] plain, bool currentUser)
+            => Run(plain, currentUser, protect: true);
+
+        /// <summary>解密。</summary>
+        public static byte[] Unprotect(byte[] cipher, bool currentUser)
+            => Run(cipher, currentUser, protect: false);
+
+        private static byte[] Run(byte[] input, bool currentUser, bool protect)
+        {
+            var inBlob = default(DATA_BLOB);
+            var outBlob = default(DATA_BLOB);
+            IntPtr inPtr = IntPtr.Zero;
+            try
+            {
+                inPtr = Marshal.AllocHGlobal(input.Length);
+                Marshal.Copy(input, 0, inPtr, input.Length);
+                inBlob.cbData = input.Length;
+                inBlob.pbData = inPtr;
+
+                int flags = CRYPTPROTECT_UI_FORBIDDEN | (currentUser ? 0 : CRYPTPROTECT_LOCAL_MACHINE);
+                bool ok = protect
+                    ? CryptProtectData(ref inBlob, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, flags, out outBlob)
+                    : CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, flags, out outBlob);
+
+                if (!ok) throw new InvalidOperationException($"DPAPI 失败（win32={Marshal.GetLastWin32Error()}）");
+
+                var result = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
+                return result;
+            }
+            finally
+            {
+                if (inPtr != IntPtr.Zero) Marshal.FreeHGlobal(inPtr);
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+    }
+}

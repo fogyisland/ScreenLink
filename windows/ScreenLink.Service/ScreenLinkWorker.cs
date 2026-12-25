@@ -305,6 +305,10 @@ public sealed class ScreenLinkWorker : BackgroundService
         // 失败也不影响功能 —— 那时保持原样并记日志。
         RefreshConfigDirectoryAcl();
 
+        // 配置密钥交接（界面设锁/改密码时把密钥交给服务）——
+        // 没有它，服务读不懂加密后的配置（它拿不到用户的密码）。
+        RefreshServiceConfigKey();
+
         // 清理上一次残留的代理进程。
         // 服务被强杀（Stop-Service -Force）时它来不及回收子进程，
         // 残留的代理会和新拉起的抢平板连接，导致画面异常。
@@ -379,6 +383,8 @@ public sealed class ScreenLinkWorker : BackgroundService
             // 人走了 → 收回来。
             // 每 5 秒看一眼就够（ACL 改动有开销，不能每秒做）。
             if (everyFiveSeconds) RefreshConfigDirectoryAcl();
+            // 密钥交接也要定期看：用户改密码 → 界面交接新密钥 → 服务换上新密钥
+            if (everyFiveSeconds) RefreshServiceConfigKey();
 
             // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
             //
@@ -502,15 +508,88 @@ public sealed class ScreenLinkWorker : BackgroundService
             }
             users.Sort(StringComparer.OrdinalIgnoreCase);
 
-            string key = string.Join("|", users);
+            string ownerSid = ResolveOwnerSid(users);
+            string key = string.Join("|", users) + "#" + ownerSid;
             if (key == _lastAclUsers) return;      // 没变化 → 不动
             _lastAclUsers = key;
 
-            ConfigDirectoryAcl.RestrictToUsers(users, WriteLog);
+            ConfigDirectoryAcl.RestrictToUsers(users, ownerSid, WriteLog);
         }
         catch (Exception ex)
         {
             WriteLog($"更新配置目录权限失败（不影响功能）：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 取回界面交接过来的**配置密钥**（锁启用时配置是加密的）。
+    ///
+    /// ⚠️ 界面设锁/改密码时会把密钥用机器密钥包一份，放到用户自己的 AppData；
+    ///    服务（SYSTEM）捡起来存进只有它能读的目录，然后就能照常读写加密配置。
+    /// </summary>
+    private void RefreshServiceConfigKey()
+    {
+        try
+        {
+            byte[]? key = ScreenLink.Windows.Core.Configuration.ServiceKeyStore.ConsumeHandOff();
+            if (key is null) return;
+
+            if (key.Length == 0)
+            {
+                // 空 = 用户把锁移除了 → 回到明文配置
+                ScreenLink.Windows.Core.Configuration.OptionsStore.SetSessionKey(null);
+                WriteLog("设置锁已被移除：配置恢复明文存储。");
+                return;
+            }
+
+            ScreenLink.Windows.Core.Configuration.OptionsStore.SetSessionKey(key);
+            WriteLog("已收到界面交接的配置密钥（配置改为加密存储）。");
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"处理配置密钥交接失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 配置的**拥有者 SID**：第一个登录的用户，之后固定下来。
+    ///
+    /// ⚠️ 存在 **HKLM**：普通用户要能读到（界面要判断自己是不是拥有者），
+    ///    但只有服务（SYSTEM）能写 —— 否则任何人都能把自己改成拥有者。
+    ///
+    /// 拥有者决定谁能**改**配置：其他人双击界面也只能看，改不动
+    /// （配置目录的写权限只给拥有者）。
+    /// </summary>
+    private string ResolveOwnerSid(List<string> loggedInUsers)
+    {
+        try
+        {
+            using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                       @"Software\ScreenLink", writable: false))
+            {
+                string? existing = key?.GetValue("OwnerSid") as string;
+                if (!string.IsNullOrWhiteSpace(existing)) return existing;
+            }
+
+            if (loggedInUsers.Count == 0) return "";
+
+            // 第一个登录的用户当拥有者（列表已排序 → 取字典序最小 → 稳定）
+            string ownerName = loggedInUsers[0];
+            var sid = (System.Security.Principal.SecurityIdentifier)
+                new System.Security.Principal.NTAccount(ownerName)
+                    .Translate(typeof(System.Security.Principal.SecurityIdentifier));
+
+            using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"Software\ScreenLink"))
+            {
+                if (key is not null) key.SetValue("OwnerSid", sid.Value);
+            }
+            WriteLog($"配置拥有者已确定：{ownerName}（{sid.Value}）");
+            return sid.Value;
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"确定配置拥有者失败（暂时不给任何普通用户写权限）: {ex.Message}");
+            return "";
         }
     }
 

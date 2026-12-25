@@ -8,6 +8,7 @@
   "Tray_Menu_Extend": "Switch to secondary screen (USB-C)",
   "Tray_Menu_Connect": "Connect to",
   "Tray_Menu_OpenLogs": "Open log folder",
+  "Tray_Menu_UiLock": "Settings lock...",
   "Tray_Menu_AutoStart": "Start with Windows (stay in the tray after sign-in)",
   "Tray_Menu_Install": "Install service…",
   "Tray_Menu_StartSvc": "Start service",

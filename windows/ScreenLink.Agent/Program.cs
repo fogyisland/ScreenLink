@@ -63,6 +63,9 @@ internal static partial class Program
         ServiceOptions options;
         try
         {
+            // 锁启用时配置是**加密**的 —— 代理（SYSTEM）用服务侧保存的
+            // 「机器包装密钥」解开（代理拿不到用户的密码，见 ServiceKeyStore）。
+            OptionsStore.SetSessionKey(ScreenLink.Windows.Core.Configuration.ServiceKeyStore.TryLoadKey());
             options = OptionsStore.Load();
         }
         catch (Exception ex)

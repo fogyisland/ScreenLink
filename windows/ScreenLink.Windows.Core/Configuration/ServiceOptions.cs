@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -527,9 +528,30 @@ public static class OptionsStore
         {
             if (File.Exists(ConfigPath))
             {
-                string json = File.ReadAllText(ConfigPath);
-                result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
-                         ?? throw new JsonException("反序列化得到 null");
+                if (ConfigCrypto.IsEncryptedFile(ConfigPath))
+                {
+                    // 锁启用：配置是加密的。
+                    //   · 界面：解锁后进程里就有会话密钥 → 直接解密；
+                    //   · 服务/代理（SYSTEM）：拿机器包装的密钥（见 ServiceKeyStore）。
+                    byte[]? key = _sessionKey ?? ServiceKeyStore.TryLoadKey();
+                    if (key is null)
+                    {
+                        // 没有密钥 = 还没解锁（或服务还没拿到交接的密钥）。
+                        //   此时**不能**当成"配置损坏"去重置 —— 那会把用户设置全清了。
+                        LoadWarning = "配置文件已加密，但当前进程没有密钥（界面需要解锁；服务需要拿到交接密钥）";
+                        return new ServiceOptions();
+                    }
+                    byte[] plain = ConfigCrypto.DecryptFromFile(ConfigPath, key);
+                    string json = Encoding.UTF8.GetString(plain);
+                    result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
+                             ?? throw new JsonException("反序列化得到 null");
+                }
+                else
+                {
+                    string json = File.ReadAllText(ConfigPath);
+                    result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
+                             ?? throw new JsonException("反序列化得到 null");
+                }
             }
             else
             {
@@ -686,6 +708,15 @@ public static class OptionsStore
         {
             Directory.CreateDirectory(ConfigDirectory);
             string json = JsonSerializer.Serialize(options, JsonOptions);
+
+            byte[]? key = _sessionKey;
+            if (key is not null && key.Length > 0)
+            {
+                // 锁启用：配置加密落盘（AES-256-GCM，带认证标签）
+                ConfigCrypto.EncryptToFile(ConfigPath, Encoding.UTF8.GetBytes(json), key);
+                return;
+            }
+
             string tmp = ConfigPath + ".tmp";
             File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
@@ -698,5 +729,47 @@ public static class OptionsStore
             /* 配置目录不可写时忽略 */
             try { File.Delete(ConfigPath + ".tmp"); } catch { }
         }
+    }
+
+    // ================= 配置加密（配合「设置锁」）=================
+
+    /// <summary>
+    /// 本进程持有的**配置密钥**（锁启用时由 <see cref="UiLock.Unlock"/> 塞进来）。
+    /// null = 走明文路径（没上锁，或者还没解锁）。
+    /// </summary>
+    private static byte[]? _sessionKey;
+
+    /// <summary>设置/清除本进程的配置密钥。</summary>
+    public static void SetSessionKey(byte[]? key) => _sessionKey = key;
+
+    /// <summary>本进程当前有没有配置密钥。</summary>
+    public static bool HasSessionKey => _sessionKey is { Length: > 0 };
+
+    /// <summary>
+    /// 把当前配置文件**原地加密**（上锁那一刻用）。
+    /// </summary>
+    public static void EncryptCurrentConfigInPlace()
+    {
+        if (_sessionKey is null || _sessionKey.Length == 0) return;
+        if (!File.Exists(ConfigPath)) return;
+        if (ConfigCrypto.IsEncryptedFile(ConfigPath)) return;
+
+        string json = File.ReadAllText(ConfigPath);
+        ConfigCrypto.EncryptToFile(ConfigPath, Encoding.UTF8.GetBytes(json), _sessionKey);
+    }
+
+    /// <summary>
+    /// 把当前配置文件**原地解密**（移除锁时用）。
+    /// </summary>
+    public static void DecryptCurrentConfigInPlace()
+    {
+        if (_sessionKey is null || _sessionKey.Length == 0) return;
+        if (!File.Exists(ConfigPath)) return;
+        if (!ConfigCrypto.IsEncryptedFile(ConfigPath)) return;
+
+        byte[] plain = ConfigCrypto.DecryptFromFile(ConfigPath, _sessionKey);
+        string tmp = ConfigPath + ".tmp";
+        File.WriteAllText(tmp, Encoding.UTF8.GetString(plain), new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, ConfigPath, overwrite: true);
     }
 }

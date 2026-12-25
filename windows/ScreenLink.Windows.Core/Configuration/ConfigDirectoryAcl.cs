@@ -44,9 +44,15 @@ public static class ConfigDirectoryAcl
     ///    所以服务要**跟着登录状态动态重算**（见服务侧的调用点）。
     /// </summary>
     /// <param name="userNames">当前登录的交互式用户名（域\用户 或 用户），可多个。</param>
+    /// <param name="ownerSid">
+    /// 配置的**拥有者 SID**。拥有者拿到**写权限**，其他登录用户只有**只读**。
+    /// ⚠️ 以前是"所有登录用户都给 Modify" —— 那意味着任何本机用户双击都能改配置
+    ///    （最要命的是「共享目录」：把本机任意目录暴露给平板）。
+    ///    现在写权限只给拥有者，其他人改了也写不进去。
+    /// </param>
     /// <param name="log">日志回调（可选）。</param>
     /// <returns>true = 已收紧；false = 出错，原样保留。</returns>
-    public static bool RestrictToUsers(IEnumerable<string?>? userNames, Action<string>? log = null)
+    public static bool RestrictToUsers(IEnumerable<string?>? userNames, string? ownerSid, Action<string>? log = null)
     {
         try
         {
@@ -70,8 +76,11 @@ public static class ConfigDirectoryAcl
             AddFullControl(acl, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
             AddFullControl(acl, new SecurityIdentifier(WellKnownSidType.CreatorOwnerSid, null));
 
-            // ③ 当前登录的用户：读 + 写（界面进程要用）
+            // ③ 当前登录的用户：
+            //    · 拥有者 → 读 + 写（界面进程要写配置）
+            //    · 其他登录用户 → **只读**（能打开界面看状态，但改不动配置）
             var granted = new List<string>();
+            var readOnly = new List<string>();
             if (userNames is not null)
             {
                 foreach (string? raw in userNames)
@@ -82,8 +91,18 @@ public static class ConfigDirectoryAcl
                     try
                     {
                         var sid = (SecurityIdentifier)new NTAccount(user).Translate(typeof(SecurityIdentifier));
-                        AddModify(acl, sid);
-                        granted.Add(user);
+                        bool isOwner = !string.IsNullOrWhiteSpace(ownerSid) &&
+                            sid.Value.Equals(ownerSid, StringComparison.OrdinalIgnoreCase);
+                        if (isOwner)
+                        {
+                            AddModify(acl, sid);
+                            granted.Add(user);
+                        }
+                        else
+                        {
+                            AddRead(acl, sid);
+                            readOnly.Add(user);
+                        }
                     }
                     catch
                     {
@@ -95,7 +114,8 @@ public static class ConfigDirectoryAcl
             di.SetAccessControl(acl);
 
             log?.Invoke(granted.Count > 0
-                ? $"配置目录已收紧：写权限只给 {string.Join("、", granted)}"
+                ? $"配置目录已收紧：写权限只给 {string.Join("、", granted)}" +
+                  (readOnly.Count > 0 ? $"，只读：{string.Join("、", readOnly)}" : "")
                 : "配置目录已收紧：当前没有登录用户，写权限只留 SYSTEM/管理员");
             return true;
         }
@@ -107,15 +127,26 @@ public static class ConfigDirectoryAcl
         }
     }
 
-    /// <summary>单用户的便捷包装。</summary>
+    /// <summary>单用户的便捷包装（该用户即拥有者）。</summary>
     public static bool RestrictToUser(string? userName, Action<string>? log = null)
-        => RestrictToUsers(userName is null ? null : new[] { userName }, log);
+        => RestrictToUsers(userName is null ? null : new[] { userName }, null, log);
 
     private static void AddFullControl(DirectorySecurity acl, SecurityIdentifier sid)
     {
         var rule = new FileSystemAccessRule(
             sid,
             FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow);
+        acl.SetAccessRule(rule);
+    }
+
+    private static void AddRead(DirectorySecurity acl, SecurityIdentifier sid)
+    {
+        var rule = new FileSystemAccessRule(
+            sid,
+            FileSystemRights.Read | FileSystemRights.Synchronize,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
             PropagationFlags.None,
             AccessControlType.Allow);

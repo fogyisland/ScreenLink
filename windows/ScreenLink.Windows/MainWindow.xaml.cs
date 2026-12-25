@@ -138,6 +138,7 @@ public partial class MainWindow : Window
         _tray.ShowRequested += ShowFromTray;
         _tray.FileTransferRequested += ShowFileTransfer;
         _tray.OpenLogFolderRequested += OpenLogFolder;
+        _tray.UiLockRequested += ShowUiLockWindow;
         _tray.ToggleServiceRequested += ToggleService;
         // 托盘右键「转换为辅助屏幕（USB-C）」/「连接到」—— 不用打开主窗口
         _tray.ExtendDisplayRequested += () => _ = OnTrayExtendDisplayAsync();
@@ -1806,8 +1807,55 @@ public partial class MainWindow : Window
     ///    所以界面上的连续操作一律走 <see cref="ScheduleSave"/>（去抖），
     ///    这里只留给"明确的一次性操作"。
     /// </summary>
+    /// <summary>
+    /// 保存设置前的"锁"检查：配置被锁住时，先要密码。
+    /// </summary>
+    /// <returns>true = 可以继续保存。</returns>
+    private bool EnsureUnlockedForWrite(string what)
+    {
+        if (!ScreenLink.Windows.Core.Configuration.UiLock.IsLockedOut) return true;
+
+        string? pwd = PasswordPromptWindow.Ask(this);
+        if (pwd is null)
+        {
+            AppendLog(Loc.Get("Main_Log_LockCancelled", what));
+            return false;
+        }
+
+        if (ScreenLink.Windows.Core.Configuration.UiLock.Verify(pwd))
+        {
+            AppendLog(Loc.Get("Main_Log_LockUnlocked"));
+            return true;
+        }
+
+        AppendLog(Loc.Get("Main_Log_LockWrong"));
+        System.Windows.MessageBox.Show(this, Loc.Get("Main_Msg_LockWrong"), Loc.Get("Lock_Window_Title"),
+            MessageBoxButton.OK, MessageBoxImage.Warning);
+        return false;
+    }
+
+    /// <summary>打开「设置锁」窗口（托盘菜单）。</summary>
+    private void ShowUiLockWindow()
+    {
+        try
+        {
+            var dlg = new UiLockWindow();
+            if (IsLoaded && IsVisible) dlg.Owner = this;
+            dlg.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_LockWindowFailed", ex.Message));
+        }
+    }
+
     private void SaveOptionsToDisk(string what, bool announce = true)
     {
+        // ⚠️ 设置锁：没解锁就不许改配置。
+        //    （别人双击本程序也能开界面 —— 光靠"界面藏起来"没用，这里才是真正的关口：
+        //      改不动就写不进配置，服务端读到的还是拥有者那份。）
+        if (!EnsureUnlockedForWrite(what)) return;
+
         try
         {
             var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
