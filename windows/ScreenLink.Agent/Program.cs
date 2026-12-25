@@ -780,6 +780,33 @@ internal static partial class Program
         }, cts.Token);
 
         /// <summary>
+        /// 刷新本进程的**配置密钥**（锁启用时配置是加密的）。
+        ///
+        /// <para>代理跑在 SYSTEM 身份下，密钥在服务侧的 <c>svc\key.dat</c>
+        /// （只有 SYSTEM 能读）。服务每几秒捡一次界面交接过来的密钥 ——
+        /// 所以代理启动时可能还没有（用户刚设完锁的那几秒）。</para>
+        ///
+        /// <para>⇒ 每轮都试一次，拿到就换上；换不上就继续用旧的
+        /// （旧密钥总比没有强：至少配置还能读）。</para>
+        /// </summary>
+        static void RefreshConfigKey()
+        {
+            try
+            {
+                byte[]? key = ScreenLink.Windows.Core.Configuration.ServiceKeyStore.TryLoadKey();
+                if (key is null || key.Length == 0) return;
+                if (OptionsStore.HasSessionKey) return;   // 已经有密钥了
+
+                OptionsStore.SetSessionKey(key);
+                Log("已取得服务侧的配置密钥（配置为加密存储）。");
+            }
+            catch (Exception ex)
+            {
+                Log($"取得配置密钥失败：{ex.Message}");
+            }
+        }
+
+        /// <summary>
         /// 定期读配置文件，把改过的设置套到正在跑的会话上。
         ///
         /// 配置文件是**唯一数据源**：服务、代理、设置窗口读的都是
@@ -788,7 +815,21 @@ internal static partial class Program
         /// </summary>
         static void ApplyConfigChanges(LinkSessionRunner runner, ServiceOptions last)
         {
+            // ⚠️ 锁启用时，配置是**加密**的 —— 代理（SYSTEM）得用服务侧保存的
+            //    「机器包装密钥」才能解开。服务每 5 秒捡一次界面交接的密钥，
+            //    所以代理刚起来时可能**还没有**密钥（用户刚设完锁的那几秒）。
+            //    每轮都试一次，拿到就换上。
+            RefreshConfigKey();
+
             var now = OptionsStore.Load();
+
+            // ⚠️⚠️ 读不到配置时返回的是一份**空默认值**（不是真实配置）——
+            //    绝不能拿它跟"上一份配置"比差异：那会把默认值当成用户的修改
+            //    应用下去（实测症状：采集源被从 screen 改回默认的 session0）。
+            if (!OptionsStore.LastLoadSucceeded)
+            {
+                return;
+            }
 
             if (now.Fps != last.Fps)
             {

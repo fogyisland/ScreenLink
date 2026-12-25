@@ -77,6 +77,14 @@ public sealed class ScreenLinkWorker : BackgroundService
             return;
         }
 
+        // ⚠️ 读不到配置（锁启用但还没拿到密钥 / I/O 出错）时返回的是**空默认值** ——
+        //    拿它覆盖 _options 等于把用户的设置全换成默认值。
+        if (!OptionsStore.LastLoadSucceeded)
+        {
+            if (OptionsStore.LoadWarning.Length > 0) WriteLog(OptionsStore.LoadWarning);
+            return;
+        }
+
         var old = _options;
         if (old.Enabled != fresh.Enabled)
             WriteLog($"配置变更：Enabled {old.Enabled} → {fresh.Enabled}");
@@ -383,8 +391,9 @@ public sealed class ScreenLinkWorker : BackgroundService
             // 人走了 → 收回来。
             // 每 5 秒看一眼就够（ACL 改动有开销，不能每秒做）。
             if (everyFiveSeconds) RefreshConfigDirectoryAcl();
-            // 密钥交接也要定期看：用户改密码 → 界面交接新密钥 → 服务换上新密钥
-            if (everyFiveSeconds) RefreshServiceConfigKey();
+            // 密钥交接每轮都看：用户刚设完锁时，服务要**尽快**拿到密钥，
+            // 否则这几秒里配置读不出来（代理会拿默认值当真实配置用）。
+            RefreshServiceConfigKey();
 
             // 远程登录：登录成功后清掉注册表里的自动登录配置（明文密码不能长期留着）
             //

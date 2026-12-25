@@ -53,7 +53,10 @@ namespace ScreenLink.Windows
 
             if (!UiLock.Set(pwd))
             {
-                ErrorText.Text = Loc.Get("Lock_Err_SetFailed");
+                // 把真实原因带出来（"磁盘满 / 文件被占用 / 权限不够"…），
+                // 只报一句"设置失败"用户完全没法判断该做什么。
+                ErrorText.Text = Loc.Get("Lock_Err_SetFailed") +
+                    (UiLock.LastError.Length > 0 ? "：" + UiLock.LastError : "");
                 ErrorText.Visibility = Visibility.Visible;
                 return;
             }
@@ -66,9 +69,18 @@ namespace ScreenLink.Windows
 
         private void OnClear(object sender, RoutedEventArgs e)
         {
-            if (!UiLock.Clear())
+            ErrorText.Visibility = Visibility.Collapsed;
+
+            // ⚠️ 移除锁**必须**输入当前密码：
+            //    配置是用「密码派生的密钥」加密的，没有密码就解不开 ——
+            //    解不开还硬删锁文件 = 配置从此谁都读不了（服务/代理也读不了）。
+            string? pwd = PasswordPromptWindow.Ask(this, Loc.Get("Lock_Clear_AskPwd"));
+            if (pwd is null) return;
+
+            if (!UiLock.Clear(pwd))
             {
-                ErrorText.Text = Loc.Get("Lock_Err_ClearFailed");
+                ErrorText.Text = Loc.Get("Lock_Err_ClearFailed") +
+                    (UiLock.LastError.Length > 0 ? "：" + UiLock.LastError : "");
                 ErrorText.Visibility = Visibility.Visible;
                 return;
             }

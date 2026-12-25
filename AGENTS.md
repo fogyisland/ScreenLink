@@ -450,6 +450,54 @@ Get-Content "$env:ProgramData\ScreenLink\screenlink.json" -TotalCount 1
 # 应该是乱码二进制，而不是 "{"
 ```
 
+### 4.6 设置锁 / 配置加密：五个会「把用户设置弄丢」的坑（2026-12-25）
+
+上面写的是**设计**。真正做起来之后又挖出五个坑，每一个都会**静默毁掉用户的设置**，
+而且现场几乎无法复现 —— 现在都有对应的自测守着。
+
+| # | 坑 | 症状 | 修法 |
+|---|---|---|---|
+| 1 | **服务找不到交接文件** | 服务是 **SYSTEM** 进程，`GetFolderPath(LocalApplicationData)` 指向 `systemprofile` —— **不是登录用户的 AppData**。界面把密钥交接文件写在用户的 `%LOCALAPPDATA%\ScreenLink\` 里，服务**永远捡不到** | 服务按**拥有者的用户目录**找：`HKLM\Software\ScreenLink\OwnerSid` → 注册表 `ProfileList`（键名就是 SID）→ `<profile>\AppData\Local\ScreenLink\key-share.dat`（`ServiceKeyStore.HandOffSearchPaths`） |
+| 2 | **没有密钥的进程用明文覆盖加密配置** | 服务/代理刚起来还没拿到密钥时，`TrySave` 写的是**明文** —— 用户的加密配置被默认值覆盖（加密没了、设置也没了） | `TrySave` 里：`磁盘上已加密 && 本进程没密钥` → **直接不写**，并记 `LastSaveWarning` |
+| 3 | **解密失败被当成「配置损坏」** | 密钥不对 / 文件被改过 → 走「损坏恢复」分支 → **备份 + 用默认值覆盖** → 配对码和 deviceId 全丢，所有平板都得重新配对 | 加密文件解密失败**单独处理**：只记警告，**磁盘上的文件一个字节都不动** |
+| 4 | **原子替换被并发读挡住** | `File.Move(tmp, path, overwrite:true)` 需要目标文件有 **DELETE** 权限；别的进程正拿着这个文件（服务/代理每秒都在读）时就会抛 IOException。症状：「启用密码」**偶尔**失败（锁文件写了、配置没加密） | 读的时候用 `FileShare.ReadWrite \| FileShare.Delete`（`ConfigCrypto.OpenShared`），改名再加**重试**（`AtomicFile.Replace`） |
+| 5 | **移除锁不要密码** | 配置是用「密码派生的密钥」加密的 —— 没有密码就解不开。硬删锁文件 = 配置**永久锁死**（服务/代理也读不了） | `UiLock.Clear(password)` 必须验密码；界面上弹密码框 |
+
+> **另一个坑（差点踩）**：交接文件里是**机器密钥（DPAPI LocalMachine）包装过的配置密钥**，
+> 而 `CRYPTPROTECT_LOCAL_MACHINE` 的语义是「**本机任何账户**都能解开」（保护的是机器，不是用户）。
+> ⇒ 交接文件**绝不能**放在配置目录（那儿其他登录用户只读也能读到）→ 必须放**用户自己的 AppData**。
+> `svc\key.dat` 同理，所以那个目录的 ACL 收到**只有 SYSTEM**。
+
+#### 调用方必须认「这次没读到配置」
+
+`OptionsStore.Load()` 在「配置已加密但本进程没密钥」/「I/O 出错」这两种情况下
+返回的是一份**空默认值**（不是真实配置）。
+⇒ 新增 `OptionsStore.LastLoadSucceeded`：false 就表示「这份是假的」。
+**调用方绝不能拿它跟上一份配置比差异** —— 那会把默认值当成用户的修改应用下去
+（实测症状：代理把采集源从 `screen` 改回默认的 `session0`）。
+服务（`ReloadOptions`）和代理（`ApplyConfigChanges`）都要先判这个标志。
+
+#### 锁窗口的两条交互
+
+- 「设置 / 修改密码」失败时要把**真实原因**显示出来（`UiLock.LastError`）：
+  只报一句"设置失败"，用户完全没法判断该做什么。
+- 「移除密码」要**先输密码**（`PasswordPromptWindow.Ask`）。
+
+#### 自测
+
+```powershell
+cd windows\MfTest\bin\Release\net8.0-windows\win-x64
+.\MfTest.exe locktest      # 23 个用例
+```
+
+覆盖：加密往返 / 认文件头 / 错密钥 / 篡改 / 换密钥 /
+真实路径（设锁 → 交接 → 服务捡走 → 服务读配置）/
+**没有密钥不许明文覆盖** / **解密失败不动文件** / **移除锁要密码** / SID→用户目录解析。
+
+> ⚠️ 自测里的交接文件路径**必须重定向**（`ServiceKeyStore.HandOffPathOverride`）——
+> 否则测试会把**测试密钥**写进真实用户的 AppData，服务捡走之后就乱了
+> （这个坑踩过一次：测试跑完，真实环境的交接文件里躺着一把测试密钥）。
+
 > ⚠️ 相关的坑：
 > - `System.Security.Cryptography.ProtectedData` 在 .NET Core 里被拆出去了（要额外引 NuGet），
 >   这里直接 P/Invoke `CryptProtectData`/`CryptUnprotectData`，零依赖（见 `ServiceKeyStore.cs`）。

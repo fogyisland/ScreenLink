@@ -297,6 +297,7 @@
   "Lock_Msg_SetOk": "Password set.",
   "Main_Log_LockUnlocked": "Settings lock unlocked.",
   "Lock_Err_ClearFailed": "Could not remove the lock (the configuration folder may not be writable).",
+  "Lock_Clear_AskPwd": "Enter the current password (the configuration is encrypted with a key derived from it, so it cannot be decrypted without it)",
   "Lock_Prompt_Message": "A settings lock is enabled on this machine. Enter the password to change settings (shared folders, port, capture source...).",
   "Lock_Btn_Clear": "Remove password",
   "Lock_Btn_Unlock": "Unlock",

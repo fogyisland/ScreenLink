@@ -36,7 +36,7 @@ namespace ScreenLink.Windows.Core.Configuration
             try
             {
                 if (!File.Exists(path)) return false;
-                using var fs = File.OpenRead(path);
+                using var fs = OpenShared(path);
                 var head = new byte[Magic.Length];
                 int read = fs.Read(head, 0, head.Length);
                 return read == head.Length && head.AsSpan().SequenceEqual(Magic);
@@ -47,7 +47,38 @@ namespace ScreenLink.Windows.Core.Configuration
             }
         }
 
-        /// <summary>加密并写文件（原子：先写 .tmp 再改名）。</summary>
+        /// <summary>
+        /// 打开文件读取，**允许别人同时读写/改名**。
+        ///
+        /// ⚠️ 为什么不能直接用 <c>File.ReadAllBytes</c> / <c>File.OpenRead</c>：
+        ///    那两个用的共享模式是 <c>FileShare.Read</c> —— **不含 Delete**。
+        ///    而配置文件的"原子替换"是 <c>File.Move(tmp, path, overwrite: true)</c>
+        ///    （= MoveFileEx(REPLACE_EXISTING)），它需要对目标文件有 **DELETE** 权限。
+        ///    ⇒ 别的进程（服务 / 代理每秒都在读配置）只要**刚好**在读，
+        ///    这次替换就会抛 IOException（"进程无法访问该文件"）。
+        ///
+        ///    症状非常阴：界面上「启用密码」**偶尔**失败（"锁文件写了、
+        ///    配置却没加密"），而且只在服务/代理正忙的时候出现。
+        /// </summary>
+        private static FileStream OpenShared(string path)
+            => new FileStream(path, FileMode.Open, FileAccess.Read,
+                             FileShare.ReadWrite | FileShare.Delete);
+
+        /// <summary>读整个文件（共享模式允许并发改名）。</summary>
+        public static byte[] ReadAllBytesShared(string path)
+        {
+            using var fs = OpenShared(path);
+            using var ms = new MemoryStream();
+            fs.CopyTo(ms);
+            return ms.ToArray();
+        }
+
+        /// <summary>
+        /// 加密并写文件（**原子**：先写 .tmp 再改名）。
+        ///
+        /// ⚠️ 改名会被"正在读这个文件的别的进程"挡住（见 <see cref="OpenShared"/>），
+        ///    所以这里重试几次 —— 每次失败只隔几十毫秒，读方马上就会松手。
+        /// </summary>
         public static void EncryptToFile(string path, byte[] plain, byte[] key)
         {
             byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
@@ -70,13 +101,13 @@ namespace ScreenLink.Windows.Core.Configuration
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string tmp = path + ".tmp";
             File.WriteAllBytes(tmp, ms.ToArray());
-            File.Move(tmp, path, overwrite: true);
+            AtomicFile.Replace(tmp, path);
         }
 
         /// <summary>解密并读文件。密钥不对 / 文件被改过 → 抛异常。</summary>
         public static byte[] DecryptFromFile(string path, byte[] key)
         {
-            byte[] raw = File.ReadAllBytes(path);
+            byte[] raw = ReadAllBytesShared(path);
             int header = Magic.Length + SaltBytes + NonceBytes + TagBytes;
             if (raw.Length < header) throw new CryptographicException("加密配置长度不对");
             if (!raw.AsSpan(0, Magic.Length).SequenceEqual(Magic)) throw new CryptographicException("不是加密配置");

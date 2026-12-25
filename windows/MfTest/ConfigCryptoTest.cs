@@ -15,7 +15,17 @@ namespace ScreenLink.Windows.Test
     /// 于是"设锁"这一步静默失败（锁文件写了、配置却没加密），
     /// 而且只在**装完、点一次设锁**之后才暴露。</para>
     ///
-    /// <para>这里直接测生产代码（<see cref="ConfigCrypto"/>），不是照抄一遍算法。</para>
+    /// <para>后来又挖出三个更凶的（都在这里守着）：
+    /// ① 服务是 SYSTEM 进程，<c>GetFolderPath(LocalApplicationData)</c>
+    ///    指向 systemprofile —— **它永远找不到界面交接过来的密钥**，
+    ///    于是服务/代理读不懂加密配置；
+    /// ② 没有密钥的进程 <c>TrySave</c> 会用**明文**覆盖加密配置
+    ///    （用户的设置 + 加密一起没了）；
+    /// ③ 加密文件解密失败被当成"配置损坏"→ 备份 + 用默认值覆盖
+    ///    → 配对码和 deviceId 全丢，所有平板都得重新配对。</para>
+    ///
+    /// <para>这里直接测生产代码（<see cref="ConfigCrypto"/> / <see cref="UiLock"/> /
+    /// <see cref="OptionsStore"/>），不是照抄一遍算法。</para>
     /// </summary>
     public static class ConfigCryptoTest
     {
@@ -59,6 +69,9 @@ namespace ScreenLink.Windows.Test
                 bool threwOld = false;
                 try { ConfigCrypto.DecryptFromFile(tmp, key); } catch { threwOld = true; }
                 Report(ref failed, threwOld, "换密钥后老密钥解不开");
+
+                // ⑥~⑧ 走**真实路径**（临时配置目录，不碰用户的真实配置）
+                RunRealLockFlow(ref failed);
             }
             catch (Exception ex)
             {
@@ -73,6 +86,124 @@ namespace ScreenLink.Windows.Test
 
             Console.WriteLine(failed == 0 ? "\n全部通过" : $"\n{failed} 项失败");
             return failed == 0 ? 0 : 1;
+        }
+
+        /// <summary>
+        /// 走**生产代码的真实路径**（UiLock.Set / OptionsStore.TrySave /
+        /// ServiceKeyStore.ConsumeHandOff），配置目录指向临时目录。
+        /// </summary>
+        private static void RunRealLockFlow(ref int failed)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "screenlink-lockflow-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string? oldCfgDir = Environment.GetEnvironmentVariable("SCREENLINK_CONFIG_DIR");
+            string? oldHandOff = ServiceKeyStore.HandOffPathOverride;
+            try
+            {
+                Environment.SetEnvironmentVariable("SCREENLINK_CONFIG_DIR", dir);
+                // ⚠️ 交接文件必须重定向 —— 否则测试会把**测试密钥**写进
+                //    真实用户的 AppData，服务捡走之后就乱了。
+                ServiceKeyStore.HandOffPathOverride = Path.Combine(dir, "handoff", "key-share.dat");
+
+                string cfgPath = Path.Combine(dir, "screenlink.json");
+                File.WriteAllText(cfgPath, "{\"PairingCode\":\"174636\",\"DeviceId\":\"00112233445566778899AABBCCDDEEFF\"}");
+
+                // ---- ⑥ 设锁 ----
+                bool set = UiLock.Set("Screen2026");
+                Report(ref failed, set, "UiLock.Set 成功");
+
+                bool encrypted = ConfigCrypto.IsEncryptedFile(cfgPath);
+                Report(ref failed, encrypted, "Set 之后配置文件确实是加密的");
+
+                bool handOffWritten = File.Exists(ServiceKeyStore.HandOffPath);
+                Report(ref failed, handOffWritten, "交接文件已生成（等服务捡走）");
+
+                // ---- ⑦ 服务捡走交接文件 ----
+                byte[]? picked = ServiceKeyStore.ConsumeHandOff();
+                Report(ref failed, picked != null && picked.Length == 32, "服务捡到了交接的密钥");
+                Report(ref failed, File.Exists(ServiceKeyStore.KeyPath), "服务侧密钥副本已保存（svc 目录下的 key.dat）");
+                Report(ref failed, !File.Exists(ServiceKeyStore.HandOffPath), "交接文件已被服务删除");
+
+                // 服务侧拿着密钥 → 能读出配置内容
+                OptionsStore.SetSessionKey(ServiceKeyStore.TryLoadKey());
+                var asService = OptionsStore.Load();
+                Report(ref failed, asService.PairingCode == "174636", "服务侧用保存的密钥能读出配置");
+
+                // ---- ⑧ 没有密钥的进程**不能**用明文覆盖加密配置 ----
+                OptionsStore.SetSessionKey(null);
+                var changed = asService;
+                changed.Fps = 11;
+                OptionsStore.TrySave(changed);
+                Report(ref failed, ConfigCrypto.IsEncryptedFile(cfgPath),
+                    "没有密钥时 TrySave 不会用明文覆盖加密配置");
+                Report(ref failed, !HasCorruptBackup(dir),
+                    "没有密钥时不会触发「配置损坏」备份（不会清掉用户设置）");
+
+                // ---- ⑨ 解密失败也不能当成「配置损坏」 ----
+                //    用一把错的密钥 → Load 应该只给警告，文件原样保留
+                OptionsStore.SetSessionKey(RandomNumberGenerator.GetBytes(32));
+                var before = File.ReadAllBytes(cfgPath);
+                var loaded = OptionsStore.Load();
+                Report(ref failed, !OptionsStore.LastLoadSucceeded,
+                    "解密失败时 Load 会标出「没读到配置」");
+                Report(ref failed, OptionsStore.LoadWarning.Length > 0,
+                    "解密失败时有警告说明");
+                bool same = File.ReadAllBytes(cfgPath).AsSpan().SequenceEqual(before);
+                Report(ref failed, same, "解密失败时磁盘上的文件一个字节都没动");
+
+                // ---- ⑩ 移除锁要密码：密码不对就不许移除（否则配置永久锁死） ----
+                bool clearedWrong = UiLock.Clear("wrong-password");
+                Report(ref failed, !clearedWrong, "密码不对时移除锁被拒绝");
+                Report(ref failed, ConfigCrypto.IsEncryptedFile(cfgPath),
+                    "密码不对时配置仍是加密的（没被搞成谁也读不了的半拉子）");
+
+                bool cleared = UiLock.Clear("Screen2026");
+                Report(ref failed, cleared, "密码正确时移除锁成功");
+                Report(ref failed, !ConfigCrypto.IsEncryptedFile(cfgPath),
+                    "移除锁后配置恢复明文");
+
+                // ---- ⑪ 服务（SYSTEM）要能找到用户 AppData 里的交接文件 ----
+                //    服务自己的 LocalApplicationData 是 systemprofile ——
+                //    必须按**拥有者的用户目录**去找，否则永远找不到交接文件。
+                string mySid = UiLock.CurrentUserSid;
+                string? profile = ServiceKeyStore.ResolveProfileDirBySid(mySid);
+                Report(ref failed, !string.IsNullOrEmpty(profile),
+                    "能按 SID 解析出用户目录（服务找交接文件要用）");
+
+                var paths = ServiceKeyStore.HandOffSearchPaths();
+                Report(ref failed, paths.Count >= 1, "交接文件候选路径不为空");
+                bool hasUserPath = false;
+                foreach (string p in paths)
+                {
+                    if (p.Contains("AppData") && p.Contains("key-share.dat")) { hasUserPath = true; break; }
+                }
+                Report(ref failed, hasUserPath, "候选路径里有用户 AppData 下的交接文件");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Console.WriteLine($"  [FAIL] 真实路径抛异常: {ex.GetType().Name}: {ex.Message}");
+                Console.WriteLine(ex.StackTrace);
+            }
+            finally
+            {
+                OptionsStore.SetSessionKey(null);
+                ServiceKeyStore.HandOffPathOverride = oldHandOff;
+                Environment.SetEnvironmentVariable("SCREENLINK_CONFIG_DIR", oldCfgDir);
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        /// <summary>目录里有没有「配置损坏」备份（screenlink.json.bad-*）。</summary>
+        private static bool HasCorruptBackup(string dir)
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, ServiceOptions.FileName + ".bad-*"))
+                    return true;
+            }
+            catch { }
+            return false;
         }
 
         private static void Report(ref int failed, bool ok, string what)

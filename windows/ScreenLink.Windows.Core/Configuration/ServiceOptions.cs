@@ -519,10 +519,12 @@ public static class OptionsStore
     {
         ServiceOptions result;
         bool recovered = false;
+        bool encryptedWithoutKey = false;
 
         // 每次 Load 重新算：上一次的警告不能泄漏到这一次（同一个进程里
         // 服务/代理会多次 Load，测试也会连续 Load）。
         LoadWarning = "";
+        LastLoadSucceeded = true;
 
         try
         {
@@ -539,16 +541,37 @@ public static class OptionsStore
                         // 没有密钥 = 还没解锁（或服务还没拿到交接的密钥）。
                         //   此时**不能**当成"配置损坏"去重置 —— 那会把用户设置全清了。
                         LoadWarning = "配置文件已加密，但当前进程没有密钥（界面需要解锁；服务需要拿到交接密钥）";
-                        return new ServiceOptions();
+                        encryptedWithoutKey = true;
+                        result = new ServiceOptions();
                     }
-                    byte[] plain = ConfigCrypto.DecryptFromFile(ConfigPath, key);
-                    string json = Encoding.UTF8.GetString(plain);
-                    result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
-                             ?? throw new JsonException("反序列化得到 null");
+                    else
+                    {
+                        try
+                        {
+                            byte[] plain = ConfigCrypto.DecryptFromFile(ConfigPath, key);
+                            string json = Encoding.UTF8.GetString(plain);
+                            result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
+                                     ?? throw new JsonException("反序列化得到 null");
+                        }
+                        catch (Exception ex)
+                        {
+                            // ⚠️⚠️ 解不开**不等于**文件坏了 —— 可能是密钥不对
+                            //    （用户换了密码 / 换了账户）或文件被改过。
+                            //    以前这里会掉进下面的"损坏恢复"分支：
+                            //    把用户的配置**改名备份**然后用默认值覆盖 ——
+                            //    配对码和 deviceId 全丢，所有平板都得重新配对。
+                            //    现在：只记警告，**一个字节都不动磁盘上的文件**。
+                            LoadWarning =
+                                $"配置文件已加密，但解密失败（{ex.GetType().Name}）—— " +
+                                "文件原样保留（密钥不匹配或文件被改过）";
+                            encryptedWithoutKey = true;
+                            result = new ServiceOptions();
+                        }
+                    }
                 }
                 else
                 {
-                    string json = File.ReadAllText(ConfigPath);
+                    string json = ReadAllTextShared(ConfigPath);
                     result = JsonSerializer.Deserialize<ServiceOptions>(json, JsonOptions)
                              ?? throw new JsonException("反序列化得到 null");
                 }
@@ -559,11 +582,20 @@ public static class OptionsStore
                 result = new ServiceOptions();
             }
         }
-        catch (Exception ex)
+        catch (JsonException ex)
         {
-            // ---- 解析失败：抢救 + 备份，不静默重置 ----
+            // ---- 真的解析不出来了：备份 + 抢救 + 重置 ----
             result = RecoverFromCorruptConfig(ex);
             recovered = true;
+        }
+        catch (Exception ex)
+        {
+            // ⚠️ I/O 层面的错误（共享冲突、权限、磁盘满……）**不能**当成"配置坏了"：
+            //    重置 = 把用户的设置全清掉。宁可这一轮用默认值继续跑，
+            //    也不能动用户的文件。
+            LoadWarning = $"读取配置文件失败（{ex.GetType().Name}）：{ex.Message} —— 文件原样保留";
+            encryptedWithoutKey = true;   // 同样**不要**写回
+            result = new ServiceOptions();
         }
 
         // ⚠️ 配对凭据必须**落盘**：服务、代理、界面是三个进程，
@@ -574,10 +606,32 @@ public static class OptionsStore
         // ⚠️ 从损坏配置恢复时**必须无条件写回**：否则目录里只剩一个 .bad 备份、
         //    没有当前配置 —— 用户看到"设置全丢了"，而下次启动又会当成首次启动
         //    再生成一套默认值（配对码还得再变一次）。
-        if (recovered || EnsurePairingCredentials(result)) TrySave(result);
+        //
+        // ⚠️⚠️ **加密但拿不到密钥**时**绝不能写回**：
+        //    这一轮拿到的是一份"空默认值"，写回去就等于
+        //    把用户的加密配置用默认值覆盖（= 清空设置 + 毁掉加密）。
+        if (!encryptedWithoutKey && (recovered || EnsurePairingCredentials(result)))
+        {
+            TrySave(result);
+        }
+
+        // ⚠️ "读不到配置"的两种情况都要标出来（返回的是空默认值，不是真配置）：
+        //    · 配置已加密但本进程没有密钥；
+        //    · 读文件时出了 I/O 错误。
+        LastLoadSucceeded = !encryptedWithoutKey;
 
         return result;
     }
+
+    /// <summary>
+    /// 上一次 <see cref="Load"/> 是否**真的读到了配置**。
+    ///
+    /// <para>false = 返回的是一份"空默认值"（配置已加密但本进程没有密钥 /
+    /// 或者读文件时出了 I/O 错误）。<b>调用方绝不能把它当成真实配置</b> ——
+    /// 拿去和"上一份配置"比差异，就会把默认值当成用户的修改应用下去
+    /// （实测症状：代理把采集源从"screen"改回默认的"session0"）。</para>
+    /// </summary>
+    public static bool LastLoadSucceeded { get; private set; } = true;
 
     /// <summary>
     /// 上一次 <see cref="Load"/> 是否从**损坏的配置文件**里恢复。
@@ -601,7 +655,7 @@ public static class OptionsStore
         string raw = "";
 
         // ① 先读原文（用于抢救凭据），再改名备份。
-        try { raw = File.ReadAllText(ConfigPath); } catch { }
+        try { raw = ReadAllTextShared(ConfigPath); } catch { }
 
         try
         {
@@ -717,18 +771,52 @@ public static class OptionsStore
                 return;
             }
 
+            // ⚠️⚠️ 盘上是**加密**配置、而本进程**没有密钥**时：
+            //    **绝不能写明文** —— 那会把用户的加密配置整个覆盖掉
+            //    （加密没了，设置也没了 —— 用户以为只是保存了个设置）。
+            //    这种情况只发生在"服务/代理还没拿到界面交接的密钥"的那几秒，
+            //    拿到密钥之后自然会写回加密版本。
+            if (ConfigCrypto.IsEncryptedFile(ConfigPath))
+            {
+                LastSaveWarning = "配置已加密但本进程没有密钥 —— 跳过保存（避免用明文覆盖加密配置）";
+                return;
+            }
+            LastSaveWarning = "";
+
             string tmp = ConfigPath + ".tmp";
             File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
             // File.Move(overwrite: true) 在 Windows 上是 MoveFileEx(REPLACE_EXISTING)
             // —— 单个文件系统操作，不会出现"目标文件短暂不存在"的窗口。
-            File.Move(tmp, ConfigPath, overwrite: true);
+            // ⚠️ 但它要求对目标文件有 DELETE 权限：别的进程正拿着这个文件
+            //    （服务/代理每秒都在读）时头几次会失败 —— AtomicFile 负责重试。
+            AtomicFile.Replace(tmp, ConfigPath);
         }
-        catch
+        catch (Exception ex)
         {
-            /* 配置目录不可写时忽略 */
+            LastSaveWarning = $"保存配置失败：{ex.GetType().Name}: {ex.Message}";
             try { File.Delete(ConfigPath + ".tmp"); } catch { }
         }
+    }
+
+    /// <summary>
+    /// 上一次 <see cref="TrySave"/> 为什么没写成（空 = 正常）。
+    /// 调用方（服务 / 代理）应该把它记进日志 —— 静默失败最难查。
+    /// </summary>
+    public static string LastSaveWarning { get; private set; } = "";
+
+    /// <summary>
+    /// 读文本文件，**允许别的进程同时改名**（见 <see cref="AtomicFile"/> 的说明）。
+    ///
+    /// ⚠️ 不能用 <c>File.ReadAllText</c>：它的共享模式不含 Delete，
+    ///    会让「写 .tmp 再改名」的原子替换失败。
+    /// </summary>
+    private static string ReadAllTextShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                     FileShare.ReadWrite | FileShare.Delete);
+        using var sr = new StreamReader(fs, Encoding.UTF8);
+        return sr.ReadToEnd();
     }
 
     // ================= 配置加密（配合「设置锁」）=================
@@ -754,7 +842,7 @@ public static class OptionsStore
         if (!File.Exists(ConfigPath)) return;
         if (ConfigCrypto.IsEncryptedFile(ConfigPath)) return;
 
-        string json = File.ReadAllText(ConfigPath);
+        string json = ReadAllTextShared(ConfigPath);
         ConfigCrypto.EncryptToFile(ConfigPath, Encoding.UTF8.GetBytes(json), _sessionKey);
     }
 
@@ -770,6 +858,6 @@ public static class OptionsStore
         byte[] plain = ConfigCrypto.DecryptFromFile(ConfigPath, _sessionKey);
         string tmp = ConfigPath + ".tmp";
         File.WriteAllText(tmp, Encoding.UTF8.GetString(plain), new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tmp, ConfigPath, overwrite: true);
+        AtomicFile.Replace(tmp, ConfigPath);
     }
 }

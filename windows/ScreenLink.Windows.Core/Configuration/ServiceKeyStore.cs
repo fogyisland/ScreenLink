@@ -35,11 +35,93 @@ namespace ScreenLink.Windows.Core.Configuration
         public static string KeyPath =>
             Path.Combine(OptionsStore.ConfigDirectory, SecureDirName, KeyFileName);
 
-        /// <summary>界面 → 服务的密钥交接文件（放在用户自己的 AppData 里）。</summary>
+        /// <summary>
+        /// 界面 → 服务的密钥交接文件（放在**用户自己的** AppData 里）。
+        ///
+        /// ⚠️ 为什么不能放在配置目录：交接文件里是**机器密钥包装过的配置密钥**，
+        ///    而 <c>CRYPTPROTECT_LOCAL_MACHINE</c> 的语义是
+        ///    "**本机任何账户**都能解开"（保护的是机器，不是用户）。
+        ///    ⇒ 谁读到那个文件，谁就能解开配置。
+        ///    配置目录对其他登录用户是**只读**的 → 放那儿等于把密钥送人。
+        ///    用户自己的 AppData 只有那个用户（+ SYSTEM / 管理员）能读 ✓。
+        /// </summary>
         public static string HandOffPath =>
+            HandOffPathOverride ??
             Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "ScreenLink", HandOffFileName);
+
+        /// <summary>
+        /// 交接文件的**覆盖路径**（测试 / 排障用；null = 用默认的）。
+        ///
+        /// ⚠️ 只有测试会设它 —— 生产代码里必须留 null，
+        ///    否则密钥会写到奇怪的地方去。
+        /// </summary>
+        public static string? HandOffPathOverride { get; set; }
+
+        /// <summary>
+        /// 服务侧要去找交接文件时，**所有可能的路径**。
+        ///
+        /// ⚠️ 关键点：**服务是 SYSTEM 进程**，
+        ///    它的 <c>Environment.GetFolderPath(LocalApplicationData)</c> 是
+        ///    <c>C:\Windows\System32\config\systemprofile\AppData\Local</c> ——
+        ///    **不是登录用户的 AppData**！
+        ///    所以服务只盯着自己的 LocalApplicationData 是**永远找不到**交接文件的
+        ///    （实测：交接文件躺在那儿，服务一直没捡走 → 服务/代理读不懂加密配置）。
+        ///
+        /// <para>⇒ 服务要按**配置拥有者的用户目录**去找：
+        ///    拥有者 SID 在 <c>HKLM\Software\ScreenLink\OwnerSid</c>，
+        ///    SID → 用户目录可以直接查注册表的 ProfileList（键名就是 SID）。</para>
+        /// </summary>
+        public static IReadOnlyList<string> HandOffSearchPaths()
+        {
+            var list = new List<string>();
+
+            // ① 拥有者的用户目录（界面就是它写的）
+            string? ownerSid = UiLock.OwnerSid;
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                string? profile = ResolveProfileDirBySid(ownerSid);
+                if (!string.IsNullOrEmpty(profile))
+                {
+                    list.Add(Path.Combine(profile, "AppData", "Local", "ScreenLink", HandOffFileName));
+                }
+            }
+
+            // ② 当前进程自己的 LocalApplicationData
+            //    （服务以 SYSTEM 跑时这条基本没用，但单元测试 / 同用户运行的进程靠它）
+            list.Add(HandOffPath);
+
+            return list;
+        }
+
+        /// <summary>
+        /// SID → 用户配置目录（<c>C:\Users\xxx</c>）。
+        ///
+        /// 注册表 <c>HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList</c>
+        /// 的**子键名就是 SID**，值 <c>ProfileImagePath</c> 是目录（带环境变量要展开）。
+        /// </summary>
+        public static string? ResolveProfileDirBySid(string sid)
+        {
+            if (string.IsNullOrWhiteSpace(sid)) return null;
+            try
+            {
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (key is null) return null;
+
+                using var sub = key.OpenSubKey(sid);
+                string? raw = sub?.GetValue("ProfileImagePath") as string;
+                if (string.IsNullOrEmpty(raw)) return null;
+
+                raw = Environment.ExpandEnvironmentVariables(raw);
+                return raw.TrimEnd('\\');
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         /// <summary>
         /// 写交接文件（界面设锁/改密码时调用）。
@@ -63,17 +145,26 @@ namespace ScreenLink.Windows.Core.Configuration
 
         /// <summary>
         /// 服务侧：捡起交接文件（写进 <see cref="KeyPath"/> 并删掉交接文件）。
+        ///
+        /// ⚠️ 要在**所有候选路径**里找（见 <see cref="HandOffSearchPaths"/>）——
+        ///    服务是 SYSTEM 进程，它自己的 LocalApplicationData 不是用户的。
         /// </summary>
         /// <returns>新拿到的密钥；没有交接文件 → null。</returns>
         public static byte[]? ConsumeHandOff()
         {
             try
             {
-                if (!File.Exists(HandOffPath)) return null;
-                byte[] blob = File.ReadAllBytes(HandOffPath);
+                string? path = null;
+                foreach (string candidate in HandOffSearchPaths())
+                {
+                    if (File.Exists(candidate)) { path = candidate; break; }
+                }
+                if (path is null) return null;
+
+                byte[] blob = File.ReadAllBytes(path);
                 byte[] key = Dpapi.Unprotect(blob, currentUser: false);
                 SaveKey(key);
-                try { File.Delete(HandOffPath); } catch { }
+                try { File.Delete(path); } catch { }
                 return key;
             }
             catch (Exception ex)
@@ -89,7 +180,7 @@ namespace ScreenLink.Windows.Core.Configuration
             try
             {
                 if (!File.Exists(KeyPath)) return null;
-                return Dpapi.Unprotect(File.ReadAllBytes(KeyPath), currentUser: false);
+                return Dpapi.Unprotect(ConfigCrypto.ReadAllBytesShared(KeyPath), currentUser: false);
             }
             catch
             {
@@ -97,7 +188,7 @@ namespace ScreenLink.Windows.Core.Configuration
             }
         }
 
-        /// <summary>服务侧：保存密钥（目录 ACL 收紧到 SYSTEM）。</summary>
+        /// <summary>服务侧：保存密钥（目录 ACL 收紧到 SYSTEM + 配置拥有者）。</summary>
         public static void SaveKey(byte[] key)
         {
             try
@@ -107,8 +198,8 @@ namespace ScreenLink.Windows.Core.Configuration
                 byte[] blob = Dpapi.Protect(key, currentUser: false);
                 string tmp = KeyPath + ".tmp";
                 File.WriteAllBytes(tmp, blob);
-                File.Move(tmp, KeyPath, overwrite: true);
-                RestrictToSystem(dir);
+                AtomicFile.Replace(tmp, KeyPath);
+                RestrictToSystemAndOwner(dir);
             }
             catch (Exception ex)
             {
@@ -122,8 +213,19 @@ namespace ScreenLink.Windows.Core.Configuration
             try { if (File.Exists(KeyPath)) File.Delete(KeyPath); } catch { }
         }
 
-        /// <summary>把目录 ACL 收紧到 SYSTEM（断开继承）。</summary>
-        private static void RestrictToSystem(string dir)
+        /// <summary>
+        /// 把目录 ACL 收紧到 **SYSTEM + 配置拥有者**（断开继承）。
+        ///
+        /// <para>为什么不是"只有 SYSTEM"：代理不一定跑在 SYSTEM 身份下 ——
+        /// 服务用 <c>WTSQueryUserToken + CreateProcessAsUser</c> 起它时，
+        /// 它是**登录用户**的身份（winlogon 那条 SYSTEM 路线只是兜底）。
+        /// 只有 SYSTEM 的话，代理就读不到密钥 → 读不懂加密配置 → 拿默认值当配置用。</para>
+        ///
+        /// <para>为什么拥有者能读是安全的：拥有者**就是设密码的那个人** ——
+        /// 他有密码、能自己解开配置，密钥给他读不增加任何风险。
+        /// 真正的边界是「**其他**登录用户读不到」✓。</para>
+        /// </summary>
+        private static void RestrictToSystemAndOwner(string dir)
         {
             try
             {
@@ -136,6 +238,23 @@ namespace ScreenLink.Windows.Core.Configuration
                     InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                     PropagationFlags.None,
                     AccessControlType.Allow));
+
+                // 拥有者：只读（够用了 —— 他本来就有密码）
+                string? ownerSid = UiLock.OwnerSid;
+                if (!string.IsNullOrWhiteSpace(ownerSid))
+                {
+                    try
+                    {
+                        acl.AddAccessRule(new FileSystemAccessRule(
+                            new SecurityIdentifier(ownerSid),
+                            FileSystemRights.Read | FileSystemRights.Synchronize,
+                            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                            PropagationFlags.None,
+                            AccessControlType.Allow));
+                    }
+                    catch { /* SID 解析不了就只留 SYSTEM */ }
+                }
+
                 new DirectoryInfo(dir).SetAccessControl(acl);
             }
             catch (Exception ex)

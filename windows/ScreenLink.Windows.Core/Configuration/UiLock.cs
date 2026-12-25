@@ -93,13 +93,19 @@ namespace ScreenLink.Windows.Core.Configuration
         /// <summary>
         /// 设置或修改锁（调用者必须是拥有者）。
         ///
-        /// 顺带做两件事：
+        /// <para>顺带做两件事：
         ///   1. 生成一把新的**配置密钥**，把当前配置用新密钥加密落盘；
-        ///   2. 把密钥的机器包装**交接给服务**（服务/代理照常能读配置）。
+        ///   2. 把密钥的机器包装**交接给服务**（服务/代理照常能读配置）。</para>
+        ///
+        /// <para>⚠️ <b>顺序很重要</b>：先加密配置、**再**写锁文件。
+        ///    反过来的话，一旦"加密配置"这一步失败（比如文件正被服务占用），
+        ///    就会留下"**锁已启用、配置却是明文**"的状态 ——
+        ///    界面要密码了，可配置在盘上还是明文，等于白设。</para>
         /// </summary>
         public static bool Set(string password)
         {
             if (string.IsNullOrEmpty(password)) return false;
+            LastError = "";
             try
             {
                 byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
@@ -122,16 +128,29 @@ namespace ScreenLink.Windows.Core.Configuration
                 byte[] plain = JsonSerializer.SerializeToUtf8Bytes(record);
                 byte[] cipher = Dpapi.Protect(plain, currentUser: true);
 
-                string? dir = Path.GetDirectoryName(LockPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllBytes(LockPath, cipher);
-
-                // ① 用新密钥把当前配置加密落盘（明文配置从此不再留在盘上）
+                // ① 先用新密钥把当前配置加密落盘（明文配置从此不再留在盘上）
                 _configKey = configKey;
                 OptionsStore.SetSessionKey(configKey);
                 OptionsStore.EncryptCurrentConfigInPlace();
 
-                // ② 把密钥交给服务（机器包装 + SYSTEM 专属目录）
+                // ② 再写锁文件（写失败就把配置还原成明文，别留下半拉子的状态）
+                string? dir = Path.GetDirectoryName(LockPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = LockPath + ".tmp";
+                File.WriteAllBytes(tmp, cipher);
+                try
+                {
+                    AtomicFile.Replace(tmp, LockPath);
+                }
+                catch
+                {
+                    OptionsStore.DecryptCurrentConfigInPlace();
+                    OptionsStore.SetSessionKey(null);
+                    _configKey = null;
+                    throw;
+                }
+
+                // ③ 把密钥交给服务（机器包装 + SYSTEM 专属目录）
                 ServiceKeyStore.PublishHandOff(configKey);
 
                 IsUnlocked = true;
@@ -139,17 +158,38 @@ namespace ScreenLink.Windows.Core.Configuration
             }
             catch (Exception ex)
             {
+                LastError = $"{ex.GetType().Name}: {ex.Message}";
                 System.Diagnostics.Debug.WriteLine($"[UiLock] 设置锁失败: {ex.Message}");
                 return false;
             }
         }
 
-        /// <summary>移除锁（调用者必须是拥有者）：配置还原成明文。</summary>
-        public static bool Clear()
+        /// <summary>上一次 <see cref="Set"/> / <see cref="Clear"/> 失败的原因（空 = 正常）。</summary>
+        public static string LastError { get; private set; } = "";
+
+        /// <summary>
+        /// 移除锁（调用者必须是拥有者）：配置还原成明文。
+        ///
+        /// <para>⚠️ <b>必须给对密码</b>：配置是用「密码派生的密钥」加密的，
+        ///    没有正确的密码就解不开 —— 解不开还硬删锁文件，
+        ///    等于把配置**永久锁死**（谁都读不了，包括服务）。</para>
+        /// </summary>
+        public static bool Clear(string? password)
         {
+            LastError = "";
             try
             {
-                // 配置先解密回明文（用当前的会话密钥）
+                // ① 先验密码（Unlock 成功 = 拿到了配置密钥）
+                if (IsEnabled)
+                {
+                    if (string.IsNullOrEmpty(password) || !Unlock(password))
+                    {
+                        LastError = "密码不对 —— 配置是用这个密码派生的密钥加密的，解不开就不能移除锁";
+                        return false;
+                    }
+                }
+
+                // ② 配置先解密回明文（用当前的会话密钥）
                 OptionsStore.DecryptCurrentConfigInPlace();
                 OptionsStore.SetSessionKey(null);
                 _configKey = null;
@@ -164,6 +204,7 @@ namespace ScreenLink.Windows.Core.Configuration
             }
             catch (Exception ex)
             {
+                LastError = $"{ex.GetType().Name}: {ex.Message}";
                 System.Diagnostics.Debug.WriteLine($"[UiLock] 移除锁失败: {ex.Message}");
                 return false;
             }
