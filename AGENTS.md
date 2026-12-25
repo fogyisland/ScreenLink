@@ -120,6 +120,50 @@ WiX v6 上 `[!StringId]` 解析出来是**空串** —— 控件文字、窗口�
   → `AppSearch` 找到就进**维护对话框**（修复 / 卸载），找不到才进欢迎页。
 - 同版本重装 = 维护（修复）；跨版本 = `MajorUpgrade` 升级。
 
+### ⚠️⚠️ Error 1920：服务"已标记为删除"时建不了同名服务（2026-12-25 实测炸过一次）
+
+**现象**：装新版 MSI → `msiexec` 返回 **1603**，日志里是
+
+```
+Error 1920. 错误 1920: 无法安装服务 ScreenLink。
+确保所有必要文件都已安装并正确配置，且未被标记为删除。
+```
+
+**更惨的是回滚**：MSI 的 `MajorUpgrade` 会**先卸掉旧版本**，
+新版本又因为 1920 装不上 → 回滚只能把"半装"状态清干净 →
+**结果 Program Files 空了、服务没了、卸载注册项也没了**（等于没装过）。
+
+**根因链**（MSI 日志里能看得很清楚）：
+
+```
+16:58:15  RemoveLegacyService（自定义动作，删旧服务）
+16:58:16  ServiceControl(ScreenLink, Action=1 = Stop, Wait=1)
+16:59:35  ← 79 秒后失败（1920）
+```
+
+`sc delete` 只是"**标记删除**"：服务进程还活着的时候，SCM 里那条记录
+一直占着**服务名**。而 MSI 的 `ServiceInstall` 要建**同名**服务 →
+名字被占 → 1920。
+
+⚠️ 我们的服务进程**停得很慢**（有些常驻线程退不干净，SCM 要等很久才强杀），
+所以这个窗口特别大。
+
+**修法（三处都要有，缺一处就还会炸）**：
+
+1. `ServiceInstaller.RemoveService`（MSI 自定义动作 `RemoveLegacyService` 调的）：
+   * `sc delete` 报 **1072 / "已标记为删除"** 时**不算失败**（那是"正在删"）；
+   * 然后**等它真正消失**（`sc query` 失败）；
+   * 还在 → **强杀 `ScreenLink.Service.exe`** → 再等
+     （SCM 里"标记删除"的服务要等**进程退出**才消失，SCM 超时后也是这么干的）。
+2. `tools\deploy-msi.ps1`：装之前**等 `sc query ScreenLink` 失败**
+   （不只是等 `Status = Stopped`），超时就杀进程。
+   ⚠️ 停成 `StopPending` 是不够的 —— 那时候名字还占着。
+3. 卸载旧包（1638 分支）之后**同样要等**。
+
+> ⚠️ 为什么 `RemoveLegacyService` 这个自定义动作的位置很关键：
+> 它必须排在 `InstallServices` **之前**（MSI 会在 `MajorUpgrade` 卸旧包
+> 之后才建新服务）—— 正好就是"旧服务名还占着"的那个窗口。
+
 ### ⚠️ 装之前必须顶掉旧版留下的同名服务
 
 MSI 的 `ServiceInstall` 遇到**同名服务**会直接失败（1073）。旧版（Inno Setup / 手工

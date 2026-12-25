@@ -132,33 +132,6 @@ public partial class App : System.Windows.Application
             return;
         }
 
-        // ---- 设置锁：启用后**必须先输入密码**才能打开界面 ----
-        // ⚠️ 必须在建主窗口之前（StartupUri 是在 OnStartup 返回后才建 MainWindow 的）。
-        //    密码不对 / 用户取消 → 直接退出，界面一点都不给看。
-        //    解锁成功后进程里就有了配置密钥 → 主界面读配置是明文（内存里），
-        //    盘上的 screenlink.json 仍然是加密的。
-        //
-        // ⚠️ **托盘实例（--tray）不在这里拦**：它是代理自动拉起的（开机自启），
-        //    开机就弹密码框 = 每次登录都要输一次密码，太烦人。
-        //    托盘实例保持"锁定"状态，等用户**真的要看界面**时再要密码
-        //    （MainWindow.ShowFromTray 里拦）—— 双击打开照样要密码 ✓。
-        if (!StartInTray &&
-            ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled &&
-            !ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked)
-        {
-            string? pwd = PasswordPromptWindow.Ask(null);
-            if (pwd is null || !ScreenLink.Windows.Core.Configuration.UiLock.Unlock(pwd))
-            {
-                // 密码不对（或用户取消）→ 不进界面
-                Environment.Exit(0);
-                return;
-            }
-
-            // 解锁成功 → 立刻把配置密钥交接给服务（服务/代理是 SYSTEM，
-            // 拿不到用户的密码；没有这把密钥它们读不懂加密后的配置）。
-            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
-        }
-
         // ---- 单实例 ----
         bool createdNew;
         _instanceMutex = new Mutex(false, InstanceMutexName, out createdNew);
@@ -178,6 +151,40 @@ public partial class App : System.Windows.Application
             // 拿到了（上次是异常退出的，锁被"遗弃"）→ 我们就是主人。
             try { isOwner = _instanceMutex.WaitOne(0, false); }
             catch (AbandonedMutexException) { isOwner = true; }
+        }
+
+        // ---- 设置锁：启用后**必须先输入密码**才能打开界面 ----
+        // ⚠️ 必须在建主窗口之前（StartupUri 是在 OnStartup 返回后才建 MainWindow 的）。
+        //    密码不对 / 用户取消 → 直接退出，界面一点都不给看。
+        //    解锁成功后进程里就有了配置密钥 → 主界面读配置是明文（内存里），
+        //    盘上的 screenlink.json 仍然是加密的。
+        //
+        // ⚠️ **必须放在单实例判定之后**：双击图标时，如果托盘实例已经在跑，
+        //    新起的这个进程会走"通知已有实例显示窗口"这条路然后退出。
+        //    要是这里先弹密码框，用户就会看到**两个**密码框
+        //    （新进程一个、托盘实例被通知后又弹一个）——
+        //    而新进程那个输完也只是白输（它马上要退）。
+        //    ⇒ 只有**持锁的那个进程**才弹密码框。
+        //
+        // ⚠️ **托盘实例（--tray）不在这里拦**：它是代理自动拉起的（开机自启），
+        //    开机就弹密码框 = 每次登录都要输一次密码，太烦人。
+        //    托盘实例保持"锁定"状态，等用户**真的要看界面**时再要密码
+        //    （MainWindow.ShowFromTray 里拦）—— 双击打开照样要密码 ✓。
+        if (isOwner && !StartInTray &&
+            ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled &&
+            !ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked)
+        {
+            string? pwd = PasswordPromptWindow.Ask(null);
+            if (pwd is null || !ScreenLink.Windows.Core.Configuration.UiLock.Unlock(pwd))
+            {
+                // 密码不对（或用户取消）→ 不进界面
+                Environment.Exit(0);
+                return;
+            }
+
+            // 解锁成功 → 立刻把配置密钥交接给服务（服务/代理是 SYSTEM，
+            // 拿不到用户的密码；没有这把密钥它们读不懂加密后的配置）。
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
         }
 
         if (!isOwner)

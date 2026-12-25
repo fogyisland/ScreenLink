@@ -303,14 +303,64 @@ public static class ServiceInstaller
         }
 
         var (code, output) = RunSc("delete " + ServiceName);
-        if (code != 0)
+
+        // ⚠️⚠️ `sc delete` 对**已经被标记删除**的服务会报错（1072 /
+        //    "已标记为删除"）—— 那**不是失败**，而是"正在删，等进程退出"。
+        //    以前这里一律当失败返回 → MSI 接着去建同名服务 →
+        //    **Error 1920**（"服务已被标记为删除"）→ 整个安装回滚。
+        //    （2026-12-25 实测踩过：装完什么都没了。）
+        if (code != 0 && !IsMarkedForDelete(output))
             return new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", code, output.Trim()));
 
-        // sc delete 只是"标记删除"：进程退出后服务才真正消失
-        WaitServiceDeleted(TimeSpan.FromSeconds(15));
+        // 等它**真正消失**（进程退出 + 最后一个句柄关闭）
+        WaitServiceDeleted(TimeSpan.FromSeconds(20));
+
+        if (IsInstalled())
+        {
+            // ⚠️ 还在 —— 通常是**服务进程赖着不走**（它有些常驻线程退不干净）。
+            //    SCM 里"标记删除"的服务要等**进程退出**才真正消失，
+            //    所以这里只能把进程杀掉（SCM 超时之后也是这么干的）。
+            KillServiceProcess();
+            WaitServiceDeleted(TimeSpan.FromSeconds(10));
+        }
+
         return IsInstalled()
             ? new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", -1, Loc.Get("Svc_Err_ServiceStillThere")))
             : new InstallResult(true, Loc.Get("Svc_Ok_Uninstalled"));
+    }
+
+    /// <summary>
+    /// `sc` 的输出是不是"服务已被标记为删除"（1072）。
+    /// </summary>
+    private static bool IsMarkedForDelete(string scOutput)
+    {
+        if (string.IsNullOrEmpty(scOutput)) return false;
+        return scOutput.Contains("1072")
+            || scOutput.Contains("标记为删除")
+            || scOutput.Contains("标记为删除。")
+            || scOutput.Contains("marked for deletion", StringComparison.OrdinalIgnoreCase)
+            || scOutput.Contains("MARKED_FOR_DELETE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 强杀服务进程（<c>ScreenLink.Service.exe</c>）。
+    ///
+    /// <para>⚠️ 只在"服务已标记删除、但进程还不退出"时用 ——
+    /// SCM 里"标记删除"的服务要等**进程退出**才真正消失，
+    /// 而 MSI 紧接着就要建同名服务（Error 1920）。</para>
+    /// </summary>
+    private static void KillServiceProcess()
+    {
+        try
+        {
+            var procs = Process.GetProcessesByName("ScreenLink.Service");
+            foreach (var p in procs)
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                try { p.WaitForExit(5000); } catch { }
+            }
+        }
+        catch { }
     }
 
     // ─────────────────────────────────────────────────────────────
