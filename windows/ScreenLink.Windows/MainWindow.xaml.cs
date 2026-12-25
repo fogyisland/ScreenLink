@@ -139,6 +139,8 @@ public partial class MainWindow : Window
         _tray.FileTransferRequested += ShowFileTransfer;
         _tray.OpenLogFolderRequested += OpenLogFolder;
         _tray.UiLockRequested += ShowUiLockWindow;
+    // 审计日志（谁连过、什么时候、连了多久、配对成没成功）
+    _tray.AuditLogRequested += () => ShowAuditLogWindow();
         _tray.ToggleServiceRequested += ToggleService;
         // 托盘右键「转换为辅助屏幕（USB-C）」/「连接到」—— 不用打开主窗口
         _tray.ExtendDisplayRequested += () => _ = OnTrayExtendDisplayAsync();
@@ -1884,6 +1886,21 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             AppendLog(Loc.Get("Main_Log_LockWindowFailed", ex.Message));
+        }
+    }
+
+    /// <summary>打开「审计日志」窗口（只读）。</summary>
+    private void ShowAuditLogWindow()
+    {
+        try
+        {
+            var win = new AuditLogWindow();
+            if (IsLoaded && IsVisible) win.Owner = this;
+            win.Show();
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_AuditWindowFailed", ex.Message));
         }
     }
 

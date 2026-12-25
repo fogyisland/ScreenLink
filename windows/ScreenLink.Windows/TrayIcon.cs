@@ -61,6 +61,7 @@ public sealed partial class TrayIcon : IDisposable
     private readonly ToolStripMenuItem _fileTransferItem;
     private readonly ToolStripMenuItem _logItem;
     private readonly ToolStripMenuItem _uiLockItem;
+    private readonly ToolStripMenuItem _auditLogItem;
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly ToolStripMenuItem _installItem;
     private readonly ToolStripMenuItem _startItem;
@@ -114,6 +115,9 @@ public sealed partial class TrayIcon : IDisposable
     /// <summary>打开「设置锁」窗口。</summary>
     public event Action? UiLockRequested;
 
+    /// <summary>打开「审计日志」窗口。</summary>
+    public event Action? AuditLogRequested;
+
     public TrayIcon()
     {
         _status = Loc.Get("Tray_Status_Starting");
@@ -138,6 +142,9 @@ public sealed partial class TrayIcon : IDisposable
 
         _uiLockItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_UiLock"));
         _uiLockItem.Click += (_, _) => UiLockRequested?.Invoke();
+
+        _auditLogItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_AuditLog"));
+        _auditLogItem.Click += (_, _) => AuditLogRequested?.Invoke();
 
         _installItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Install"));
         _installItem.Click += (_, _) => InstallServiceRequested?.Invoke();
@@ -172,6 +179,7 @@ public sealed partial class TrayIcon : IDisposable
         menu.Items.Add(_fileTransferItem);
         menu.Items.Add(_logItem);
         menu.Items.Add(_uiLockItem);
+        menu.Items.Add(_auditLogItem);
         menu.Items.Add(_autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_installItem);
@@ -229,6 +237,7 @@ public sealed partial class TrayIcon : IDisposable
         try
         {
             _showItem.Text = Loc.Get("Tray_Menu_ShowMain");
+        _auditLogItem.Text = Loc.Get("Tray_Menu_AuditLog");
             _extendItem.Text = Loc.Get("Tray_Menu_Extend");
             _connectItem.Text = Loc.Get("Tray_Menu_Connect");
             _fileTransferItem.Text = Loc.Get("Tray_Menu_FileTransfer");

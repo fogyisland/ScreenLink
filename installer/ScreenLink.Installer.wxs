@@ -156,6 +156,9 @@
     <!-- 可选驱动：虚拟显示器（默认装，和 Inno 安装器一致）/ 虚拟 HID（默认不装）。只在"为整台计算机安装"时有意义 -->
     <Property Id="INSTALLVDD" Value="1" Secure="yes" />
     <Property Id="INSTALLHID" Value="0" Secure="yes" />
+    <!-- 卸载时**连配置一起删**（msiexec /x {产品码} REMOVECONFIG=1）。
+         默认 0 = 保留配置（删了配对码/deviceId，平板得重新配对）。 -->
+    <Property Id="REMOVECONFIG" Value="0" Secure="yes" />
     <Property Id="MAINTENANCEACTION" Value="1" Secure="yes" />
     <Property Id="EULAACCEPTED" Secure="yes" />
     <Property Id="LAUNCHAPPONEXIT" Value="1" />
@@ -352,9 +355,33 @@
                   Impersonate="no"
                   Return="ignore" />
 
+    <!--
+        彻底清配置（卸载时）。
+
+        默认**不删**配置 —— 删了配对码和 deviceId 就没了，平板要重新配对。
+        想要"连配置一起清"的干净卸载，用：
+            msiexec /x {产品码} REMOVECONFIG=1
+        或者跑 tools\clean-uninstall.ps1（还顺带清平板端）。
+
+        删的东西：%ProgramData%\ScreenLink 整棵目录 ——
+        配置（screenlink.json）、设置锁（ui-lock.dat）、服务侧密钥（svc\key.dat）、
+        日志、会话目录、已配对平板名单。
+
+        排在 InstallServices 之后：那时服务已经被删掉了（文件不会被占用）；
+        又排在 RemoveFiles 之前：这时候 exe 还在，worker 跑得起来。
+    -->
+    <CustomAction Id="RemoveConfigData"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot; --clean-config'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="RemoveLegacyService" Before="InstallServices" Condition="ALLUSERS = &quot;1&quot;" />
       <Custom Action="RemoveMachineInstallMarker" Before="RemoveRegistryValues" Condition="REMOVE = &quot;ALL&quot; AND ALLUSERS = &quot;1&quot;" />
+      <Custom Action="RemoveConfigData" After="InstallServices"
+              Condition="REMOVE = &quot;ALL&quot; AND ALLUSERS = &quot;1&quot; AND REMOVECONFIG = &quot;1&quot;" />
       <!-- 可选驱动：程序自己的 worker（和界面里「安装驱动」按钮走同一条代码），装完文件就装。
            Return="ignore"：驱动装不上（比如 HVCI 拒绝签名）不该让整个安装失败，用户还能在界面里再试。 -->
       <Custom Action="InstallVirtualDisplayDriver" After="InstallFiles" Condition="ALLUSERS = &quot;1&quot; AND INSTALLVDD = &quot;1&quot;" />

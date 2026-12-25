@@ -346,12 +346,40 @@ public sealed class ScreenLinkWorker : BackgroundService
         // WinSta0\Default 就能抓到"以服务运行的程序"的画面 ——
         // 不需要跨会话、不需要用户登录。
         // （Session 0 无 DWM，所以只能用 GDI 采集。）
-        if (_options.Enabled && _options.Source.Equals("session0", StringComparison.OrdinalIgnoreCase))
+        // ===== 模式总控：session0 ↔ 代理模式，可随配置热切换 =====
+        //
+        // 为什么要"总控"而不是"一次性选模式"：
+        //   session0 模式原先是直接 return 掉的 → 主循环（重读配置 / 起 Agent /
+        //   取密钥）**永远不跑** → 用户在界面里改采集源也不生效，Agent 也起不来，
+        //   只能重启服务。
+        //   （还有一个死锁：配置读不出来 → 退回默认值 session0 → 进这条路 →
+        //     永远拿不到密钥。）
+        while (!stoppingToken.IsCancellationRequested)
         {
-            await RunSession0ModeAsync(stoppingToken);
-            return;
-        }
+            RefreshServiceConfigKey();
 
+            bool wantSession0 = _options.Enabled &&
+                _options.Source.Equals("session0", StringComparison.OrdinalIgnoreCase);
+
+            if (wantSession0)
+            {
+                // session0 采集路径：内部盯着配置，变了就 return
+                await RunSession0ModeAsync(stoppingToken);
+                continue;   // 重新判断模式
+            }
+
+            // 代理模式：内部盯着配置，变了就 return
+            await RunAgentModeAsync(stoppingToken);
+        }
+    }
+
+    /// <summary>
+    /// 代理模式（跨会话采集）的主循环。
+    ///
+    /// 返回条件：配置改成了 session0（或停用投屏）→ 交回模式总控去切换。
+    /// </summary>
+    private async Task RunAgentModeAsync(CancellationToken stoppingToken)
+    {
         // 每秒检查一次 Agent 状态与用户会话
         // （TigerVNC 的服务也是 1 秒一轮：控制台会话变了要立刻把服务器搬过去）
         int tick = 0;
@@ -437,6 +465,15 @@ public sealed class ScreenLinkWorker : BackgroundService
                 // 配置热重载：用户在主界面改了「启用/停用」「锁不锁会话」等服务端的项，
                 // 以前要重启服务才生效（实际是永远不生效）。
                 ReloadOptions();
+
+                // 配置改成了 session0（或停用投屏）→ 退出代理模式，
+                // 回模式总控去切（否则这一路会一直跑，配置改了也不生效）。
+                if (!_options.Enabled ||
+                    _options.Source.Equals("session0", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteLog("配置已切到 session0（或停用投屏），退出代理模式");
+                    return;
+                }
 
                 try
                 {
@@ -793,6 +830,15 @@ public sealed class ScreenLinkWorker : BackgroundService
                     EnsureConfigKeyDirectory();
                     RefreshServiceConfigKey();
                     ReloadOptions();
+
+                    // 配置已经不是 session0 了（或停用投屏）→
+                    // 退出这条路径，让主流程去切模式。
+                    if (!_options.Enabled ||
+                        !_options.Source.Equals("session0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        WriteLog("配置已切出 session0 模式，退出 session0 采集路径");
+                        return;
+                    }
                 }
 
                 // 目标窗口可能稍后才出现（服务刚启动、别的服务刚起），

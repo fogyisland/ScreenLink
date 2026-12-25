@@ -8,6 +8,7 @@ using ScreenLink.Windows.Core.Input;
 using ScreenLink.Windows.Core.Media;
 using ScreenLink.Windows.Core.Protocol;
 using ScreenLink.Windows.Core.Transport;
+using ScreenLink.Windows.Core.Diagnostics;
 
 namespace ScreenLink.Windows.Core;
 
@@ -271,6 +272,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             // usb 模式（ActiveTransport 在这里也一律是 "wifi"）。
             ApplyPairing(_link, usb: false);
 
+            // 审计：来源先填好（配对事件就发生在 AttachClientAsync 里面）
+            _auditConnectedAt = DateTime.Now;
+            _auditRemote = who;
+            _auditTransport = "wifi";
+
             await _link.AttachClientAsync(client, ct);
 
             // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉。
@@ -287,6 +293,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             catch { }
 
             Log?.Invoke($"平板主动连入（{who}），开始推流");
+
+            // 审计：谁连进来了（来源 IP / 连接时间）
+            ConnectionAudit.Connect("wifi", who, _link.DeviceName, _link.IsAuthenticated);
 
             await SendSessionListAsync(ct);
             // ⚠️ 平板主动连入也必须发显示器列表 —— 以前漏了这一行，
@@ -317,6 +326,14 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             _link.Disconnect();
             ActiveTransport = "";
 
+            // 审计：断开（带连接时长）
+            if (_auditConnectedAt != DateTime.MinValue)
+            {
+                ConnectionAudit.Disconnect(_auditTransport, _auditRemote, _link.DeviceName,
+                    DateTime.UtcNow - _auditConnectedAt, null);
+                _auditConnectedAt = DateTime.MinValue;
+            }
+
             // 重新挂一个 accept：这条连接已经用掉了
             if (_listener is not null) _pendingAccept = AcceptAsync(_listener);
         }
@@ -324,6 +341,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     private readonly AdbTunnel _adb;
     private readonly LinkSession _link = new();
+
+    // ---- 审计日志（连接建立/断开）----
+    private DateTime _auditConnectedAt = DateTime.MinValue;
+    private string _auditRemote = "";
+    private string _auditTransport = "-";
 
     // ------------------------------------------------------------------
     // 配对认证（协议 v2）
@@ -349,6 +371,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// 主链路和副屏都会走这里 —— 用户最需要知道的是"为什么连不上"。
     /// </summary>
     public event Action<LinkSession.AuthFailureKind, string>? AuthFailed;
+
+
+    /// <summary>把认证失败的分类转成人能看懂的文字（审计日志用）。</summary>
+    private static string DescribeAuthFailure(LinkSession.AuthFailureKind kind) =>
+        kind switch
+        {
+            LinkSession.AuthFailureKind.NotPaired => "设备未配对（配对码不对或设备清除了记录）",
+            LinkSession.AuthFailureKind.KeyMismatch => "密钥不匹配（配对码错了）",
+            _ => "认证失败",
+        };
 
     /// <summary>
     /// 给一条链路配上认证参数（**每次连接之前**都要调）。
@@ -1497,12 +1529,22 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         {
             LastAuthFailure = _link.LastAuthFailure;
             Log?.Invoke($"配对认证失败: {message}");
+
+            // 审计：配对（匹配）失败 —— 谁、从哪、为什么
+            ConnectionAudit.Pairing(_auditRemote.Length > 0 ? _auditRemote : PrimaryAddress,
+                null, false, DescribeAuthFailure(_link.LastAuthFailure));
+
             AuthFailed?.Invoke(_link.LastAuthFailure, message);
         };
 
         _link.DeviceInfoReceived += (name, w, h) =>        {
             bool changed = w != DeviceScreenWidth || h != DeviceScreenHeight;
             DeviceName = name;
+
+            // 审计：配对（匹配）成功
+            ConnectionAudit.Pairing(_auditRemote.Length > 0 ? _auditRemote : PrimaryAddress,
+                name, true, null);
+
             DeviceScreenWidth = w;
             DeviceScreenHeight = h;
             DeviceInfoReceived?.Invoke(name, w, h);
@@ -1823,8 +1865,15 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 try
                 {
                     // 4. 连接并持续推流
+                    // 审计：来源先填好（配对事件就发生在 ConnectAsync 里面）
+                    _auditConnectedAt = DateTime.Now;
+                    _auditRemote = $"127.0.0.1:{localPort}";
+                    _auditTransport = "usb";
+
                     await _link.ConnectAsync(localPort, ct);
                     Log?.Invoke("已连接平板端，开始推流（USB）");
+
+                    ConnectionAudit.Connect("usb", _auditRemote, _link.DeviceName, true);
 
                     // 4.1 平板分辨率：优先用平板端上报的（旧版本没有就问 adb）
                     await EnsureDeviceScreenSizeAsync(serial, ct);
@@ -1845,6 +1894,14 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 }
                 finally
                 {
+                    // 审计：断开（带连接时长）
+                    if (_auditConnectedAt != DateTime.MinValue)
+                    {
+                        ConnectionAudit.Disconnect(_auditTransport, _auditRemote, _link.DeviceName,
+                            DateTime.UtcNow - _auditConnectedAt, null);
+                        _auditConnectedAt = DateTime.MinValue;
+                    }
+
                     // 没在推流就别再读屏了 ——
                     // 采集线程是常驻的，不暂停的话**没人看的时候也在满负荷读屏**
                     // （实测白白吃掉 1.3 个核）。

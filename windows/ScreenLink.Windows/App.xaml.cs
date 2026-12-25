@@ -114,6 +114,35 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // ---- 提权子进程（彻底清配置）----
+        // 卸载时用（MSI 的 REMOVECONFIG=1）：删掉 %ProgramData%\ScreenLink 整棵目录
+        // —— 配置、设置锁、服务侧密钥、日志、会话目录、配对名单……全清。
+        if (e.Args.Any(a => string.Equals(a, "--clean-config", StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.Exit(ScreenLink.Windows.Core.Configuration.ConfigCleaner.RunWorker());
+            return;
+        }
+
+        // ---- 「审计日志」窗口（--audit-log）----
+        // 排障用：直接开审计日志窗口（谁连过、什么时候、连了多久、配对结果）。
+        // 和 --ui-lock 一样**不走单实例**（它是独立的小窗）。
+        if (e.Args.Any(a => string.Equals(a, "--audit-log", StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var auditWindow = new AuditLogWindow();
+                // ⚠️ 必须用模态：Show() 之后紧跟 Environment.Exit(0) 会把窗口一起带走
+                //    （进程一退，窗口就没了 —— 踩过）。
+                auditWindow.ShowDialog();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("[App] 打开审计日志窗口失败: " + ex.Message);
+            }
+            Environment.Exit(0);
+            return;
+        }
+
         // ---- 「设置锁」窗口（--ui-lock）----
         // ⚠️ 它**不走单实例**：锁窗口是独立的小窗，跟主界面并存没关系；
         //    而且排障时经常需要在主界面已经开着的情况下单独打开它。

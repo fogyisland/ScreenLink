@@ -3377,12 +3377,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val userBox = android.widget.EditText(this).apply {
             hint = getString(R.string.logon_user_hint)
             setSingleLine()
+            // 让输入框先拿到焦点（否则初始焦点在按钮上）
+            isFocusableInTouchMode = true
+            requestFocus()
         }
         val pwdBox = android.widget.EditText(this).apply {
             hint = getString(R.string.logon_pwd_hint)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine()
+            // 密码框按回车 = 确定（见下面的注释）
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
         }
         layout.addView(userBox)
         layout.addView(pwdBox)
@@ -3401,6 +3406,24 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             }
             .setNegativeButton(getString(R.string.action_cancel), null)
             .show()
+
+        // ⚠️ 输入法的「回车」必须落到**确定**上（同配对码对话框）：
+        //    默认焦点可能落在「取消」上 → 回车＝取消。
+        val okButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        okButton.isFocusable = false
+        dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).isFocusable = false
+        pwdBox.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED
+            ) {
+                okButton.performClick()
+                true
+            } else {
+                false
+            }
+        }
+        userBox.requestFocus()
 
         // ⚠️ 必须加 FLAG_SECURE —— 不加的话：
         //   ① 系统截屏/录屏（以及 adb shell screencap）会把**明文密码**拍进去；
@@ -4096,9 +4119,16 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(android.text.InputFilter.LengthFilter(6))
             setSingleLine()
+            // ⚠️ 输入法的「回车」= IME_ACTION_DONE。
+            //    不显式声明的话，按回车会走对话框的**默认按钮**，
+            //    而这里默认焦点常常落在「取消」上 → 回车＝取消（用户实测踩到过）。
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
             textSize = 22f
             gravity = android.view.Gravity.CENTER
             letterSpacing = 0.35f
+            // 让输入框**先拿到焦点**（否则初始焦点在按钮上，回车会点「取消」）
+            isFocusableInTouchMode = true
+            requestFocus()
         }
         layout.addView(codeBox)
 
@@ -4112,7 +4142,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         dialog.setOnShowListener {
             // 自己接管"确定"：输错了**不关窗**（关了用户还要重新等重连）
-            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val okButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            okButton.setOnClickListener {
                 val code = codeBox.text?.toString()?.trim().orEmpty()
                 if (!com.screenlink.android.net.LinkAuth.isValidCode(code)) {
                     codeBox.error = getString(R.string.auth_code_invalid)
@@ -4138,6 +4169,33 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     Toast.LENGTH_SHORT
                 ).show()
             }
+
+            // ⚠️ 输入法的「回车」必须落到**确定**上：
+            //    AlertDialog 的默认按钮不一定是 positive（焦点可能在「取消」上），
+            //    而这个对话框的 positive 是我们**自己接管**的（输错不关窗），
+            //    默认行为（回车 = 直接 dismiss）就等于"输了码什么都没发生"。
+            //    ⇒ 显式把 IME 的回车转成"点确定"。
+            codeBox.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED
+                ) {
+                    okButton.performClick()
+                    true
+                } else {
+                    false
+                }
+            }
+
+            // 按钮不吃焦点：回车/方向键不该落到「取消」上
+            okButton.isFocusable = false
+            dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).isFocusable = false
+
+            // 输入框先拿到焦点 + 弹出键盘
+            codeBox.requestFocus()
+            dialog.window?.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+            )
         }
         // 配对码是凭据 —— 别让系统截图 / 最近任务缩略图拍到
         dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
