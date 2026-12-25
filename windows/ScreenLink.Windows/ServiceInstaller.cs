@@ -82,9 +82,38 @@ public static class ServiceInstaller
     /// <summary>服务是否**已安装**（不是是否在运行）。</summary>
     public static bool IsInstalled()
     {
+        // ⚠️⚠️ **不能只看 `sc query`**：
+        //    SCM 里"已标记为删除"的服务，`sc query` 会返回 **1060**
+        //    （"指定的服务不存在"）—— 看着像"没装"，其实**名字还被占着**，
+        //    MSI 紧接着建同名服务就会报 **Error 1920**。
+        //
+        //    可靠的判据是**注册表键**：服务被标记删除后，
+        //    `HKLM\SYSTEM\CurrentControlSet\Services\<名>` 还在，
+        //    要等最后一个句柄关闭、进程退出，SCM 才会把它删掉。
+        //    （2026-12-25 实测踩过：光看 sc query → 以为服务没了 →
+        //      实际名字还占着 → 装服务报 1920 → 整个安装回滚。）
+        if (IsServiceKeyPresent()) return true;
+
         // sc query 对不存在的服务返回 1060；Get-Service 之类在 .NET 里要引 ServiceController
         var (exit, _) = RunSc("query " + ServiceName);
         return exit == 0;
+    }
+
+    /// <summary>
+    /// 服务在 SCM 里的注册项还在吗（"已标记为删除"时也还在）。
+    /// </summary>
+    public static bool IsServiceKeyPresent()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Services\" + ServiceName, writable: false);
+            return key is not null;
+        }
+        catch
+        {
+            return false;
+        }
     }
     /// <summary>服务是否**正在运行**。</summary>
     public static bool IsRunning()
@@ -306,13 +335,17 @@ public static class ServiceInstaller
 
         // ⚠️⚠️ `sc delete` 对**已经被标记删除**的服务会报错（1072 /
         //    "已标记为删除"）—— 那**不是失败**，而是"正在删，等进程退出"。
+        //    而且这时候 `sc query` 还会报 1060（看着像"服务不存在"），
+        //    但**注册表键还在**、名字还占着。
         //    以前这里一律当失败返回 → MSI 接着去建同名服务 →
         //    **Error 1920**（"服务已被标记为删除"）→ 整个安装回滚。
         //    （2026-12-25 实测踩过：装完什么都没了。）
-        if (code != 0 && !IsMarkedForDelete(output))
+        bool deletedOrPending =
+            IsMarkedForDelete(output) || code == 1060 || code == 1072 || !IsServiceKeyPresent();
+        if (code != 0 && !deletedOrPending)
             return new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", code, output.Trim()));
 
-        // 等它**真正消失**（进程退出 + 最后一个句柄关闭）
+        // 等它**真正消失**（进程退出 + 最后一个句柄关闭 → SCM 才删注册表键）
         WaitServiceDeleted(TimeSpan.FromSeconds(20));
 
         if (IsInstalled())

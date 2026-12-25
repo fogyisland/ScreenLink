@@ -133,6 +133,19 @@ Error 1920. 错误 1920: 无法安装服务 ScreenLink。
 新版本又因为 1920 装不上 → 回滚只能把"半装"状态清干净 →
 **结果 Program Files 空了、服务没了、卸载注册项也没了**（等于没装过）。
 
+**⚠️ 判据本身是错的：`sc query` 对"已标记为删除"的服务撒谎。**
+
+SCM 里被 `sc delete` 标记删除的服务（但进程还活着）：
+
+| 查法 | 结果 | 真不真 |
+|---|---|---|
+| `sc query ScreenLink` | **1060**（"指定的服务不存在"） | ❌ **假的** —— 名字还占着 |
+| `Get-Service ScreenLink` | 查不到 | ❌ 假的 |
+| `HKLM\SYSTEM\CurrentControlSet\Services\ScreenLink` | **还在** | ✅ **这才是可靠判据** |
+
+⇒ 所以"等 `sc query` 失败"**不够** —— 必须看注册表键。
+（注册表键要等**进程退出 + 最后一个句柄关闭**，SCM 才会删掉它。）
+
 **根因链**（MSI 日志里能看得很清楚）：
 
 ```
@@ -150,15 +163,18 @@ Error 1920. 错误 1920: 无法安装服务 ScreenLink。
 
 **修法（三处都要有，缺一处就还会炸）**：
 
-1. `ServiceInstaller.RemoveService`（MSI 自定义动作 `RemoveLegacyService` 调的）：
-   * `sc delete` 报 **1072 / "已标记为删除"** 时**不算失败**（那是"正在删"）；
-   * 然后**等它真正消失**（`sc query` 失败）；
+1. `ServiceInstaller.IsInstalled()`：**先看注册表键**，再看 `sc query`。
+   （只看 `sc query` → "已标记删除"的服务会被当成"没装" → 名字还占着 → 1920。）
+2. `ServiceInstaller.RemoveService`（MSI 自定义动作 `RemoveLegacyService` 调的）：
+   * `sc delete` 报 **1072 / "已标记为删除"** 或 **1060** 时**不算失败**
+     （那是"正在删，等进程退出"）；
+   * 然后**等注册表键消失**；
    * 还在 → **强杀 `ScreenLink.Service.exe`** → 再等
      （SCM 里"标记删除"的服务要等**进程退出**才消失，SCM 超时后也是这么干的）。
-2. `tools\deploy-msi.ps1`：装之前**等 `sc query ScreenLink` 失败**
-   （不只是等 `Status = Stopped`），超时就杀进程。
-   ⚠️ 停成 `StopPending` 是不够的 —— 那时候名字还占着。
-3. 卸载旧包（1638 分支）之后**同样要等**。
+3. `tools\deploy-msi.ps1`：装之前**等注册表键消失**
+   （不只是等 `Status = Stopped`）；15 秒还没消失就**直接杀进程**
+   —— 我们马上要卸载它，没必要等它慢慢退。
+4. 卸载旧包（1638 分支）之后**同样要等**。
 
 > ⚠️ 为什么 `RemoveLegacyService` 这个自定义动作的位置很关键：
 > 它必须排在 `InstallServices` **之前**（MSI 会在 `MajorUpgrade` 卸旧包

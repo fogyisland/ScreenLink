@@ -54,23 +54,33 @@ Write-Host '[1/4] 停服务...'
 #
 #    （2026-12-25 实测踩过：MSI 那边等了 79 秒还是 1920。）
 function Wait-ServiceGone([int]$TimeoutSec = 90) {
+    # ⚠️ **不能只看 `sc query`**：SCM 里"已标记为删除"的服务，
+    #    `sc query` 返回 1060（看着像"没装"），但**注册表键还在**、
+    #    服务名还占着 → 装同名服务会报 Error 1920。
+    #    可靠的判据是注册表键（要等进程退出、最后一个句柄关闭，SCM 才删它）。
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        if (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\ScreenLink')) { return $true }
         $q = (& sc.exe query ScreenLink 2>&1) | Out-String
-        if ($LASTEXITCODE -ne 0 -or $q -match '1060') { return $true }
+        if ($LASTEXITCODE -ne 0 -or $q -match '1060') {
+            # sc 说没了，但注册表键还在 → 还是"标记删除中"，不能算完
+            if (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\ScreenLink')) { return $true }
+        }
         Start-Sleep -Seconds 2
     }
     return $false
 }
 
-if (-not (Wait-ServiceGone 45)) {
-    Write-Host '  服务还在，直接杀进程（SCM 里"已标记删除"的服务要等进程退出才消失）'
+if (-not (Wait-ServiceGone 15)) {
+    # 服务进程赖着不走（它有些常驻线程退不干净，SCM 要等很久才强杀）。
+    # 我们马上要卸载它 —— 直接杀，别等。
+    Write-Host '  服务进程还没退干净，杀掉（否则卸载时它会变成"已标记删除"、名字还占着）'
     Get-Process -Name 'ScreenLink.Service' -ErrorAction SilentlyContinue |
         ForEach-Object { try { $_.Kill() } catch { } }
     Get-Process -Name 'ScreenLink.Agent' -ErrorAction SilentlyContinue |
         ForEach-Object { try { $_.Kill() } catch { } }
     if (-not (Wait-ServiceGone 30)) {
-        Write-Host '  ⚠️ 服务还是不走，继续装可能会报 1920'
+        Write-Host '  ⚠️ 服务注册项还在，继续装可能会报 1920'
     } else {
         Write-Host '  服务已彻底消失'
     }
