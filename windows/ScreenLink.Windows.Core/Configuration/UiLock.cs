@@ -139,12 +139,62 @@ namespace ScreenLink.Windows.Core.Configuration
                 byte[] plain = JsonSerializer.SerializeToUtf8Bytes(record);
                 byte[] cipher = Dpapi.Protect(plain, currentUser: true);
 
-                // ① 配置本来就是加密的（改密码）→ 先用**当前会话密钥**解回明文，
-                //    再用新密钥加密。否则新密钥对着一份密文"加密"，
-                //    谁都解不开。
+                // ① 配置本来就是加密的 → 先解回明文，再换密钥。
+                //
+                // ⚠️⚠️ **不能假设"配置是密文 ⟹ 当前进程持有它的密钥"**：
+                //    · 锁文件被删过（文档里"忘密码就删 ui-lock.dat"的恢复路径）
+                //    · 配置是**别的进程/别的密钥**加密的
+                //    → 这时当前进程没有那把密钥，解不开；
+                //    而 `EncryptCurrentConfigInPlace` 遇到"已经是密文"会**直接返回**，
+                //    结果就是：锁文件写的是**新钥匙**、配置还锁在**旧钥匙**下
+                //    → 两边永远对不上 → 服务/代理读不懂配置（AuthenticationTagMismatch），
+                //      用户的设置等于废掉。
+                //    （2026-12-25 实测踩过：设锁一次、删锁文件再设一次就成了这样。）
+                //
+                //    所以这里：先用**当前会话密钥**解；没有的话，
+                //    退一步用**服务侧那份**（`svc\key.dat`，机器包装，拥有者能读）。
                 if (ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath))
                 {
-                    OptionsStore.DecryptCurrentConfigInPlace();
+                    bool decrypted = false;
+
+                    // 先试**当前会话密钥**（正常"改密码"的路径）
+                    if (OptionsStore.HasSessionKey)
+                    {
+                        try
+                        {
+                            OptionsStore.DecryptCurrentConfigInPlace();
+                            decrypted = !ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath);
+                        }
+                        catch
+                        {
+                            decrypted = false;   // 密钥不对（配置是别的密钥加密的）
+                        }
+                    }
+
+                    // 再试**服务侧那份**（`svc\key.dat`，机器包装；拥有者能读）
+                    // —— 这是"锁文件被删过 / 密钥来自别的进程"时的救命稻草。
+                    if (!decrypted)
+                    {
+                        byte[]? machineKey = ServiceKeyStore.TryLoadKey();
+                        if (machineKey is not null && machineKey.Length > 0)
+                        {
+                            OptionsStore.SetSessionKey(machineKey);
+                            try
+                            {
+                                OptionsStore.DecryptCurrentConfigInPlace();
+                                decrypted = !ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath);
+                            }
+                            catch { decrypted = false; }
+                        }
+                    }
+
+                    if (!decrypted)
+                    {
+                        // 还是密文 → 解不开（既没有会话密钥，也拿不到服务那份）
+                        throw new CryptographicException(
+                            "配置文件已加密，但当前进程拿不到它的密钥 —— " +
+                            "先用原密码解锁一次，或确认服务侧的 svc\\key.dat 还在");
+                    }
                 }
 
                 // ② 用新密钥把配置加密落盘（明文配置从此不再留在盘上）
@@ -169,8 +219,12 @@ namespace ScreenLink.Windows.Core.Configuration
                     throw;
                 }
 
-                // ④ 把密钥交给服务（机器包装 + SYSTEM 专属目录）
-                ServiceKeyStore.PublishHandOff(configKey);
+                // ④ 把密钥写进「唯一真相」（svc\key.dat）
+                //    服务和代理各自读它 → 不会出现“新旧两把钥匙打棚”
+                if (!ServiceKeyStore.PublishKey(configKey))
+                {
+                    throw new CryptographicException("写入服务侧密钥失败（svc 目录不可写）");
+                }
 
                 IsUnlocked = true;
                 return true;
@@ -210,12 +264,26 @@ namespace ScreenLink.Windows.Core.Configuration
 
                 // ② 配置先解密回明文（用当前的会话密钥）
                 OptionsStore.DecryptCurrentConfigInPlace();
+                if (ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath))
+                {
+                    // 会话密钥解不开（配置是别的密钥加密的）→ 试服务侧那份
+                    byte[]? machineKey = ServiceKeyStore.TryLoadKey();
+                    if (machineKey is not null && machineKey.Length > 0)
+                    {
+                        OptionsStore.SetSessionKey(machineKey);
+                        OptionsStore.DecryptCurrentConfigInPlace();
+                    }
+                }
+                if (ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath))
+                {
+                    LastError = "配置解不开（拿不到它的密钥）—— 锁文件保留，避免配置变成谁也读不了的死文件";
+                    return false;
+                }
                 OptionsStore.SetSessionKey(null);
                 _configKey = null;
 
                 if (File.Exists(LockPath)) File.Delete(LockPath);
-                // 告诉服务：不用加密了
-                ServiceKeyStore.PublishHandOff(Array.Empty<byte>());
+                // 告诉服务/代理：不用加密了（删掉服务侧密钥）
                 ServiceKeyStore.ClearKey();
 
                 IsUnlocked = true;
@@ -281,7 +349,7 @@ namespace ScreenLink.Windows.Core.Configuration
         public static bool PublishKeyToService()
         {
             if (_configKey is null || _configKey.Length == 0) return false;
-            return ServiceKeyStore.PublishHandOff(_configKey);
+            return ServiceKeyStore.PublishKey(_configKey);
         }
 
         /// <summary>当前用户是否**被挡住**：锁启用且本次进程还没解锁。</summary>

@@ -865,6 +865,9 @@ public static class OptionsStore
     /// <summary>设置/清除本进程的配置密钥。</summary>
     public static void SetSessionKey(byte[]? key) => _sessionKey = key;
 
+    /// <summary>本进程当前持有的配置密钥（null = 没有）。</summary>
+    public static byte[]? SessionKey => _sessionKey;
+
     /// <summary>本进程当前有没有配置密钥。</summary>
     public static bool HasSessionKey => _sessionKey is { Length: > 0 };
 

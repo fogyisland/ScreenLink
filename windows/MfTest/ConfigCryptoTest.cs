@@ -115,17 +115,22 @@ namespace ScreenLink.Windows.Test
                 bool encrypted = ConfigCrypto.IsEncryptedFile(cfgPath);
                 Report(ref failed, encrypted, "Set 之后配置文件确实是加密的");
 
-                bool handOffWritten = File.Exists(ServiceKeyStore.HandOffPath);
-                Report(ref failed, handOffWritten, "交接文件已生成（等服务捡走）");
+                // ---- ⑦ 密钥的"唯一真相"：svc\key.dat（界面直接写，服务/代理直接读）----
+                Report(ref failed, File.Exists(ServiceKeyStore.KeyPath),
+                    "界面已把密钥写进 svc\\key.dat（服务/代理直接读，不用交接）");
 
-                // ---- ⑦ 服务捡走交接文件 ----
-                byte[]? picked = ServiceKeyStore.ConsumeHandOff();
-                Report(ref failed, picked != null && picked.Length == 32, "服务捡到了交接的密钥");
-                Report(ref failed, File.Exists(ServiceKeyStore.KeyPath), "服务侧密钥副本已保存（svc 目录下的 key.dat）");
-                Report(ref failed, !File.Exists(ServiceKeyStore.HandOffPath), "交接文件已被服务删除");
+                // 服务侧：直接读那个文件
+                byte[]? picked = ServiceKeyStore.TryLoadKey();
+                Report(ref failed, picked != null && picked.Length == 32, "服务侧读到了密钥");
+
+                // 密钥换了要被检测到（服务不能拿着旧密钥不放）
+                bool detected = ServiceKeyStore.TryLoadKeyIfChanged(
+                    new byte[] { 1, 2, 3 }, out byte[]? changedKey);
+                Report(ref failed, detected && changedKey is not null && changedKey.Length == 32,
+                    "服务侧能检测到密钥变了（会换掉旧密钥）");
 
                 // 服务侧拿着密钥 → 能读出配置内容
-                OptionsStore.SetSessionKey(ServiceKeyStore.TryLoadKey());
+                OptionsStore.SetSessionKey(picked);
                 var asService = OptionsStore.Load();
                 Report(ref failed, asService.PairingCode == "174636", "服务侧用保存的密钥能读出配置");
 
@@ -196,7 +201,7 @@ namespace ScreenLink.Windows.Test
                 {
                     if (p.Contains("AppData") && p.Contains("key-share.dat")) { hasUserPath = true; break; }
                 }
-                Report(ref failed, hasUserPath, "候选路径里有用户 AppData 下的交接文件");
+                Report(ref failed, hasUserPath, "候选路径里有用户 AppData 下的交接文件（已废弃，仅兼容旧版）");
             }
             catch (Exception ex)
             {

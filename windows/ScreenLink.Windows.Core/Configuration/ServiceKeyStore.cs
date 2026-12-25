@@ -124,47 +124,74 @@ namespace ScreenLink.Windows.Core.Configuration
         }
 
         /// <summary>
-        /// 写交接文件（界面设锁/改密码时调用）。
+        /// **把配置密钥直接写进 <see cref="KeyPath"/>**（界面写，服务/代理读）。
+        ///
+        /// <para>⚠️ 为什么密钥不能"写进程序本体"（安装目录 / HKLM / 内嵌资源）：
+        ///    那些地方**所有本机用户都能读** —— 而配置密钥就是"能解开
+        ///    <c>screenlink.json</c>（配对码、共享目录）"的那把钥匙，
+        ///    放那儿等于锁形同虚设。
+        ///    ⇒ 只能放在**只有 SYSTEM + 拥有者能碰**的地方。</para>
+        ///
+        /// <para>为什么这样比"交接文件"好（2026-12-25 实测踩过）：
+        ///    交接文件（界面写用户 AppData → 服务每 5 秒去捡）有三个坑：
+        ///    <list type="number">
+        ///    <item>服务是 **SYSTEM** 进程，它自己的 LocalApplicationData 是
+        ///          systemprofile —— **它得靠 SID 反查用户目录**才找得到交接文件；</item>
+        ///    <item>服务在 **session0 模式**下（默认！）压根不跑主循环 → 永远捡不到；</item>
+        ///    <item>界面改了密码 → 新旧两把钥匙同时存在 → 谁后写谁赢 →
+        ///          配置和锁文件的钥匙对不上 → <b>配置彻底读不懂</b>。</item>
+        ///    </list>
+        ///    ⇒ 直接写"唯一真相"（<see cref="KeyPath"/>）就没有这些歧义：
+        ///    界面写、服务和代理各自读，**读到的永远是最新那把**。</para>
         /// </summary>
-        public static bool PublishHandOff(byte[] configKey)
+        public static bool PublishKey(byte[] configKey)
         {
             try
             {
-                string? dir = Path.GetDirectoryName(HandOffPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string dir = Path.GetDirectoryName(KeyPath)!;
+                Directory.CreateDirectory(dir);
+                RestrictToSystemAndOwner(dir);
+
                 byte[] blob = Dpapi.Protect(configKey, currentUser: false);
-                File.WriteAllBytes(HandOffPath, blob);
+                string tmp = KeyPath + ".tmp";
+                File.WriteAllBytes(tmp, blob);
+                AtomicFile.Replace(tmp, KeyPath);
                 return true;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 写交接文件失败: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[ServiceKeyStore] 写配置密钥失败: {ex.Message}");
                 return false;
             }
         }
 
         /// <summary>
-        /// 服务侧：捡起交接文件（写进 <see cref="KeyPath"/> 并删掉交接文件）。
-        ///
-        /// ⚠️ 要在**所有候选路径**里找（见 <see cref="HandOffSearchPaths"/>）——
-        ///    服务是 SYSTEM 进程，它自己的 LocalApplicationData 不是用户的。
+        /// 服务/代理侧：读一下 <see cref="KeyPath"/> 里的密钥。
+        /// 与本进程当前持有的**不一样**就返回 true（调用方要换钥匙）。
         /// </summary>
-        /// <returns>新拿到的密钥；没有交接文件 → null。</returns>
+        public static bool TryLoadKeyIfChanged(byte[]? currentKey, out byte[]? newKey)
+        {
+            newKey = null;
+            byte[]? key = TryLoadKey();
+            if (key is null || key.Length == 0) return false;
+            if (currentKey is not null && currentKey.AsSpan().SequenceEqual(key)) return false;
+            newKey = key;
+            return true;
+        }
+
+        /// <summary>
+        /// 服务侧：捡起交接文件（**已废弃** —— 现在界面直接写 <see cref="KeyPath"/>）。
+        /// </summary>
+        [Obsolete("界面现在直接把密钥写进 svc\\key.dat，不再需要交接文件")]
         public static byte[]? ConsumeHandOff()
         {
             try
             {
-                string? path = null;
-                foreach (string candidate in HandOffSearchPaths())
-                {
-                    if (File.Exists(candidate)) { path = candidate; break; }
-                }
-                if (path is null) return null;
-
-                byte[] blob = File.ReadAllBytes(path);
+                if (!File.Exists(HandOffPath)) return null;
+                byte[] blob = File.ReadAllBytes(HandOffPath);
                 byte[] key = Dpapi.Unprotect(blob, currentUser: false);
                 SaveKey(key);
-                try { File.Delete(path); } catch { }
+                try { File.Delete(HandOffPath); } catch { }
                 return key;
             }
             catch (Exception ex)
@@ -216,12 +243,17 @@ namespace ScreenLink.Windows.Core.Configuration
         /// <summary>
         /// 把目录 ACL 收紧到 **SYSTEM + 配置拥有者**（断开继承）。
         ///
+        /// <para>⚠️ 拥有者要有**写**权限（不只是读）：
+        ///    界面（跑在拥有者账户下）要能**直接把密钥写进这个目录**
+        ///    —— 否则它只能写到别处、再让服务去"捡"，那套交接机制
+        ///    就是一串会出错的中间环节（见 <see cref="PublishKey"/> 的说明）。</para>
+        ///
         /// <para>为什么不是"只有 SYSTEM"：代理不一定跑在 SYSTEM 身份下 ——
         /// 服务用 <c>WTSQueryUserToken + CreateProcessAsUser</c> 起它时，
         /// 它是**登录用户**的身份（winlogon 那条 SYSTEM 路线只是兜底）。
         /// 只有 SYSTEM 的话，代理就读不到密钥 → 读不懂加密配置 → 拿默认值当配置用。</para>
         ///
-        /// <para>为什么拥有者能读是安全的：拥有者**就是设密码的那个人** ——
+        /// <para>为什么拥有者能读写是安全的：拥有者**就是设密码的那个人** ——
         /// 他有密码、能自己解开配置，密钥给他读不增加任何风险。
         /// 真正的边界是「**其他**登录用户读不到」✓。</para>
         /// </summary>
@@ -239,7 +271,7 @@ namespace ScreenLink.Windows.Core.Configuration
                     PropagationFlags.None,
                     AccessControlType.Allow));
 
-                // 拥有者：只读（够用了 —— 他本来就有密码）
+                // 拥有者：读 + 写（界面要写密钥；代理要读）
                 string? ownerSid = UiLock.OwnerSid;
                 if (!string.IsNullOrWhiteSpace(ownerSid))
                 {
@@ -247,7 +279,7 @@ namespace ScreenLink.Windows.Core.Configuration
                     {
                         acl.AddAccessRule(new FileSystemAccessRule(
                             new SecurityIdentifier(ownerSid),
-                            FileSystemRights.Read | FileSystemRights.Synchronize,
+                            FileSystemRights.Modify | FileSystemRights.Synchronize,
                             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                             PropagationFlags.None,
                             AccessControlType.Allow));

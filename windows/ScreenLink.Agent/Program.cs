@@ -299,6 +299,8 @@ internal static partial class Program
                     cfg.DisplayIndex = pickedIndex;
                     cfg.DisplayName = pickedName;
                 }
+                // 写前先确认密钥是最新的（服务侧可能刚换过密钥）
+                RefreshConfigKey();
                 OptionsStore.TrySave(cfg);
                 if (OptionsStore.LastSaveWarning.Length > 0)
                 {
@@ -782,33 +784,6 @@ internal static partial class Program
                 catch (Exception ex) { Log($"应用配置变化失败: {ex.Message}"); }
             }
         }, cts.Token);
-
-        /// <summary>
-        /// 刷新本进程的**配置密钥**（锁启用时配置是加密的）。
-        ///
-        /// <para>代理跑在 SYSTEM 身份下，密钥在服务侧的 <c>svc\key.dat</c>
-        /// （只有 SYSTEM 能读）。服务每几秒捡一次界面交接过来的密钥 ——
-        /// 所以代理启动时可能还没有（用户刚设完锁的那几秒）。</para>
-        ///
-        /// <para>⇒ 每轮都试一次，拿到就换上；换不上就继续用旧的
-        /// （旧密钥总比没有强：至少配置还能读）。</para>
-        /// </summary>
-        static void RefreshConfigKey()
-        {
-            try
-            {
-                byte[]? key = ScreenLink.Windows.Core.Configuration.ServiceKeyStore.TryLoadKey();
-                if (key is null || key.Length == 0) return;
-                if (OptionsStore.HasSessionKey) return;   // 已经有密钥了
-
-                OptionsStore.SetSessionKey(key);
-                Log("已取得服务侧的配置密钥（配置为加密存储）。");
-            }
-            catch (Exception ex)
-            {
-                Log($"取得配置密钥失败：{ex.Message}");
-            }
-        }
 
         /// <summary>
         /// 定期读配置文件，把改过的设置套到正在跑的会话上。
@@ -1322,6 +1297,42 @@ internal static partial class Program
     // ---------- 日志 ----------
 
     /// <summary>
+    /// 刷新本进程的**配置密钥**（锁启用时配置是加密的）。
+    ///
+    /// <para>代理跑在 SYSTEM 身份下，密钥在服务侧的 <c>svc\key.dat</c>
+    /// （只有 SYSTEM 能读）。服务每几秒捡一次界面交接过来的密钥 ——
+    /// 所以代理启动时可能还没有（用户刚设完锁的那几秒）。</para>
+    ///
+    /// <para>⇒ 每轮都试一次，拿到就换上；换不上就继续用旧的
+    /// （旧密钥总比没有强：至少配置还能读）。</para>
+    /// </summary>
+    static void RefreshConfigKey()
+    {
+        try
+        {
+            byte[]? key = ScreenLink.Windows.Core.Configuration.ServiceKeyStore.TryLoadKey();
+            if (key is null || key.Length == 0) return;
+
+            byte[]? current = OptionsStore.SessionKey;
+            if (current is not null && current.AsSpan().SequenceEqual(key)) return;   // 没变
+
+            // ⚠️⚠️ **必须每次都更新**（不能"有密钥就不管"）：
+            //    服务侧换密钥（用户改密码）后，`svc\key.dat` 里就是**新**密钥了，
+            //    而代理还攥着**旧**密钥 → 两边用不同的钥匙读写同一个配置文件
+            //    → 谁后写谁赢 → 服务读不懂代理写的配置（AuthenticationTagMismatch），
+            //    反过来也一样 → **配置彻底对不上**。
+            //    （2026-12-25 实测踩过：表现是"设锁后配置谁也读不懂"。）
+            OptionsStore.SetSessionKey(key);
+            Log("配置密钥已更新（服务侧换过密钥）。");
+        }
+        catch (Exception ex)
+        {
+            Log($"取得配置密钥失败：{ex.Message}");
+        }
+    }
+
+
+    /// <summary>
     /// 尽早建立日志文件。日志目录从 --config 路径推导，
     /// 这样即使 OptionsStore 还没初始化完，日志也已经落盘。
     /// </summary>
@@ -1521,6 +1532,8 @@ internal static partial class Program
                 cfg.DisplayIndex = secondary.Index;
                 cfg.DisplayName = secondary.DeviceName;
                 cfg.DisplayId = secondary.DeviceId;
+                // 写前先确认密钥是最新的（服务侧可能刚换过密钥）
+                RefreshConfigKey();
                 OptionsStore.TrySave(cfg);
                 if (OptionsStore.LastSaveWarning.Length > 0)
                 {

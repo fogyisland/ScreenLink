@@ -540,23 +540,19 @@ public sealed class ScreenLinkWorker : BackgroundService
     {
         try
         {
-            byte[]? key = ScreenLink.Windows.Core.Configuration.ServiceKeyStore.ConsumeHandOff();
+            // 密钥的「唯一真相」就是 svc\key.dat（界面直接写）——
+            // 每轮读一下，变了就换。无需交接文件、也不会出现“新旧两把钥匙”。
+            if (!ScreenLink.Windows.Core.Configuration.ServiceKeyStore.TryLoadKeyIfChanged(
+                    ScreenLink.Windows.Core.Configuration.OptionsStore.SessionKey, out byte[]? key))
+                return;
             if (key is null) return;
 
-            if (key.Length == 0)
-            {
-                // 空 = 用户把锁移除了 → 回到明文配置
-                ScreenLink.Windows.Core.Configuration.OptionsStore.SetSessionKey(null);
-                WriteLog("设置锁已被移除：配置恢复明文存储。");
-                return;
-            }
-
             ScreenLink.Windows.Core.Configuration.OptionsStore.SetSessionKey(key);
-            WriteLog("已收到界面交接的配置密钥（配置改为加密存储）。");
+            WriteLog("已同步配置密钥（配置为加密存储）。");
         }
         catch (Exception ex)
         {
-            WriteLog($"处理配置密钥交接失败: {ex.Message}");
+            WriteLog($"读取配置密钥失败: {ex.Message}");
         }
     }
 
@@ -758,9 +754,22 @@ public sealed class ScreenLinkWorker : BackgroundService
         try
         {
             var lastTargetTitle = "";
+            int s0tick = 0;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(1000, stoppingToken);
+
+                // ⚠️⚠️ session0 模式**也必须**取密钥 + 重读配置 ——
+                //    否则这里就是个死胡同：
+                //    配置读不出来 → 退回默认值（Source=session0）→ 进了这条路 →
+                //    这条路又永远不读配置 → 永远拿不到密钥 → 永远读不出配置。
+                //    （2026-12-25 实测踩过：用户设了锁 → 服务进 session0 模式 →
+                //      交接密钥永远没人捡 → 代理读不懂配置 → 平板上画面都不对。）
+                if ((++s0tick % 5) == 0)
+                {
+                    RefreshServiceConfigKey();
+                    ReloadOptions();
+                }
 
                 // 目标窗口可能稍后才出现（服务刚启动、别的服务刚起），
                 // 所以周期性重新解析，而不是只在启动时定一次。

@@ -25,12 +25,13 @@ public static class ConfigTool
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
         bool show = args.Contains("--show");
+        bool diag = args.Contains("--diag");
         var sets = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--set" && i + 1 < args.Length) sets.Add(args[++i]);
         }
-        if (!show && sets.Count == 0) show = true;
+        if (!show && sets.Count == 0 && !diag) show = true;
 
         // ---- 读密码 ----
         Console.Write("配置密码（设置锁启用时需要，留空 = 不用锁）: ");
@@ -48,6 +49,66 @@ public static class ConfigTool
             {
                 Console.WriteLine("密码不对。");
                 return 2;
+            }
+        }
+
+        if (diag)
+        {
+            Console.WriteLine("=== 诊断 ===");
+            Console.WriteLine($"  锁文件存在        : {UiLock.IsEnabled}  ({UiLock.LockPath})");
+            Console.WriteLine($"  当前进程已解锁    : {UiLock.IsUnlocked}");
+            Console.WriteLine($"  拥有者 SID        : {UiLock.OwnerSid}");
+            Console.WriteLine($"  当前用户 SID      : {UiLock.CurrentUserSid}");
+            Console.WriteLine($"  配置是密文        : {ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath)}");
+            Console.WriteLine($"  服务侧密钥文件    : {ServiceKeyStore.KeyPath}  存在={File.Exists(ServiceKeyStore.KeyPath)}");
+
+            foreach (string p in ServiceKeyStore.HandOffSearchPaths())
+            {
+                Console.WriteLine($"  交接文件候选路径: {(File.Exists(p) ? "存在" : "不存在")}  {p}");
+            }
+
+            // 直接调 ConsumeHandOff（把异常显出来）
+            try
+            {
+                byte[]? picked = ServiceKeyStore.ConsumeHandOff();
+                Console.WriteLine($"  ConsumeHandOff() 返回: {(picked is null ? "null" : picked.Length.ToString() + " 字节")}");
+                if (picked is not null)
+                {
+                    Console.WriteLine($"  拿到的钥匙指纹: {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(picked))[..16]}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  ConsumeHandOff() 抛异常: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            // 三把钥匙分别是什么？
+            string Hash(byte[]? k) => k is null ? "(无)" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(k))[..16];
+
+            byte[]? machine = null;
+            try { machine = ServiceKeyStore.TryLoadKey(); } catch { }
+            Console.WriteLine($"  ① 服务侧钥匙 svc  : {Hash(machine)}");
+
+            byte[]? lockKey = null;
+            if (!string.IsNullOrEmpty(password) && UiLock.IsEnabled)
+            {
+                try { if (UiLock.Unlock(password)) lockKey = ServiceKeyStore.TryLoadKey(); } catch { }
+            }
+            Console.WriteLine($"  ② 锁文件里的钥匙  : {(lockKey is null ? "(取不到)" : Hash(lockKey))}");
+
+            // 哪把能解开配置？
+            foreach (var (name, key) in new[] { ("服务侧", machine), ("锁文件", lockKey) })
+            {
+                if (key is null) { Console.WriteLine($"  用 {name} 钥匙解密配置: (没有钥匙)"); continue; }
+                try
+                {
+                    byte[] plain = ConfigCrypto.DecryptFromFile(OptionsStore.ConfigPath, key);
+                    Console.WriteLine($"  用 {name} 钥匙解密配置: ✅ 成功（{plain.Length} 字节）");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  用 {name} 钥匙解密配置: ❌ {ex.GetType().Name}");
+                }
             }
         }
 
