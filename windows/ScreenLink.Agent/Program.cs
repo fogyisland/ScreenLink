@@ -300,6 +300,10 @@ internal static partial class Program
                     cfg.DisplayName = pickedName;
                 }
                 OptionsStore.TrySave(cfg);
+                if (OptionsStore.LastSaveWarning.Length > 0)
+                {
+                    Log("保存配置失败：" + OptionsStore.LastSaveWarning);
+                }
 
                 Log($"平板切换了投屏源，已保存：{cfg.Source}（{cfg.DisplayName}）");
 
@@ -1518,6 +1522,10 @@ internal static partial class Program
                 cfg.DisplayName = secondary.DeviceName;
                 cfg.DisplayId = secondary.DeviceId;
                 OptionsStore.TrySave(cfg);
+                if (OptionsStore.LastSaveWarning.Length > 0)
+                {
+                    Log("保存配置失败：" + OptionsStore.LastSaveWarning);
+                }
 
                 // 同步更新 lastOptions，避免下一轮 ApplyConfigChanges 重复重建目标
                 lastOptions.Source = cfg.Source;
