@@ -714,6 +714,7 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             findViewById<TextView>(R.id.tvDisplayDesc)?.text =
                 getString(R.string.display_source_current, choice.label)
             service?.requestDisplay(choice.index)
+            currentDisplayDeviceName = windowsDisplays.firstOrNull { it.index == choice.index }?.deviceName ?: ""
             updateSecondaryButton()
             Log.i(TAG, "切换投屏源: ${choice.label}")
             // RadioButton 的 id 必须稳定（用带索引的 Constants），见 renderDisplayList
@@ -4167,6 +4168,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     /** Windows 端上报的显示器（主屏 / 副屏）。 */
     private var windowsDisplays: List<DisplayEntry> = emptyList()
 
+    /**
+     * 当前投屏源的**设备名**。
+     *
+     * 比序号稳：虚拟屏的设备节点每次重启都会改名（\\.\DISPLAY53 → 57 → …），
+     * 序号会错位，名字虽然也会变，但配合"重新映射时的副屏优先"就不会悄悄跑到主屏。
+     */
+    private var currentDisplayDeviceName: String = ""
+
     private fun renderDisplayList(displays: List<DisplayEntry>) {
         windowsDisplays = displays
         val group = findViewById<RadioGroup>(R.id.rgDisplay) ?: return
@@ -4204,8 +4213,17 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
 
         // 选中当前正在投的那个 —— 记下 id，好把随之而来的回调忽略掉
+        // ⚠️ 重新映射要按**设备名**优先，不能死守序号：
+        //    虚拟屏的设备节点每次重启都会改名（\\.\DISPLAY53 → 57 → …），
+        //    序号在两次列表之间会错位 → 平板"没动"的选择会被悄悄改成主屏。
+        //    名字也匹配不上时，优先选**副屏**（本产品的默认投屏对象），而不是主屏。
         val current = service?.selectedDisplayIndex ?: -1
-        val chosen = displayChoices.firstOrNull { it.index == current } ?: displayChoices.first()
+        val byName = windowsDisplays.firstOrNull { it.deviceName == currentDisplayDeviceName }
+        val byIndex = windowsDisplays.firstOrNull { it.index == current }
+        val fallback = windowsDisplays.firstOrNull { !it.isPrimary }
+        val targetEntry = byName ?: byIndex ?: fallback
+        val chosen = displayChoices.firstOrNull { it.index == (targetEntry?.index ?: -1) } ?: displayChoices.first()
+        currentDisplayDeviceName = targetEntry?.deviceName ?: ""
         expectedDisplayChoice = chosen.viewId
         group.check(chosen.viewId)
         if (expectedDisplayChoice == chosen.viewId) expectedDisplayChoice = null   // 同步回调已消费

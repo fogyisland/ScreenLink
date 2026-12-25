@@ -260,15 +260,41 @@ internal static partial class Program
                 }
                 else
                 {
-                    var d = ScreenCapture.ListDisplays().FirstOrDefault(x => x.Index == index);
-                    if (d is null)
+                    // ⚠️ 必须按**我们发给平板的那份列表**解析序号，**不能重新枚举**。
+                    //
+                    //    平板回的是"我看到的第 N 块屏"；虚拟屏的设备节点每次重启都会改名
+                    //    （\\.\DISPLAY53 → 57 → …，见 AGENTS.md 第十节），重新枚举后
+                    //    同样的序号可能指向另一块屏 —— 平板"没动"的选择会被悄悄改成主屏。
+                    //    （实测：13:26 平板没操作，配置里的副屏却变成了 DISPLAY1。）
+                    //
+                    //    列表还没发出去过（刚启动）时才退回本地枚举。
+                    string pickedName;
+                    int pickedIndex;
+                    var d = _agentDisplays.FirstOrDefault(x => x.Index == index);
+                    if (d is null && _agentDisplays.Count == 0)
                     {
-                        Log($"平板要切换的显示器（序号 {index}）不存在，忽略");
+                        var local = ScreenCapture.ListDisplays().FirstOrDefault(x => x.Index == index);
+                        if (local is null)
+                        {
+                            Log($"平板要切换的显示器（序号 {index}）不存在，忽略");
+                            return;
+                        }
+                        pickedName = local.DeviceName;
+                        pickedIndex = local.Index;
+                    }
+                    else if (d is null)
+                    {
+                        Log($"平板要切换的显示器（序号 {index}）不在我们发出的列表里，忽略");
                         return;
                     }
+                    else
+                    {
+                        pickedName = d.DeviceName;
+                        pickedIndex = d.Index;
+                    }
                     cfg.Source = "display";
-                    cfg.DisplayIndex = d.Index;
-                    cfg.DisplayName = d.DeviceName;
+                    cfg.DisplayIndex = pickedIndex;
+                    cfg.DisplayName = pickedName;
                 }
                 OptionsStore.TrySave(cfg);
 
