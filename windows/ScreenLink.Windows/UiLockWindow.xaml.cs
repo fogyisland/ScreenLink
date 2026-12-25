@@ -51,6 +51,20 @@ namespace ScreenLink.Windows
                 return;
             }
 
+            // ⚠️ 已经设过锁 → 改密码前**必须先输入当前密码**：
+            //    配置是用旧密钥加密的，不解开就换密钥 = 谁都解不开（配置报废）。
+            if (UiLock.IsEnabled && !UiLock.IsUnlocked)
+            {
+                string? old = PasswordPromptWindow.Ask(this, Loc.Get("Lock_Change_AskOldPwd"));
+                if (old is null) return;
+                if (!UiLock.Verify(old))
+                {
+                    ErrorText.Text = Loc.Get("Lock_Err_OldPwdWrong");
+                    ErrorText.Visibility = Visibility.Visible;
+                    return;
+                }
+            }
+
             if (!UiLock.Set(pwd))
             {
                 // 把真实原因带出来（"磁盘满 / 文件被占用 / 权限不够"…），

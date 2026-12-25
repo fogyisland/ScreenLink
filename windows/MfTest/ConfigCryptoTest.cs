@@ -162,6 +162,25 @@ namespace ScreenLink.Windows.Test
                 Report(ref failed, !ConfigCrypto.IsEncryptedFile(cfgPath),
                     "移除锁后配置恢复明文");
 
+                // ---- ⑫ 改密码：配置不能报废 ----
+                //     ⚠️ 改密码时配置是**加密**的（用旧密钥），
+                //        不先解开就换新密钥 = 谁都解不开（配置永久报废）。
+                bool setAgain = UiLock.Set("Screen2026");
+                Report(ref failed, setAgain, "重新设锁成功");
+
+                bool changedPwd = UiLock.Set("NewPass2026");
+                Report(ref failed, changedPwd, "改密码成功");
+
+                OptionsStore.SetSessionKey(null);
+                bool oldStillWorks = UiLock.Unlock("Screen2026");
+                Report(ref failed, !oldStillWorks, "旧密码失效了");
+
+                bool newWorks = UiLock.Unlock("NewPass2026");
+                Report(ref failed, newWorks, "新密码能解锁");
+
+                var after = OptionsStore.Load();
+                Report(ref failed, after.PairingCode == "174636", "改密码后配置内容没丢");
+
                 // ---- ⑪ 服务（SYSTEM）要能找到用户 AppData 里的交接文件 ----
                 //    服务自己的 LocalApplicationData 是 systemprofile ——
                 //    必须按**拥有者的用户目录**去找，否则永远找不到交接文件。

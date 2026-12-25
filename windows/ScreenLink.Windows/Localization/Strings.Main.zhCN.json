@@ -297,6 +297,8 @@
   "Lock_Msg_SetOk": "密码已设置。",
   "Main_Log_LockUnlocked": "设置锁已解锁。",
   "Lock_Err_ClearFailed": "移除失败（配置目录可能不可写）。",
+  "Lock_Change_AskOldPwd": "请先输入当前密码（配置是用它派生的密钥加密的，不解开就换密钥谁都解不开）",
+  "Lock_Err_OldPwdWrong": "当前密码不对",
   "Lock_Clear_AskPwd": "请输入当前密码（配置是用它派生的密钥加密的，解不开就不能移除锁）",
   "Lock_Prompt_Message": "本机已启用设置锁。输入密码后才能修改配置（共享目录、端口、投屏源等）。",
   "Lock_Btn_Clear": "移除密码",

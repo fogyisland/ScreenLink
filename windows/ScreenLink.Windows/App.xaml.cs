@@ -137,7 +137,14 @@ public partial class App : System.Windows.Application
         //    密码不对 / 用户取消 → 直接退出，界面一点都不给看。
         //    解锁成功后进程里就有了配置密钥 → 主界面读配置是明文（内存里），
         //    盘上的 screenlink.json 仍然是加密的。
-        if (ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled && !ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked)
+        //
+        // ⚠️ **托盘实例（--tray）不在这里拦**：它是代理自动拉起的（开机自启），
+        //    开机就弹密码框 = 每次登录都要输一次密码，太烦人。
+        //    托盘实例保持"锁定"状态，等用户**真的要看界面**时再要密码
+        //    （MainWindow.ShowFromTray 里拦）—— 双击打开照样要密码 ✓。
+        if (!StartInTray &&
+            ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled &&
+            !ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked)
         {
             string? pwd = PasswordPromptWindow.Ask(null);
             if (pwd is null || !ScreenLink.Windows.Core.Configuration.UiLock.Unlock(pwd))

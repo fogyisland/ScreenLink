@@ -106,6 +106,17 @@ namespace ScreenLink.Windows.Core.Configuration
         {
             if (string.IsNullOrEmpty(password)) return false;
             LastError = "";
+
+            // ⚠️⚠️ 已经设过锁 → 必须**先解锁**（也就是要先有当前密码）：
+            //    配置文件是用**旧密钥**加密的。不解开就拿新密钥"重新加密"，
+            //    结果是旧密钥解不开、新密钥也解不开 —— 配置直接报废，
+            //    而且没有任何补救手段（密码忘了 = 配置永久锁死）。
+            if (IsEnabled && !IsUnlocked)
+            {
+                LastError = "已经设过密码 —— 修改密码前必须先输入当前密码";
+                return false;
+            }
+
             try
             {
                 byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
@@ -128,12 +139,20 @@ namespace ScreenLink.Windows.Core.Configuration
                 byte[] plain = JsonSerializer.SerializeToUtf8Bytes(record);
                 byte[] cipher = Dpapi.Protect(plain, currentUser: true);
 
-                // ① 先用新密钥把当前配置加密落盘（明文配置从此不再留在盘上）
+                // ① 配置本来就是加密的（改密码）→ 先用**当前会话密钥**解回明文，
+                //    再用新密钥加密。否则新密钥对着一份密文"加密"，
+                //    谁都解不开。
+                if (ConfigCrypto.IsEncryptedFile(OptionsStore.ConfigPath))
+                {
+                    OptionsStore.DecryptCurrentConfigInPlace();
+                }
+
+                // ② 用新密钥把配置加密落盘（明文配置从此不再留在盘上）
                 _configKey = configKey;
                 OptionsStore.SetSessionKey(configKey);
                 OptionsStore.EncryptCurrentConfigInPlace();
 
-                // ② 再写锁文件（写失败就把配置还原成明文，别留下半拉子的状态）
+                // ③ 再写锁文件（写失败就把配置还原成明文，别留下半拉子的状态）
                 string? dir = Path.GetDirectoryName(LockPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string tmp = LockPath + ".tmp";
@@ -150,7 +169,7 @@ namespace ScreenLink.Windows.Core.Configuration
                     throw;
                 }
 
-                // ③ 把密钥交给服务（机器包装 + SYSTEM 专属目录）
+                // ④ 把密钥交给服务（机器包装 + SYSTEM 专属目录）
                 ServiceKeyStore.PublishHandOff(configKey);
 
                 IsUnlocked = true;

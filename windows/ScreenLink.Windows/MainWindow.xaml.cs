@@ -202,6 +202,15 @@ public partial class MainWindow : Window
     /// <summary>从托盘拉出主窗口。</summary>
     public void ShowFromTray()
     {
+        // ⚠️ 锁启用时，**打开界面前必须先输密码** ——
+        //    双击图标走的就是这条路（单实例：第二个进程通知第一个把窗口显示出来）。
+        //    密码不对 → 界面一点都不给看（这才是设置锁的意义所在）。
+        if (!EnsureUnlockedForShow())
+        {
+            AppendLog(Loc.Get("Main_Log_LockCancelled", Loc.Get("Main_WindowTitle")));
+            return;
+        }
+
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
@@ -215,6 +224,31 @@ public partial class MainWindow : Window
         ReloadOptionsFromDisk();
         LoadServiceLogs();
         _ = RefreshDevicesAsync();
+    }
+
+    /// <summary>
+    /// 打开界面前确认「已解锁」（锁启用时问密码）。
+    /// </summary>
+    /// <returns>true = 可以显示界面；false = 密码不对 / 用户取消。</returns>
+    private bool EnsureUnlockedForShow()
+    {
+        if (!ScreenLink.Windows.Core.Configuration.UiLock.IsEnabled ||
+            ScreenLink.Windows.Core.Configuration.UiLock.IsUnlocked) return true;
+
+        string? pwd = PasswordPromptWindow.Ask(this, Loc.Get("Lock_Prompt_Message"));
+        if (pwd is null) return false;
+
+        if (ScreenLink.Windows.Core.Configuration.UiLock.Verify(pwd))
+        {
+            // 解锁成功 → 把密钥交接给服务（服务/代理是 SYSTEM，拿不到用户的密码）
+            ScreenLink.Windows.Core.Configuration.UiLock.PublishKeyToService();
+            return true;
+        }
+
+        AppendLog(Loc.Get("Main_Log_LockWrong"));
+        System.Windows.MessageBox.Show(this, Loc.Get("Main_Msg_LockWrong"),
+            Loc.Get("Lock_Window_Title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+        return false;
     }
 
     /// <summary>
