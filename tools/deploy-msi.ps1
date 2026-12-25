@@ -74,7 +74,7 @@ function Invoke-Msi([string[]]$msiArgs) {
     return $p.ExitCode
 }
 
-$code = Invoke-Msi @('/i', "`"$Msi`"", '/qn', '/l*v', "`"$log`"")
+$code = Invoke-Msi @('/i', "`"$Msi`"", 'ALLUSERS=1', '/qn', '/l*v', "`"$log`"")
 
 # ⚠️ **1638 = "已安装了此产品的其它版本"**。
 #
@@ -91,7 +91,7 @@ if ($code -eq 1638) {
         $uc = Invoke-Msi @('/x', $c, '/qn')
         Write-Host "    msiexec /x 退出码 = $uc"
     }
-    $code = Invoke-Msi @('/i', "`"$Msi`"", '/qn', '/l*v', "`"$log`"")
+    $code = Invoke-Msi @('/i', "`"$Msi`"", 'ALLUSERS=1', '/qn', '/l*v', "`"$log`"")
 }
 
 Write-Host "  msiexec 退出码 = $code"
