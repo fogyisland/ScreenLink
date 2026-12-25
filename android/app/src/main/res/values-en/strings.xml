@@ -333,6 +333,13 @@
     <string name="toast_record_stopped">Recording stopped: %1$s</string>
     <string name="toast_record_failed">Recording failed: %1$s</string>
 
+    <string name="color_mode_title">Color mode</string>
+    <string name="color_ref_title">As-is color reference (drawn by the app)</string>
+    <string name="color_mode_auto">Follow stream (BT.709 full)</string>
+    <string name="color_mode_bt601_full">BT.601 + full range</string>
+    <string name="color_mode_bt709_limited">BT.709 + limited range</string>
+    <string name="color_mode_bt601_limited">BT.601 + limited range</string>
+    <string name="color_mode_unspecified">Unspecified (decoder default)</string>
 </resources>
 
 

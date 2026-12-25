@@ -347,6 +347,13 @@
     <string name="toast_record_stopped">录屏已停止：%1$s</string>
     <string name="toast_record_failed">录屏失败：%1$s</string>
 
+    <string name="color_mode_title">色彩模式</string>
+    <string name="color_ref_title">原样色块对照（App 直接画的纯色）</string>
+    <string name="color_mode_auto">跟随码流(BT.709 全范围)</string>
+    <string name="color_mode_bt601_full">BT.601 + 全范围</string>
+    <string name="color_mode_bt709_limited">BT.709 + 有限范围</string>
+    <string name="color_mode_bt601_limited">BT.601 + 有限范围</string>
+    <string name="color_mode_unspecified">不声明（解码端默认）</string>
 </resources>
 
 

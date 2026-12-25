@@ -255,10 +255,26 @@ internal static partial class Program
         runner.AdaptiveScaleEnabled = false;
 
         // ---- 采集上限要装得下这块屏 ----
-        // 采集上限比源分辨率小的话，画面会被缩回去 —— 清晰度白提。
+        //
+        // ⚠️⚠️ **绝不能把用户给的上限往上抬**（2026-12-25 修）
+        //
+        // 以前这里是：
+        //     if (options.MaxWidth  < width) { options.MaxWidth  = width; }
+        //     if (options.MaxHeight < height) { options.MaxHeight = height; }
+        // 看着像"别让上限比屏幕小"，实际后果是：
+        //   **用户选的分辨率上限（界面下拉 / 「省电」档位 1280×720）被抬到副屏原生分辨率**
+        //   → 抬完还**写回配置** → 用户的设置被悄悄改掉 → 界面下拉显示「1080p」但实际在推 2880×1800。
+        //   → CPU 一点都降不下来（实测：代理 3.7 个核，一分没省）。
+        //
+        // 现在的语义（**上限就是上限**）：
+        //   * 用户给了上限（>0）→ **照用**（流分辨率 = min(上限, 屏幕分辨率)，
+        //     缩小由 <see cref="ComputeOutputSize"/> 自然处理，不需要在这里压）；
+        //   * 用户选了「不限」（0）→ 才跟随副屏的原生分辨率。
         bool limitsChanged = false;
-        if (options.MaxWidth < width) { options.MaxWidth = width; limitsChanged = true; }
-        if (options.MaxHeight < height) { options.MaxHeight = height; limitsChanged = true; }
+        int userMaxWidth = options.MaxWidth;     // 用户**自己**设的上限（0 = 不限）
+        int userMaxHeight = options.MaxHeight;
+        if (options.MaxWidth <= 0) { options.MaxWidth = width; limitsChanged = true; }
+        if (options.MaxHeight <= 0) { options.MaxHeight = height; limitsChanged = true; }
 
         // ---- 帧率目标 ----
         // 分辨率上去了这台机器跑不满 60fps，而自适应分辨率会为了凑 60fps
@@ -289,8 +305,11 @@ internal static partial class Program
         // ---- 落盘 ----
         var cfg = OptionsStore.Load();
         cfg.SecondaryResolution = want;
-        cfg.MaxWidth = options.MaxWidth;
-        cfg.MaxHeight = options.MaxHeight;
+        // ⚠️ **MaxWidth/MaxHeight 只在"用户本来就限了"的时候才写**。
+        //    上面把 0（不限）补成了副屏原生分辨率 —— 那是**推导出来的值**，
+        //    写回配置会把用户的「不限」变成硬编码，界面下拉就再也选不回「跟随」了。
+        if (userMaxWidth > 0) cfg.MaxWidth = userMaxWidth;
+        if (userMaxHeight > 0) cfg.MaxHeight = userMaxHeight;
         cfg.Fps = options.Fps;
         OptionsStore.TrySave(cfg);
 

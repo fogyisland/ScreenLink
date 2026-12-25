@@ -976,6 +976,53 @@
                             android:layout_width="150dp"
                             android:layout_height="wrap_content" />
                     </LinearLayout>
+
+                    <!--
+                        色彩模式：解码端按哪种 range/matrix 还原 YUV。
+
+                        ⚠️ 2026-12-25 实测：这台平板**不认码流 VUI 里的 matrix**，
+                        也不认 MediaFormat 的 KEY_COLOR_STANDARD（BT.709 和 BT.601 结果几乎一样），
+                        疑似显示管线固定按"BT.601 + 有限范围"还原 ⇒ 饱和色被拉灰。
+                        这个下拉用来**逐个试**，找出哪种声明能解对。
+                    -->
+                    <LinearLayout
+                        style="@style/SettingsRow">
+
+                        <TextView
+                            style="@style/SettingsRowTitle"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:text="@string/color_mode_title" />
+
+                        <Spinner
+                            android:id="@+id/spColorMode"
+                            android:layout_width="150dp"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
+                    <!--
+                        原样色块对照：App **自己**画的纯色（**不走视频链路**），
+                        和视频里的同一颜色同屏对比 ——
+                        色块准、视频偏 ⇒ 问题在视频链路；
+                        两个都偏 ⇒ 问题在屏幕/系统显示设置。
+                    -->
+                    <LinearLayout
+                        style="@style/SettingsRow"
+                        android:orientation="vertical">
+
+                        <TextView
+                            style="@style/SettingsRowTitle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/color_ref_title" />
+
+                        <LinearLayout
+                            android:id="@+id/colorRefStrip"
+                            android:layout_width="match_parent"
+                            android:layout_height="36dp"
+                            android:layout_marginTop="6dp"
+                            android:orientation="horizontal" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <!-- ================= 右列：低频操作 ================= -->

@@ -2,6 +2,7 @@ package com.screenlink.android.codec
 
 import android.media.MediaCodec
 import android.media.MediaCodecList
+import android.content.Context
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
@@ -29,6 +30,8 @@ class H264Decoder(
     private val listener: Listener,
     /** 日志标签（哪一路），多实例时用来分辨 [#1] / [#2]。 */
     private val tag: String = "",
+    /** 用来读「色彩模式」设置（在 prefs 里）。 */
+    private val context: Context? = null,
 ) {
 
     interface Listener {
@@ -602,11 +605,10 @@ class H264Decoder(
                     //    ⇒ 送 BT.601 数据，认不认 VUI 的解码器都能解对。
                     //    这里也必须写 BT.601：认**容器声明**的解码器（比认 VUI 的多）
                     //    要和数据一致，否则解出来是错的。
-                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
-                    // ⚠️ Android 里没有 COLOR_STANDARD_BT601，只有 _NTSC / _PAL 两个。
-                    //    我们用的是 BT.601 的 **NTSC 亮度权重**（0.299/0.587/0.114），对应 NTSC 那个。
-                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)
-                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    // 色彩声明按用户选的「色彩模式」来（2026-12-25 加的对照实验用）。
+                    // 默认（跟随码流）= BT.709 + 全范围，和 Windows 端送的一致。
+                    val mode = context?.let { ColorMode.current(it) } ?: ColorMode.FollowStream
+                    ColorMode.apply(this, mode)
                 }
             }
 

@@ -2895,7 +2895,7 @@ class ScreenLinkService : Service() {
         val surf = synchronized(sessionLock) { sessionSurfaces[st.id] }
         if (surf == null || !surf.isValid) return
         try {
-            val d = H264Decoder(DecoderListener(ls), tag = st.tag)
+            val d = H264Decoder(DecoderListener(ls), tag = st.tag, context = this)
             st.decoder = d
             d.start()
             // 已经有声道参数了（重连/顶上来的情况），补一次配置
@@ -3500,6 +3500,26 @@ class ScreenLinkService : Service() {
      * 旧解码器如果正阻塞在 `releaseOutputBuffer` 里，`stop()` 是等不出来的
      * （join 超时），但它是个守护线程，泄漏掉也比整个 App 卡死强。
      */
+    /**
+     * 重建解码器（色彩模式改了之后要重建才生效）。
+     *
+     * 对外给 Activity 用：用户在设置里换了「色彩模式」→ 调这个 → 解码器重建，
+     * 新建时按新模式写 MediaFormat 的颜色声明。
+     */
+    fun requestDecoderRestart() {
+        try {
+            val ls = session
+            if (ls != null) {
+                rebuildDecoder(ls)
+                Log.i(TAG, "已重建解码器（应用新的色彩模式）")
+            } else {
+                Log.i(TAG, "当前没有会话，色彩模式将在下次连接时生效")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "重建解码器失败", e)
+        }
+    }
+
     private fun rebuildDecoder(ls: LinkSession) {
         val st = ls.state
         val old = st.decoder
@@ -3510,7 +3530,7 @@ class ScreenLinkService : Service() {
             Log.w(TAG, "停止旧解码器异常${st.tag}", e)
         }
         try {
-            val fresh = H264Decoder(DecoderListener(ls), tag = st.tag)
+            val fresh = H264Decoder(DecoderListener(ls), tag = st.tag, context = this)
             st.decoder = fresh
             fresh.start()
             // 已有的码流参数补一次，否则新解码器要等下一个 StreamConfig 才知道尺寸

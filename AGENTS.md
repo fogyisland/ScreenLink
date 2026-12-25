@@ -2332,6 +2332,149 @@ while (!stoppingToken.IsCancellationRequested)
 ⚠️ 注意：`AlertDialog` 的 positive 按钮如果被**自己接管**（输错不关窗），
 默认的「回车 = dismiss」就等于"输了码什么都没发生" —— 必须显式接管。
 
+### 4.13 代理 CPU 高：实测归因 + 能降的手段（2026-12-25）
+
+#### 先说结论
+
+* **代理（ScreenLink.Agent）= 3.3 个核 / 16 核 = 整机 20%**（2880×1792 副屏、26~29 fps 时）。
+* **一半是"读屏"，一半是"编码"**，两个都 **∝ 像素数 × 帧率** —— 没有任何"浪费"可省。
+* **WMI 那点占用（0.25~0.30 核）不是 ScreenLink 造成的**（项目里**零 WMI 用法**：
+  没有 `System.Management`、没有 `ManagementObject`）。那是 **任务管理器**查性能计数器
+  走 WMI 的 `wmiprov.dll` 干的，再加上我自己用 `Get-Counter` 诊断时撑起来的那部分。
+
+#### ⚠️ 测进程 CPU 千万别用 `Get-Counter`（会自伤）
+
+`Get-Counter '\Process(*)\...'` / `'\Thread(*)\...'` 走的是 **PDH → WMI 的 wmiprov.dll** →
+**测量本身就把 wmiprvse 撑到 1.5~2%**，而且线程计数器一查就是几百个实例、几秒一次。
+
+**正确做法**：`GetProcessTimes` P/Invoke（`PROCESS_QUERY_INFORMATION`）→ SYSTEM 进程也能读，
+**测量零开销**：
+
+```csharp
+[DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+[DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out FILETIME c, out FILETIME e,
+                                                                out FILETIME k, out FILETIME u);
+```
+
+⚠️ `PROCESS_QUERY_LIMITED_INFORMATION`（0x1000）**不够** —— `GetProcessTimes` 要
+`PROCESS_QUERY_INFORMATION`（0x400），非管理员读不了 SYSTEM 进程 → 得提权。
+（`Get-Process` 的 `TotalProcessorTime` 对 SYSTEM 进程返回**空**，不是 0 —— 别当成"没占 CPU"。）
+
+#### 归因（这台机器，2880×1792，26~29 fps）
+
+| 项 | CPU |
+|---|---|
+| **代理合计** | **3.3 核（整机 20%）** |
+| ├ GDI BitBlt 读虚拟屏（2 个采集线程） | ~1.4 核 |
+| ├ BGRA→NV12 转换 | ~0.2 核 |
+| └ 微软**软件** H.264 编码（2880×1792） | ~1.7 核 |
+
+#### 为什么读屏这么贵（`DcBench` 在**代理会话**里实测，虚拟屏 7680×1200）
+
+```
+1) BitBlt +CAPTUREBLT     77.6 ms
+2) BitBlt 不带 CAPTUREBLT  77.1 ms
+3) GetDIBits(屏幕 DC)      失败（0/20）
+4) CreateDC("DISPLAY")     77.6 ms      ← 显示 DC 也一样慢
+5) 显示器 DC               没找到
+6) BitBlt 小区域 320×240    9.7 ms      ← **固定开销 ~10 ms**
+7) StretchBlt 1:1          81.4 ms
+8) DIB 内存 → 托管数组      3.3 ms / 35 MB  ← 内存本身很快（10 GB/s）
+9) DXGI 桌面复制            不可用（原生崩溃）
+```
+
+⇒ **没有更快的 API**：DXGI 一访问 IddCx 输出就**原生崩溃**（0xC0000005）、
+`GetDIBits` 直接失败、显示 DC / `StretchBlt` 一样慢。
+⇒ 成本模型 = **固定 ~10 ms + 每像素 8.4 ns（≈100 MB/s）**
+⇒ 只能靠**少读像素**（降分辨率）或**少读次数**（降帧率）来降。
+
+⚠️ 顺带纠正一条旧结论："GDI 在虚拟屏上反而更快（60 fps vs DXGI 40~42）" 是在 **1920×1072** 下测的；
+到了 2880×1792，GDI 每次 blit 要 **55~65 ms**，DXGI 的崩溃问题才显得致命。
+
+#### 能降的手段（**全部实测**，零开销测量法）
+
+| 配置（采集 2880×1792） | 代理 CPU | 实际 fps | 代价 |
+|---|---|---|---|
+| Fps=60（Sharpen 0.5 / Q12） | **3.98 核 / 24.9%** | 24~29 | 基准 |
+| **Fps=20（Sharpen 0.5 / Q12）** | **3.10 核 / 19.6%** | 20 | 轻微顿 |
+| Fps=15（Sharpen 0 / Q22） | **1.99 核 / 12.5%** | 15 | 滚动变顿 + 画质降 |
+| Fps=20 + 流分辨率 2304×1440 | 2.80 核 / 17.5% | 20 | 字略糊 |
+| 「省电」档 1280×720 @ 15 | ~1 核 | 15 | 平板放大 1.59× → 糊 |
+
+⇒ **CPU ≈ 0.15 核/帧**（读屏 + 编码都按帧算）⇒ **帧率和像素数是两个等价的杠杆**。
+⇒ 顺带量出：**锐化（Sharpen 0.5）+ 画质档（Q12 vs Q22）≈ 0.7 核**。
+
+⚠️ `Sharpen=0.5` + `EncoderQuality=12` 是"要鲜艳、要锐"时调出来的，
+降它们能省 0.7 核，但正是为了解决"平板上偏灰"才拉上去的 —— 别顺手关掉。
+
+#### 🐛 两个真 bug（修了 CPU 才真的降得下来）
+
+**① 分辨率上限被代理"抬"掉了 → 界面下拉和「省电」档位全是摆设**
+
+`AgentSecondaryDisplay.ApplyAsync` 以前是：
+
+```csharp
+if (options.MaxWidth  < width) { options.MaxWidth  = width; }   // ← 往上抬！
+if (options.MaxHeight < height) { options.MaxHeight = height; }
+```
+
+看着像"别让上限比屏幕小"，实际后果是：
+**用户选的分辨率上限（界面下拉 / 「省电」档位 1280×720）被抬到副屏原生分辨率**，
+抬完还**写回配置** → 用户的设置被悄悄改掉 → 界面显示「1080p」但实际在推 2880×1800
+→ **CPU 一点都降不下来**。
+
+现在改成 **上限就是上限**：
+
+```csharp
+int userMaxWidth = options.MaxWidth;      // 用户自己设的（0 = 不限）
+if (options.MaxWidth  <= 0) { options.MaxWidth  = width; }    // 只有「不限」才跟随副屏
+if (options.MaxHeight <= 0) { options.MaxHeight = height; }
+```
+
+且**只把"用户本来就限了"的值写回配置**（推导出来的值不写），
+否则「不限」会被固化成硬编码，界面再也选不回「跟随」。
+
+**② DXGI 每 2 秒重探一次**（本机有虚拟屏就注定不可用）
+→ 白花一次适配器枚举 + 刷两条日志（日志每 2 秒长一行）。
+现在识别到"本机有虚拟显示器"就**不再重试**（参数变了才重新判定），
+而且判定挪到**建 DXGI 工厂之前**（`SafeListDisplays()` 先做）。
+
+#### 背压：别去采没人要的帧（`ThreadedCapture`）
+
+采集线程按目标帧率独立跑（2 线程 → 最高 2×TargetFps），而发送端 40 ms 才取一帧，
+**中间的帧全被丢掉**（`TryTakeFrame` 只取最新的一帧）。
+以前这些被丢的帧，BitBlt + BGRA→NV12 + 锐化**全白做了**。
+
+现在：已交付但还没被取走的帧 ≥ 2 就**等**（`Monitor.Wait`，消费端取走时 `Pulse` 唤醒）。
+采集速率自动跟着消费速率走 —— 消费端慢，采集线程就歇着。
+
+⚠️ 在**本机**（GDI 读屏是瓶颈、线程本来就跑满）收益不大，
+但**有虚拟屏 → DXGI 不可用 → 走 GDI** 的机器上，
+DXGI 那条路会按**显示器刷新率（120 Hz！）**出帧 → 不挡住的话一秒白采 120 帧。
+
+#### ⚠️ 改完 Core 一定要 `--no-incremental` 重编（本次踩了）
+
+编辑工具写文件后的 **mtime 可能比上一次的编译产物还早** → MSBuild 判定"不用编" →
+**装上去的还是老 dll**（本次：以为部署了新二进制，其实 `ScreenLink.Windows.Core.dll`
+还是 20:25 的旧版 → 测出来"部署前后 CPU 一点没变"）。
+
+```powershell
+dotnet build ScreenLink.Windows.Core\ScreenLink.Windows.Core.csproj -c Release --no-incremental
+```
+
+**验证部署到位**（别信时间戳，信内容/行为）：
+比较构建产物与安装目录的**哈希**，或看行为特征
+（本次用"日志里『整块不走 DXGI』出现几次"来确认修复生效）。
+
+⚠️⚠️ **另一个部署坑：界面进程（`ScreenLink.exe`）一直开着**，
+它加载着 `ScreenLink.Windows.Core.dll` → **复制会失败**（文件被占用）→
+`Copy-Item` 报错被吞掉 → **装上去的还是旧 dll**。
+⇒ 部署前必须把 `ScreenLink` / `ScreenLink.Agent` / `ScreenLink.Service` **三个都停掉**，
+复制完**比对 SHA256** 再启动服务。
+
+（本次就是连续踩了这两个坑：一开始"部署后 CPU 一点没变"，
+根因就是 Core.dll 是旧的 —— 文件时间戳还停在 20:25。）
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。

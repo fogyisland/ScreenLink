@@ -347,6 +347,10 @@ internal sealed class ThreadedCapture : IDisposable
                             _completed.Remove(oldest);
                         }
                     }
+
+                    // ⚠️ **必须 Pulse**：采集线程在等"背压解除"（队列里没那么多帧了）。
+                    // 不唤醒的话它们只能等 50 ms 超时 → 采集延迟平白多 50 ms。
+                    Monitor.PulseAll(_lock);
                 }
             }
         }
@@ -398,6 +402,22 @@ internal sealed class ThreadedCapture : IDisposable
     {
         var dxgi = _dxgi;
         if (dxgi is null) return;
+
+        // -----------------------------------------------------------------
+        // 背压（同 GDI 路径）：**别去采没人要的帧**。
+        //
+        // DXGI 这边更明显 —— AcquireNextFrame 最快能按**显示器的刷新率**出帧
+        // （虚拟屏是 120 Hz！），而发送端 40 ms 才取一帧。
+        // 不挡住的话，120 帧/秒的采集 + 每帧一次锐化 = 白烧好几个核。
+        // -----------------------------------------------------------------
+        lock (_lock)
+        {
+            if (_completed.Count >= 2)
+            {
+                Monitor.Wait(_lock, 50);   // 消费端取走帧时会 Pulse 唤醒
+                return;
+            }
+        }
 
         int sx, sy, sw, sh, ow, oh, ver;
         double sharpen;
@@ -694,6 +714,15 @@ internal sealed class ThreadedCapture : IDisposable
                             // 若当前目标跨多块显示器（任何单一输出都包不住），在参数未变前不再每 2 秒重复试探
                             if (created == null && DxgiError.Contains("跨屏", StringComparison.Ordinal))
                                 _dxgiSkippedVersion = probeVer;
+                            // ⚠️ 本机挂着虚拟显示器 → DXGI **整块不可用**（原生崩溃风险）。
+                            //    这不是"再试一次也许能行"的情况 → 别每 2 秒重试一遍
+                            //    （每次都要枚举显示器 + 建 DXGI 工厂，还刷两条日志）。
+                            //    等参数变了（切屏/改分辨率）再重新判定。
+                            if (created == null && DxgiError.Contains("虚拟显示器", StringComparison.Ordinal))
+                            {
+                                // 不重试了（原因会通过 DxgiError → LastTimings → 代理日志体现出来）
+                                _dxgiSkippedVersion = probeVer;
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -762,6 +791,31 @@ internal sealed class ThreadedCapture : IDisposable
                     {
                         LastError = "GetDC(NULL) 返回 0";
                         Thread.Sleep(200);
+                        continue;
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // 背压：**别去采没人要的帧**
+                //
+                // 采集线程是独立跑满目标帧率的（2 个线程 → 最高 2×TargetFps），
+                // 而发送端 40 ms 才取一帧 —— 中间产出的帧**全被丢掉**
+                // （TryTakeFrame 只取最新的一帧，更旧的直接作废）。
+                //
+                // 以前这些被丢的帧，BitBlt + BGRA→NV12 + 锐化**全白做了**
+                // （2880×1792 一帧是 80 ms 级的活）—— 实测白白吃掉 2 个核。
+                //
+                // 现在：已交付但还没被取走的帧 ≥ 2 就**等**（Monitor.Wait，
+                // 消费端取走帧时会 Pulse 唤醒），采集速率自动跟着消费速率走：
+                // 消费端慢 → 采集线程歇着 → 不烧 CPU；消费端快 → 立刻满速。
+                // -----------------------------------------------------------------
+                lock (_lock)
+                {
+                    if (_completed.Count >= 2)
+                    {
+                        // Monitor.Wait 会**释放**锁 → 消费端照样能进来取帧。
+                        // 超时兜底，防止消费端异常时采集线程永远睡死。
+                        Monitor.Wait(_lock, 50);
                         continue;
                     }
                 }

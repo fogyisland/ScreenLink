@@ -19,6 +19,8 @@ import android.view.inputmethod.InputMethodManager
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import com.screenlink.android.codec.ColorMode
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -731,6 +733,8 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 界面语言下拉（跟随系统 / 中文 / English）。
         // 必须在 prefs 就绪之后（onCreate 开头已经 getSharedPreferences）。
         setupLanguageSpinner()
+        setupColorModeSpinner()
+        setupColorReferenceStrip()
 
         // 连接方式开关（USB / 网络）。
         //
@@ -2183,6 +2187,75 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      * ⚠️ 回调里先比对"和已保存的一样就返回" —— 设 adapter / setSelection 时
      *    Android 会**异步**回调一次 onItemSelected，不挡住的话一打开面板就无限重建。
      */
+    /**
+     * 色彩模式（2026-12-25 加）：解码端按哪种 range/matrix 还原 YUV。
+     *
+     * 用来定位"投到平板上偏灰"发生在哪一层 —— 逐个模式试，看哪种能解对。
+     * 取值存在 prefs 里（KEY_COLOR_MODE），解码器建 MediaFormat 时读它。
+     */
+    private fun setupColorModeSpinner() {
+        val spinner = findViewById<Spinner>(R.id.spColorMode) ?: return
+        val labels = listOf(
+            getString(R.string.color_mode_auto),
+            getString(R.string.color_mode_bt601_full),
+            getString(R.string.color_mode_bt709_limited),
+            getString(R.string.color_mode_bt601_limited),
+            getString(R.string.color_mode_unspecified)
+        )
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+
+        val saved = ColorMode.current(this)
+        spinner.setSelection(saved.ordinal, false)
+
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val mode = ColorMode.entries.getOrNull(position) ?: return
+                if (mode == ColorMode.current(this@MainActivity)) return
+                ColorMode.set(this@MainActivity, mode)
+                Log.i(TAG, "切换色彩模式: ${mode.name}")
+
+                // 解码器要重建才生效 → 告诉服务重连（它会重建解码器）
+                service?.requestDecoderRestart()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    /**
+     * **原样色块对照条**：App 自己画的纯色（**不走视频链路**）。
+     *
+     * 用途：和视频里的同一颜色同屏对比 ——
+     * 色块准、视频偏 ⇒ 问题在视频链路（解码/显示管线）；
+     * 两个都偏 ⇒ 问题在屏幕本身 / 系统显示设置（护眼、广色域…）。
+     */
+    private fun setupColorReferenceStrip() {
+        val strip = findViewById<ViewGroup>(R.id.colorRefStrip) ?: return
+        strip.removeAllViews()
+        // 和我们做对照实验时用的一组纯色一致
+        val colors = intArrayOf(
+            0xFFFF0000.toInt(),  // 纯红
+            0xFF00FF00.toInt(),  // 纯绿
+            0xFF0000FF.toInt(),  // 纯蓝
+            0xFFFFFFFF.toInt(),  // 白
+            0xFF404040.toInt(),  // 25% 灰
+            0xFF808080.toInt(),  // 50% 灰
+            0xFFC0C0C0.toInt(),  // 75% 灰
+            0xFF000000.toInt()   // 黑
+        )
+        val dp = resources.displayMetrics.density
+        colors.forEach { c ->
+            val v = View(this)
+            v.setBackgroundColor(c)
+            val lp = LinearLayout.LayoutParams(0, (36 * dp).toInt())
+            lp.weight = 1f
+            v.layoutParams = lp
+            strip.addView(v)
+        }
+    }
+
     private fun setupLanguageSpinner() {
         val spinner = findViewById<Spinner>(R.id.spLanguage) ?: return
         val labels = listOf(

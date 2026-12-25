@@ -117,6 +117,34 @@ public sealed class DxgiCapture : IDisposable
 
         try
         {
+            // ⚠️⚠️ 本机**挂了虚拟显示器（IddCx）**时 → **整块不用 DXGI**（直接退回 GDI）。
+            //
+            // 为什么不能只"跳过挂虚拟屏的那个适配器"：
+            //    实测（2026-12-25）那样**照样原生崩溃**（0xC0000005）——
+            //    崩在**别的适配器**上（这台机器有 AMD + NVIDIA 两块，虚拟屏挂其中一块）。
+            //    .NET Core 抓不住原生 AV → 代理进程直接死 → 服务重启 5 次就放弃 → 平板黑屏。
+            //
+            //    而 GDI BitBlt 在虚拟屏上实测**反而更快**（60 fps vs DXGI 40~42 fps，
+            //    见 AGENTS.md 第九节）—— 所以这里不是"退而求其次"，是更优解。
+            //
+            //    代价：有虚拟屏的机器上，**物理屏**也跟着走 GDI（实测 ~17 ms/帧，
+            //    1080p 约 58 fps，够用）。宁可慢一点也不崩。
+            //
+            // ⚠️ **这个检查必须放在建 DXGI 工厂 / 枚举适配器之前**：
+            //    采集线程每 2 秒探测一次 DXGI，而枚举适配器 + 读 OutputDescription
+            //    在双显卡机器上不便宜（还会刷两条日志）。
+            //    放在前面 = 每 2 秒只花一次 EnumDisplayDevices 的钱。
+            List<DisplayInfo> knownDisplays = SafeListDisplays();
+            foreach (DisplayInfo d in knownDisplays)
+            {
+                if (d.IsAttached && DisplayTopologyManager.IsVirtualDisplayDevice(d))
+                {
+                    LastCreateError = "本机有虚拟显示器（原生崩溃风险，整块不走 DXGI）";
+                    Trace?.Invoke("DXGI: 本机有虚拟显示器 → 整块不走 DXGI（原生崩溃风险；GDI 反而更快）");
+                    return null;
+                }
+            }
+
             using IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
 
             // ⚠️⚠️ **第一遍：先把"挂着虚拟显示器"的适配器标出来**。
@@ -135,29 +163,7 @@ public sealed class DxgiCapture : IDisposable
             //
             //    GDI 在虚拟屏上实测反而更快（60 fps vs DXGI 40~42 fps，
             //    见 AGENTS.md 第九节）。
-            List<DisplayInfo> knownDisplays = SafeListDisplays();
             HashSet<uint> adaptersWithVirtualOutput = FindAdaptersWithVirtualOutput(factory, knownDisplays);
-
-            // ⚠️⚠️ 本机**挂了虚拟显示器（IddCx）**时 → **整块不用 DXGI**（直接退回 GDI）。
-            //
-            // 为什么不能只"跳过挂虚拟屏的那个适配器"：
-            //    实测（2026-12-25）那样**照样原生崩溃**（0xC0000005）——
-            //    崩在**别的适配器**上（这台机器有 AMD + NVIDIA 两块，虚拟屏挂其中一块）。
-            //    .NET Core 抓不住原生 AV → 代理进程直接死 → 服务重启 5 次就放弃 → 平板黑屏。
-            //
-            //    而 GDI BitBlt 在虚拟屏上实测**反而更快**（60 fps vs DXGI 40~42 fps，
-            //    见 AGENTS.md 第九节）—— 所以这里不是"退而求其次"，是更优解。
-            //
-            //    代价：有虚拟屏的机器上，**物理屏**也跟着走 GDI（实测 ~17 ms/帧，
-            //    1080p 约 58 fps，够用）。宁可慢一点也不崩。
-            foreach (DisplayInfo d in knownDisplays)
-            {
-                if (d.IsAttached && DisplayTopologyManager.IsVirtualDisplayDevice(d))
-                {
-                    Trace?.Invoke("DXGI: 本机有虚拟显示器 → 整块不走 DXGI（原生崩溃风险；GDI 反而更快）");
-                    return null;
-                }
-            }
 
             for (uint ai = 0; factory.EnumAdapters1(ai, out IDXGIAdapter1 adapter).Success; ai++)
             {
