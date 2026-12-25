@@ -433,6 +433,23 @@ foreach($b in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btn
 
 **没上锁时行为完全不变**（明文配置、路径照旧）—— 不影响现有用户。
 
+**怎么用**：
+
+1. 托盘右键 →「设置锁…」→ 设个密码（≥4 位）。此刻配置就被加密落盘了。
+2. 以后双击 `ScreenLink.exe` 会先要密码；密码不对 → 界面都不给看。
+3. 忘了密码：配置目录里的 `ui-lock.dat` 删掉即可（会退回明文配置，界面恢复正常）。
+   服务侧的密钥副本在 `svc\key.dat`（只有 SYSTEM 能读）。
+
+**怎么验**：
+
+```powershell
+cd windows\MfTest\bin\Release\net8.0-windows\win-x64
+.\MfTest.exe locktest          # 配置加密的自测（5 个用例）
+# 盘上是不是加密的：
+Get-Content "$env:ProgramData\ScreenLink\screenlink.json" -TotalCount 1
+# 应该是乱码二进制，而不是 "{"
+```
+
 > ⚠️ 相关的坑：
 > - `System.Security.Cryptography.ProtectedData` 在 .NET Core 里被拆出去了（要额外引 NuGet），
 >   这里直接 P/Invoke `CryptProtectData`/`CryptUnprotectData`，零依赖（见 `ServiceKeyStore.cs`）。
