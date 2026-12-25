@@ -240,6 +240,12 @@ internal static class Program
 
         // 配对认证（协议 v2）：密码学自测 + 跨语言十六进制导出
         // 配置加密 / 设置锁 的自测（见 ConfigCryptoTest 的说明）
+        // 配置查看 / 修改（配了设置锁之后配置是加密的，只能靠它读）
+        if (args.Length > 0 && args[0] == "cfgtool")
+        {
+            return ConfigTool.Run(args.Skip(1).ToArray());
+        }
+
         if (args.Length > 0 && args[0] == "locktest")
         {
             return ConfigCryptoTest.Run();

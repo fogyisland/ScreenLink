@@ -1998,6 +1998,77 @@ python D:\Temp\opencode\sps-vui.py test-output.h264
 这类**变量**引用的。`MainWindow.xaml.cs` 里 `Loc.Get(变量)` 有 30 多处。
 **规则**：删本地化 key 之前必须用运行时手段（`verify-i18n.ps1` 跑一遍所有页面）确认，静态扫描不算数。
 
+### 4.7 「平板上的画面不如主机屏鲜艳」（2026-12-25 查清）
+
+参照物是**主机屏幕**时，两条链路天然不对称：
+
+```
+主机屏：  BGRA ─────────────────────────────→ 面板
+平板：    BGRA → YUV(4:2:0) → H.264 → YUV → RGB → 面板
+```
+
+中间每一步都只能掉信息。但**掉了多少是可以测、可以调的**，
+别把"部分正常"当成"就这样"。
+
+#### 真正的原因（三个，按影响排序）
+
+| # | 原因 | 实测 | 修法 |
+|---|---|---|---|
+| 1 | **采集被降到了 80%** —— 桌面 2880×1800 被 `MaxHeight=1440` 卡成 2304×1440，平板再 1:1 显示 → 界面元素只有主机屏的 **80% 物理大小**，观感上就是"小一号、发闷" | 健康文件 `Width:2304`；平板 `upscale=1.0`（1:1 摆着但小） | `MaxWidth/MaxHeight` → 2880/1800 → 推流 2880×1792，平板 `upscale=0.946`（不放大） |
+| 2 | **画质那一档其实没开满** —— `CommonQuality` 只开到 86/100 | 代理日志「质量等级 → 86/100」 | `EncoderQuality` 22 → 12 → 96/100（见下） |
+| 3 | **配置被"损坏恢复"重置成默认值** —— 上面两条都是重置的副作用（默认值 `MaxHeight=1440` / 码率 16M，**不是**调好的值） | 见 AGENTS.md 4.6 的坑 #3 | 已修（不再重置），并把值恢复成调好的那套 |
+
+> ⚠️ **教训**：配置被"损坏恢复"重置过一次之后，画面质量的回归**看起来像编码问题**，
+> 其实是配置回到了默认值。以后遇到"画质突然变差"，**先读配置**（`MfTest.exe cfgtool --show`），
+> 别急着调编码器。
+
+#### ⚠️ 微软软件编码器**大部分支持 ICodecAPI**（旧结论"不支持"是错的）
+
+实测（代理日志里的 HRESULT）：
+
+| 属性 | 结果 | 备注 |
+|---|---|---|
+| `RateControlMode`（ICQ/CBR/VBR） | ✅ `0x00000000` | 码率控制方式**能设** |
+| `MeanBitRate`（目标码率） | ✅ | 能设 |
+| **`CommonQuality`（0~100）** | ✅ | **画质这一档是活的**（默认 70） |
+| `LowLatencyMode` / `DefaultBPictureCount` / `H264CabacEnable` | ✅ | 低延迟、0 B 帧、CABAC |
+| `VideoProfile` | ❌ `0x80004001` E_NOTIMPL | High Profile 设不进去 |
+| `MaxKeyframeDistance`（GOP） | ❌ E_NOTIMPL | GOP 设不进去 |
+| 4 个色彩 API（NominalRange / Primaries / Transfer / Matrix） | ❌ E_NOTIMPL | **所以只能靠改 SPS 的 VUI**（`SpsVuiPatcher`） |
+
+⇒ `EncoderQuality`（1~51，越小越清晰）会换算成 `CommonQuality = 108 - QP`（钳在 65~98）：
+`22 → 86/100`，`12 → 96/100`。**要更鲜艳/更锐就把 `EncoderQuality` 调小**。
+
+#### 这台机器上**硬件编码器全都用不了**（别再推荐换硬件）
+
+`MfTest.exe hwenc` 实测：
+
+| 编码器 | 结果 |
+|---|---|
+| NVIDIA H.264 / AV1 / HEVC Encoder MFT | `ActivateObject 失败 0x8000FFFF` |
+| AMDh264Encoder / AMDh265Encoder / AMDav1Encoder | `0xC00D6D77`（MF_E_TRANSFORM_ASYNC_LOCKED，连输入类型都拿不到） |
+
+⇒ 只能用微软软件编码器，**QP/QP 上限是它的默认值**，
+"换硬件编码器"在这台机器上不是可选项（那台 Intel N150 机器上 QSV 同样不可用）。
+
+#### 剩下这些是**改不了**的（认了就行）
+
+* **H.264 的 4:2:0 色度子采样** —— 色度只有亮度的一半分辨率，
+  彩色文字/小图标必然掉一点饱和度。Windows 端无解（4:4:4 硬件编码器和安卓解码器都不支持）。
+* 8 bit（桌面 8-bit RGB → YUV 4:2:0 8-bit）。
+
+#### 排查工具
+
+```powershell
+cd windows\MfTest\bin\Release\net8.0-windows\win-x64
+.\MfTest.exe cfgtool --show            # 读当前配置（密码从 stdin 读）
+.\MfTest.exe cfgtool --set Sharpen=0.35
+.\MfTest.exe hwenc                      # 硬件编码器能不能用
+```
+
+⚠️ `cfgtool` 的密码从 **stdin** 读（不进命令行 —— 命令行里别的进程能看见），
+改完会把配置密钥重新交接给服务（否则服务读不懂加密后的配置）。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
