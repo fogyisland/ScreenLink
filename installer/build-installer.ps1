@@ -48,14 +48,14 @@ if (-not $SkipPublish) {
         $proj = Join-Path $repo (Join-Path $p.Dir ($p.Name + '.csproj'))
         Say "发布 $($p.Name) ..."
         & dotnet publish $proj -c Release -r $Rid --self-contained false `
-            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:PublishSingleFile=false -p:DebugType=none -p:DebugSymbols=false `
             -o $stage -v q --nologo 2>&1 | Select-String "error" | Select-Object -First 3 |
             ForEach-Object { Warn $_.Line.Trim() }
         if ($LASTEXITCODE -ne 0) { throw "发布 $($p.Name) 失败（exit=$LASTEXITCODE）" }
     }
 
     # adb（platform-tools）
-    $adbSrc = Join-Path $repo 'tools\platform-tools'
+    $adbSrc = if ($env:SCREENLINK_PLATFORM_TOOLS) { $env:SCREENLINK_PLATFORM_TOOLS } else { Join-Path $repo 'tools\platform-tools' }
     if (Test-Path $adbSrc) {
         Say "复制 platform-tools ..."
         Copy-Item $adbSrc (Join-Path $stage 'tools\platform-tools') -Recurse -Force
@@ -142,7 +142,14 @@ Say "ISCC: $($iscc.FullName)"
 # ---------- 3. 编译 ----------
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Push-Location $here
-& $iscc.FullName "ScreenLink.iss" 2>&1 | ForEach-Object { "  $($_.ToString().Trim())" }
+# ---- 版本号：和 MSI 一样从 ScreenLink.Windows.csproj 读（单一来源）----
+$csproj = Join-Path $repo 'windows\ScreenLink.Windows\ScreenLink.Windows.csproj'
+$version = '0.0.0'
+$m = Select-String -Path $csproj -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
+if ($m) { $version = $m.Matches[0].Groups[1].Value.Trim() }
+Say "AppVersion: $version"
+
+& $iscc.FullName "/DAppVersion=$version" "ScreenLink.iss" 2>&1 | ForEach-Object { "  $($_.ToString().Trim())" }
 $rc = $LASTEXITCODE
 Pop-Location
 if ($rc -ne 0) { throw "ISCC 编译失败（exit=$rc）" }

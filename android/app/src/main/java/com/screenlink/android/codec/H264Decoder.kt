@@ -590,8 +590,12 @@ class H264Decoder(
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
                 if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    // 与 Windows 端 SPS VUI 保持一致（SpsVuiPatcher 写的是
+                    // full_range=1 / BT.709 primaries / transfer=5 / matrix=1）。
+                    // 多数芯片的 Surface 输出路径以码流 VUI 为准，这里是双保险。
                     setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 }
             }
 

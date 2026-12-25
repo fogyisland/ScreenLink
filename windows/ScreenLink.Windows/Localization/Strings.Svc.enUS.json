@@ -18,11 +18,14 @@
 
   "Svc_Err_NotInstalled": "The service is not installed",
   "Svc_Err_StartFailedShort": "Failed to start (exit code {0}): {1}",
+  "Svc_Err_StopFailedShort": "Failed to stop the service (code {0}): {1}",
+  "Svc_Ok_Stopped": "Service stopped",
   "Svc_Ok_Started": "The service has started",
 
   "Svc_Ok_NotInstalled": "The service is not installed — nothing to uninstall",
   "Svc_Ok_Uninstalled": "The service has been uninstalled",
   "Svc_Err_UninstallFailed": "Uninstall failed (exit code {0}): {1}",
+  "Svc_Err_ServiceStillThere": "The service still exists (a process may still be holding it)",
 
   "Svc_Err_NoProcessPath": "Couldn't determine the path of the running program",
   "Svc_Err_UacCancelled": "Cancelled (UAC elevation was declined)",

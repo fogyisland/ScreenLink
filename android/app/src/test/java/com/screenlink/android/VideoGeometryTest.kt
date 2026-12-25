@@ -2,8 +2,10 @@
 
 import com.screenlink.android.ui.VideoGeometry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -79,5 +81,64 @@ class VideoGeometryTest {
         assertNotNull(content)
         assertEquals(100f, content!![0], 1e-3f)
         assertEquals(200f, content[1], 1e-3f)
+    }
+
+    // ------------------------------------------------------------------
+    // 1:1 显示模式的自动判定（2026-12-24）
+    //
+    // 背景：控制台 1920×1080 投到 3048×2032 的平板上，铺满 = 放大 1.59×，
+    // 文字必糊（跟码率无关）。1:1 是像素对像素 → 锐。
+    // 所以"源比屏幕小"时必须自动用 1:1。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `auto mode uses native pixels when the source is smaller than the panel`() {
+        // 1920x1080 的控制台投到 3048x2032 的平板 → 会放大 → 自动 1:1
+        assertTrue(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_AUTO, 1920, 1080, 3048, 2032
+            )
+        )
+    }
+
+    @Test
+    fun `auto mode does not use native pixels when the source is bigger than the panel`() {
+        // 源比屏幕大 → 两种方式都是等比缩小，一样 → 用铺满
+        assertFalse(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_AUTO, 3840, 2160, 1920, 1200
+            )
+        )
+    }
+
+    @Test
+    fun `explicit choice wins over the automatic rule`() {
+        // 用户强制铺满 → 即使会放大也铺满
+        assertFalse(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_FORCE_FIT, 1920, 1080, 3048, 2032
+            )
+        )
+        // 用户强制 1:1 → 即使源比屏幕大也 1:1
+        assertTrue(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_FORCE_NATIVE, 3840, 2160, 1920, 1200
+            )
+        )
+    }
+
+    @Test
+    fun `auto mode falls back to fit while the sizes are unknown`() {
+        // 尺寸还没拿到（刚连上）→ 先按铺满，等尺寸齐了再自动切
+        assertFalse(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_AUTO, 0, 0, 3048, 2032
+            )
+        )
+        assertFalse(
+            VideoGeometry.shouldUseNativeScale(
+                VideoGeometry.SCALE_AUTO, 1920, 1080, 0, 0
+            )
+        )
     }
 }

@@ -74,6 +74,159 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Rid win-
     服务删不掉、文件也因占用而残留
 - `installer\ScreenLink.iss` 里段级注释用 `;`（`{ }` 只在 [Code] 段里合法）
 
+## 二之二之二、MSI 安装器（WiX v6）
+
+```powershell
+# 产出 artifacts\ScreenLink-1.0.0-win-x64.msi（英文）+ ...-zh-CN.msi（中文）
+powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1
+powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1 -SkipPublish   # 复用已发布产物
+```
+
+- `installer\ScreenLink.Installer.wxs` —— 安装包本体（UI / 服务 / 快捷方式 / 升级逻辑）
+- `installer\Strings.zh-CN.wxl` / `Strings.en-US.wxl` —— **安装向导的全部文案**（单一来源）
+- `installer\build-msi.ps1` —— 构建脚本（publish → 剔运行数据 → WiX 编译 → msiexec /a 验证 → sha256）
+- `tools\deploy-msi.ps1` —— 把 artifacts 里的 MSI 装到本机（自动提权 → 停服务 → 装 → 清 AgentPath → 起服务）
+- `installer\ReleasePayloadRules.ps1` —— 与绿色版共用的负载规则（哪些文件**不能**进包）
+- `installer\tools\apply_strings.py` —— 把 .wxl 的文案替换进 .wxs
+- `installer\tools\generate-artwork.py` / `generate-licenses.py` —— 品牌位图 / 双语许可协议 RTF
+
+### 为什么不用 WiX 的 `[!StringId]` 机制
+
+WiX v6 上 `[!StringId]` 解析出来是**空串** —— 控件文字、窗口标题全空，安装向导连标题都没有。
+所以改成构建前用 `apply_strings.py` 把文案**替换进** .wxs（`.wxl` 仍是唯一来源）。
+⚠️ 少一个 key 时脚本会直接失败 —— 不会出现"某台机器上向导没标题"这种玄学问题。
+
+### 安装范围：当前用户 / 整台计算机
+
+`Scope="perUserOrMachine"`（Windows Installer 5.0 双向包）：
+
+| 选择 | 目录 | 服务 | UAC |
+|---|---|---|---|
+| 仅为当前用户 | `%LOCALAPPDATA%\Programs\ScreenLink\` | **不注册**（普通用户注册不了 SYSTEM 服务） | 不弹 |
+| 为整台计算机 | `C:\Program Files\ScreenLink\` | **注册**（LocalSystem，自动启动） | 弹 |
+
+- 两边的**程序文件完全一样**（含 `ScreenLink.Service.exe`）：
+  per-user 也装上服务程序本体 —— 用户随时能在界面里「安装服务」
+  （`ServiceInstaller.RemoveService` / `DoInstall` 用 `sc create` 指向同目录那个 exe）。
+- ⚠️ 服务组件和它的二进制**必须在同一个组件里**（MSI 才知道 ImagePath 指向哪个文件），
+  而通用 harvest（`<Files Include="$(PayloadDir)\**" />`）**不支持 Exclude**（WiX v6）——
+  所以服务程序被**移出**负载目录，源路径用 `$(ServiceExePath)` 单独传给 WiX。
+  两个条件互斥的组件声明同一个源文件是安全的：MSI 会跳过第二次
+  （"Won't Overwrite; hash matches source file"，实测安装/卸载都正常）。
+
+### 已安装 → 升级 / 维护；未安装 → 选范围
+
+- 注册表标记 `HKCU|HKLM\Software\ScreenLink`（`InstallFolder` + `Version`）
+  → `AppSearch` 找到就进**维护对话框**（修复 / 卸载），找不到才进欢迎页。
+- 同版本重装 = 维护（修复）；跨版本 = `MajorUpgrade` 升级。
+
+### ⚠️ 装之前必须顶掉旧版留下的同名服务
+
+MSI 的 `ServiceInstall` 遇到**同名服务**会直接失败（1073）。旧版（Inno Setup / 手工
+`sc create`）装出来的服务 MSI 接管不了 → 所以有一个自定义动作：
+
+```xml
+<CustomAction Id="RemoveLegacyService" ExeCommand='"[INSTALLFOLDER]ScreenLink.exe" --service-control remove'
+              Execute="deferred" Impersonate="no" Return="ignore" />
+```
+
+- 排在 `InstallFiles` 之后（那时 exe 已经落到 INSTALLFOLDER 了）、`InstallServices` 之前。
+- 用**程序自己**的 remove 动作（`ServiceInstaller.RemoveService`）而不是 cmd.exe：
+  先清失败恢复动作 → 停 → 等停稳 → `sc delete` → 等真正消失。
+- `Return="ignore"`：老服务删不掉时不要让整个安装失败。
+
+### 服务端点权限（DACL）
+
+服务启动时给**当前登录用户**单独加一条 SDDL ACE（`CCLCSWRPWPDTLOCRRC` = 启停/改配置），
+托盘里的「启动/停止服务」就**不用 UAC**了。
+⚠️ 账号名必须用 **SID**（中文账号名经命令行传给 sc.exe 会按 ANSI 码页转换 → 报 1337）。
+实测：普通用户 `sc stop ScreenLink` → 2 秒停掉 ✓。
+
+### adb 必须进包（三个文件 + 许可声明，缺一不可）
+
+USB 模式需要 `tools\platform-tools\` 下的 **四个**文件（仓库里已放好，共 9.5 MB）：
+
+| 文件 | 作用 | 缺了会怎样 |
+|---|---|---|
+| `adb.exe` | 主程序 | 代理根本起不来（没有 USB 隧道） |
+| `AdbWinApi.dll` | adb 的 USB 层 | 认不到任何 USB 设备 |
+| `AdbWinUsbApi.dll` | USB 通信层 | adb 起得来但**连不上任何设备**（最阴的一个） |
+| `NOTICE.txt` | Android SDK 再分发许可声明 | 带上 adb 就必须一起带（合规） |
+
+⚠️ 这四项已经进了 `ReleasePayloadRules.ps1` 的**必需文件**检查
+（`requiredRelativeFiles`，精确路径校验）—— 少一个，构建直接在"检查必需文件"这步失败，
+不会产出半个残缺的包。
+
+⚠️ 没有 adb 时代理**以前**直接 `return 2` → 服务 5 秒重启一次 → 无限闪退循环
+（现象是"装完就坏"）。现在改成**自动落到 WiFi**（「auto」的语义本来就是 USB 优先、没有就 WiFi）。
+
+### 安装选项页的三个复选框
+
+| 复选框 | 属性 | 默认 | 动作 |
+|---|---|---|---|
+| 创建桌面快捷方式 | `DESKTOPSHORTCUT` | 勾 | 快捷方式组件 |
+| 安装虚拟显示器驱动 | `INSTALLVDD` | 勾（和 Inno 一致） | `[INSTALLFOLDER]ScreenLink.exe` 的 VDD worker |
+| 安装虚拟 HID 驱动 | `INSTALLHID` | 不勾 | 同上，HID worker |
+
+- 两个驱动项只在「为整台计算机安装」时可点（`EnableCondition="INSTALLSCOPE = 1"`）——装驱动要管理员。
+- 动作是 **deferred + Impersonate="no" + Return="ignore"**：跑在提权后的服务端会话里；
+  驱动装不上（HVCI 拒签等）**不**让整个安装失败，用户还能在界面里再点一次。
+- 复用的是程序自己的 worker（`--install-vdd-worker` / `--install-hid-worker`），
+  和界面里「安装驱动」按钮走**同一条代码**，不另写一套。
+
+### 代码签名是可选开关
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1 -Sign -PfxPath cert.pfx -PfxPassword ***
+powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1 -Sign -CertThumbprint <SHA1>   # 证书已装在"个人"存储里
+```
+
+没传 `-Sign` 就只打印一行"（未签名）"，**不会让人误以为已经签了**。
+signtool 从 PATH 或 `%ProgramFiles(x86)%\Windows Kits\10\bin\*\x64\` 里找。
+
+### adb 从哪来（三种，任选）
+
+1. 仓库 `tools\platform-tools\`（被 `.gitignore` 忽略 —— **clone 下来是没有的**，要自己放）；
+2. 环境变量 `SCREENLINK_PLATFORM_TOOLS` 指向现成的 platform-tools 目录；
+3. `build-msi.ps1 -PlatformToolsDir <目录>`。
+`build-up.ps1` / `build-installer.ps1` 也认这个环境变量。找不到时构建脚本会把这三条路打印出来，
+然后在"检查必需文件"这步**失败**（不会产出没有 adb 的包）。
+
+### ⚠️ 做探针 MSI 时必须换 UpgradeCode（2026-12-25 踩到）
+
+想在不碰正式安装的前提下截几张安装向导的图，用改了服务名 / 注册表键 / ProductCode 的"探针包"——
+结果 `MajorUpgrade` 按 **UpgradeCode** 认亲：探针包一启动就把正式安装的 ScreenLink 当成旧版本卸掉
+（服务没了、卸载项变成半残），自己装了上去。
+
+**规则**：探针 / 测试用的 MSI，`UpgradeCode` **必须**换成另一个 GUID（服务名、注册表键、ProductCode 同理）。
+`D:\Temp\opencode\msi-test\build-test-msi.ps1` 已经这么改了。
+
+另一条：**截图脚本不要在结尾强杀 msiexec** —— 会在 Windows Installer 里留下卡住的互斥体，
+之后所有安装都报 1618「另一安装正在进行」。`msiserver` 停不掉，只能提权 `taskkill` 那个服务进程。
+
+### 其它打包约定
+
+- **版本号单一来源**：`ScreenLink.Windows.csproj` 的 `<Version>`。MSI 直接读；Inno 由
+  `build-installer.ps1` 读出来用 `/DAppVersion=` 传给 ISCC（`.iss` 里是 `#ifndef AppVersion` 兜底）。
+- **RuntimeIdentifier** 放在 `windows\Directory.Build.props`（五个 csproj 共用），命令行 `-r` 可覆盖。
+- DPI 感知放在 csproj 的 `<ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>`，
+  **不要**写回 app.manifest（会报 WFAC010；效果一样）。
+- Inno 安装器也改成**共享目录发布**了（以前是单文件，12.7 MB → 现在 ~7 MB，和 MSI / 绿色版一致）。
+
+### DXGI 的原生崩溃（2026-12-24 深夜修）
+
+在 IddCx（虚拟显示器）适配器上建桌面复制会**原生崩溃**（Vortice 的 AV，.NET Core 抓不住 →
+代理进程直接死，退出码 0xC0000005）。
+⚠️ **不只虚拟屏自己会崩 —— 同一块适配器上的物理输出一样崩**
+（实测把采集目标改成虚拟屏，照样崩，崩的还是 `DISPLAY1`）。
+
+→ `DxgiCapture.TryCreate` 改成**两遍**：
+第一遍枚举所有适配器，找出**挂着虚拟显示器输出**的那些，**整块跳过 DXGI**（退回 GDI BitBlt）；
+第二遍才建复制。
+⚠️ 判"是不是虚拟屏"时，**名字对不上就按虚拟屏处理**（fail-safe）——
+设备节点刚重启过名字会变（AGENTS.md 第十节），宁可慢也不要崩。
+
+
 ## 二之三、成品目录 `UP\`（绿色版，非安装包）
 
 ```powershell
@@ -727,7 +880,7 @@ v1 是什么状况（留作背景）：`Hello` 只有 version + flags，没有 t
   ⚠️ 那个文件原来的注释写着"canonical 比前缀能挡符号链接"，是**错的**，已改。
 - Android `BootReceiver`：以前 `exported=true` 且带 `QUICKBOOT_POWERON` /
   `com.htc.*` —— 这两个**不是系统保护广播**，任意 App 都能显式发 →
-  在用户不知情时把服务拉起来（= 打开 0.0.0.0:5000）。
+  在用户不知情时把服务拉起来（= 打开 0.0.0.0:50000）。
   → `exported=false` + 只留 `BOOT_COMPLETED`（系统保护广播照样送）。
 - Android `WAKE_LOCK`：声明了但全项目一处没用 → 删掉。
 - Android `allowBackup`：`true` → `false`（备份会带走 SAF 目录 URI、
@@ -759,7 +912,7 @@ python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept �
 - 写完探针先问一句：**如果我把生产代码的修复 revert 了，这个探针会失败吗？**
   不会 → 它测的不是生产代码。
 
-## 六、协议与关键实现备忘
+## 六之二、协议实现备忘（续：文件传输 / 广播 / 自测）
 
 - 协议：`docs/PROTOCOL.md`（消息类型、Status 位、RemoteLogon/DisplayList 布局）
 - `RemoteLogon(0x1C)`：**u16 长度 + 紧跟数据、无填充**（C# 与 Kotlin 两端必须一致）
@@ -784,14 +937,14 @@ python tools\malformed-frame-test.py <平板IP>   # 畸形帧打不死 accept �
   - 自测：`MfTest.exe hostport`（19 用例）+ `HostPortTest.kt`（11 用例，同一批输入）
   - 「测试连通性」必须探**真正要连的那个**端口，否则用户看到"能连通"却连不上
   - `tools/port-forward-test.py <平板IP> [中继端口]` 可造一个非 5000 的中继做端到端验证
-    （已实测：`WifiHost=127.0.0.1:7000` + `adb forward tcp:7000 tcp:5000`
+    （已实测：`WifiHost=127.0.0.1:7000` + `adb forward tcp:7000 tcp:50000`
     → Agent 日志「开始推流（WiFi 127.0.0.1:7000）」）
 - **端口常量只写一处**：`android/.../protocol/Ports.kt` 的 `ProtocolPorts.TCP`（5000）
   / `.DISCOVERY`（5001）。Android 端以前 `5000` 散在 4 个文件里
   （`ScreenLinkService.PORT` / `HostPort` 的兜底 / `HistoryEntry.display()` 默认参数 /
   `SessionSummary.address`），改端口漏一处 → 「连得上但界面显示另一个端口」。
   现在这些位置全部引 `ProtocolPorts`（`PortsTest.kt` 钉死数字）。
-  ⚠️ 必须和 Windows 端 `ServiceOptions.WifiPort` / `.DiscoveryPort` 一致 —— 两端没有共享代码。
+  ⚠️ 必须和 Windows 端 `ServiceOptions.Port` / `.DiscoveryPort` 一致 —— 两端没有共享代码。
 - **文件传输（2026-12-09 上线）**：`FileBegin(0x1F)` / `FileChunk(0x20)` / `FileEnd(0x21)` / `FileAck(0x22)`，
   payload 布局：`FileBegin = nameLen:u16 + name:utf8 + totalSize:u32`（无填充）；
   `FileChunk` = 原始字节；`FileEnd` = 空；`FileAck` = `savedPathLen:u16 + savedPath:utf8`（无填充）。
@@ -1210,3 +1363,460 @@ $p = Join-Path $env:LOCALAPPDATA 'ScreenLink\ui.json'
 - 切语言后解码器会重建 → 画面黑一下、fps 掉到 0（等关键帧），几秒内恢复；**服务不会重启**
   （`dumpsys activity services com.screenlink.android` 的 `ServiceRecord` / `createTime` 不变）。
 - 全新安装会弹系统通知权限框（系统语言，**不**随应用内语言变）。
+
+---
+
+## 九、2026-12-24 这一轮：副屏"黑屏被误判" + 托盘右键两项
+
+> 实测机器是 **AMD Radeon 780M + RTX 4060 笔记本（2880×1800）**，不是第四节写的 Intel N150 小主机；
+> 副屏是虚拟显示器 **MttVDD**（`\\.\DISPLAY10`，1920×1080 @ 2880,0）。
+
+### 1. 副屏"黑屏"被当成 RDP 抓不到画面 → 平板上的副屏凭空消失（已修）
+
+**现象**：物理屏熄屏再亮起来之后，副屏在 Windows 里**还在**（attached、拓扑仍是 Extend），
+但内容变成**黑底 + 一条任务栏**（壁纸没重绘）。代理把它当成"远程桌面会话里屏幕 DC 是空的"，
+把采集目标换成前台窗口 → `StreamConfig.displayIndex` 变成 -1 → 平板把副屏勾选"纠正"回整个桌面
+→ 用户看到的就是"副屏消失了"，而且**再也回不来**（窗口一直能抓到，兜底没有回头路）。
+实测两次（15:33:38 / 15:46:13），日志里是「屏幕采集返回全黑…自动改为抓取前台窗口」。
+
+**怎么确认"副屏还在但全黑"**（别靠猜）：在控制台会话里枚举显示器 + 量亮度
+（`EnumDisplayDevices` + GDI BitBlt 取样）。实测重设拓扑（`SDC_TOPOLOGY_EXTEND|APPLY`）、
+INTERNAL↔EXTEND 来回切、`ChangeDisplaySettingsEx` 重设当前模式**都返回成功但画面不变**
+—— 问题不在拓扑，在"黑屏被误判 + 没有回头路"。
+
+**修法**（`LinkSessionRunner` / `ScreenCapture`）：
+
+- 采集目标是**明确选中的显示器 / 区域**、且代理跑在**控制台会话**里时，全黑是**合法内容**，
+  不再触发"改抓窗口"（RDP 会话保留原兜底 —— 那里屏幕 DC 本身可能就是空的）。
+- 窗口兜底加了**回头路**：每 5 秒用一次性 GDI 取样（`ScreenCapture.ProbeRegionLuma`，
+  **不碰采集流水线**，复用实例会把 DXGI / 多线程流水线重置掉）探测原目标，
+  连续两次有画面就切回去。
+- 外部换采集目标（配置 / 平板 / 一键扩展副屏）时清掉兜底状态 —— 否则恢复逻辑会把用户刚选的屏换掉。
+- 帧判定与区域探测共用同一个阈值常量（`BlankLumaThreshold`）。
+
+**自测**：`MfTest.exe blankprobe`（调生产代码；`--frames` 才做真实采集一帧的帧级核对）。
+**验证**：副屏全黑时用 `simulate-blank.flag` 强制走一遍，采集目标始终是 `\\.\DISPLAY10`，不再切窗口。
+
+### 2. 显示布局看门狗（`windows/ScreenLink.Agent/DisplayWatchdog.cs`）
+
+每 3 秒（挂在代理的 1 秒轮询里限速）：
+
+1. 布局签名变了（拓扑 / 序号 / 位置尺寸）→ 重新扫描并把新列表推给平板；
+2. 采集目标是"某块显示器"但已**过期**（屏没了 / 序号变了 / 位置尺寸变了）→ 按配置
+   （设备名优先、其次序号）重新解析 —— 采集目标里的矩形是选屏那一刻的快照，显示重新枚举后就废了；
+3. 配置要投的屏**整个不在了**、而系统里还有虚拟屏 / 未点亮的屏 → 重新切一次扩展（限速 30 秒）。
+
+### 3. 托盘右键两项（不用打开主窗口）
+
+- **「转换为辅助屏幕（USB-C）」** = 主界面「一键切换为扩展副屏」的托盘版：
+  确认服务在跑（没跑就顺手启）→ 单屏且没装虚拟显示器驱动时引导装内置驱动（**要弹确认**，装驱动要 UAC）
+  → 写 `extend-display.flag` → 3 秒后读健康文件，用**托盘气泡**报结果。
+- **「连接到 ▸」**：菜单展开时**异步**枚举（先显示"正在扫描…"，同步枚举会把右键菜单卡死），分三组：
+  **已配对 / 连过的**（`%ProgramData%\ScreenLink\paired-tablets.json`）→ **当前 USB 设备**（adb，带名字）
+  → **局域网里的平板**（UDP 发现）。点一台就把 `LinkMode` + `WifiHost`/`WifiPort` 或 `AndroidSerial`
+  **写进 `screenlink.json`**，再写 `connect-now.flag` 让代理立刻重连
+  （代理还会顺手清掉平板端「已手动退出」标记 —— 不清的话主动点连接会毫无反应）。
+
+**新增配置项**：`AndroidSerial`（只连这台 USB 设备；空 = 自动选第一台）。
+**「已配对」名单只是住址簿，不是白名单** —— Windows 端以前根本不记平板（密钥只存在平板那边，
+按 deviceId 存"已配对的电脑"），连接照样要过协议 v2 的配对认证（USB 隧道除外）。
+
+### 4. 这一轮顺带发现的两个既有问题（**没动**）
+
+- `DxgiCapture.TryCreate` 里 `IDXGIOutput5.DuplicateOutput1` 在**第二个进程**里对虚拟屏调用时
+  会抛 `AccessViolationException`，.NET Core 抓不住、**进程直接死**（代理自己那条路目前正常）。
+  所以 `MfTest.exe blankprobe` 默认不碰 DXGI（`--frames` 才碰）。
+- 仓库里**没有 `tools\platform-tools`** → `tools\build-up.ps1` 产出的绿色版**不含 adb**
+  （USB 模式开箱不可用）。现网跑的 `D:\Windows` 是自带 adb 的。
+
+### 5. 清晰度升级：副屏分辨率（2026-12-24 下午）
+
+**"字体不清晰"的真正原因不是码率，是分辨率被拉来拉去**：
+
+平板端日志（`MainActivity`）会直接给出放大系数：
+
+```
+upscale: container=3048x2032 rect=3048.0x1905.0 video=2304x1440 windowScale=1.0 → 1.3229166
+```
+
+`video=2304x1440`（还是被自适应缩放降到 90% 的结果）被放大 **1.32 倍**铺满平板 → 文字必糊。
+**平板上 1:1 原始像素显示**（顶栏「1:1」按钮 / 设置开关）时 `upscale = 1.0`，字才是锐的。
+
+**分辨率阶梯（这台机器实测，虚拟屏 MttVDD）**：
+
+| 副屏分辨率 | 平板放大 | 帧率 | 说明 |
+|---|---|---|---|
+| 1920×1080 | 1.59× | 30 fps | 糊 |
+| 2560×1600 | 1.19× | 22 fps | 折中 |
+| **3048×2032（= 平板原生）** | **1.0×** | **24 fps** | **1:1，最清晰** |
+
+⚠️ DXGI 采集成本跟**整块输出**的像素走（`CopyResource` 整张纹理），不是跟裁剪区域走 ——
+所以副屏分辨率越高，单帧越贵（1920×1080 → 28 ms，3048×2032 → 40~60 ms）。
+
+**改副屏分辨率的机制**（`VirtualDisplayController`，实测有效）：
+
+1. 驱动宣告的模式**完全来自** `C:\VirtualDisplayDriver\vdd_settings.xml` 的 `<resolutions>` 列表；
+2. 目标模式**已在列表里** → 直接 `ChangeDisplaySettingsEx` 切（**不用重启设备**，最快）；
+3. 目标模式**不在列表里** → 往 xml 里加一条 → **重启虚拟屏设备节点**
+   （`CM_Disable_DevNode` / `CM_Enable_DevNode`，要管理员 → 只有代理能做）→ 再切模式。
+
+⚠️ 重启设备节点有两个坑（都实测撞过）：
+
+* **设备名会变**：`\\.\DISPLAY10` → `\\.\DISPLAY11`。所以认副屏必须认 **DeviceId**（`Root\MttVDD`），
+  新增配置项 `DisplayId` 就是干这个的（`CaptureTargetFactory` 先按 DeviceId 找，再按名字 / 序号）；
+* **采集会失败几秒** → 代理会以为"采集停滞"而自杀重启（实测连着重启 3 次）。
+  新增 `LinkSessionRunner.CaptureStallGraceUntil` 宽限期（改动显示状态前先设 30~60 秒）。
+
+**自适应缩放必须锁住**：用户明确选了分辨率之后，`AdaptiveScaleEnabled=false` ——
+否则自适应会为了凑 60fps 把采集分辨率降回去（实测 100% → 90%），清晰度刚提上来又被压回去。
+同时把帧率目标从 60 降到 30（高分辨率下这台机器跑不满 60fps，硬凑只会白白折腾）。
+
+**新增配置项**：`SecondaryResolution`（空=不干预 / `auto`=跟随平板 / `2560x1600` 等）、
+`DisplayId`（副屏的稳定标识）。界面「副屏卡片」里新增了「副屏分辨率」下拉框。
+
+**「跟随平板」的时序坑**：写 flag 的那一刻平板可能还没连上 → 拿不到它的原生分辨率 →
+这次请求白发了。所以代理还有一个「平板连上后自动补上」的同步（限速 30 秒）。
+
+### 6. ⚠️⚠️ DXGI 的雷：虚拟屏上 `DuplicateOutput1` 会**原生崩溃**
+
+**症状**：代理被服务反复重启（每 5~8 秒一次），退出码 `0xC0000005`，
+事件日志里是：
+
+```
+System.AccessViolationException: Attempted to read or write protected memory.
+   at Vortice.DXGI.IDXGIOutput5.DuplicateOutput1_(...)
+   at ScreenLink.Windows.Core.Capture.DxgiCapture.TryCreate(...)
+```
+
+`.NET Core` **抓不住**原生 AV → 进程直接死，try/catch 完全没用。
+
+**触发条件**：在 IddCx 虚拟显示器上新建 DXGI 复制（副屏换过分辨率 / 设备节点重启过之后必现；
+1920×1080 上跑几小时都没事）。
+
+**修法**：`DxgiCapture` 里先判断这个 DXGI 输出是不是**虚拟显示器**
+（`Description.DeviceName` 对上 `ScreenCapture.ListDisplays()`，再看 DeviceId 是不是 `Root\…`），
+是的话**跳过 `DuplicateOutput1`**，改用旧版 `IDXGIOutput1::DuplicateOutput`；
+旧版也不行就跳过这个输出 → 上层退回 GDI BitBlt（慢一点，但绝不崩）。
+
+⚠️ 这条**不是**我引入的（改动前就存在），但它会把"改分辨率"这个功能变成"代理崩溃循环"，
+所以改分辨率的功能必须先排掉这颗雷。
+
+### 7. 这一轮顺手修掉的两个 bug
+
+- 副屏分辨率的 flag 处理读的是**代理启动时的配置快照** → 界面刚改的配置它看不见
+  （日志：「配置是「不干预」」）。现在改成**现读磁盘上的配置**。
+- 显示看门狗重建采集目标后**没更新配置里的副屏标识** → 设备名变了就再也认不出那块屏。
+  现在会顺手把 `DisplayIndex` / `DisplayName` / `DisplayId` 一起更新。
+
+### 8. 最终方案：**1920×1080 源 + 平板自动 1:1**（清晰 + 流畅 兼得）
+
+**关键认知**：副屏是 1920×1080 并不等于糊 —— 糊的是"**被放大**"。
+把源分辨率提到 3048×2032 确实能 1:1，但 DXGI 采集成本是**整块输出**的像素
+（`CopyResource` 整张纹理），帧率会掉到 20~25。
+
+真正该做的是：**源保持 1920×1080（采集便宜 → 40 fps），平板按 1:1 原始像素显示**
+（每个源像素落到一个屏幕像素 → 字是锐的，画面只是没有铺满，四周留黑边）。
+
+**平板端改动**（`VideoGeometry.shouldUseNativeScale` + `MainActivity`）：
+
+* 显示模式改成**三态**：`自动` / 强制 1:1 / 强制铺满（prefs 存 Int）。
+* **自动**的判据 = "会不会被放大"：源比屏幕小 → 用 1:1；源比屏幕大 → 铺满（等比缩小，等价）。
+* 老的 Boolean 偏好要迁移：`prefs.getInt` 碰到 Boolean 会抛 ClassCastException，
+  所以先看 `prefs.all[]` 的实际类型（老值 false → 归到「自动」）。
+* 实际状态会随视频分辨率变 → 设置开关和顶栏按钮都要跟着刷新（`applyNativeScaleUi`）。
+* 单元测试：`VideoGeometryTest`（4 个新用例）。
+
+**Windows 端**：`SecondaryResolution` 默认改成 **1920x1080**（不是 auto）；
+副屏分辨率变了以后要"保持一致"（`TrySyncSecondaryResolutionAsync`，限速 30 秒）——
+改分辨率可能要重启虚拟屏设备节点，重启后驱动可能回到自己的默认分辨率。
+
+**最终实测（这台机器）**：
+
+| 项 | 值 |
+|---|---|
+| 副屏（虚拟显示器） | 1920×1080 |
+| 推流 | 1920×1072 @ **39~43 fps** |
+| 平板放大系数 | **1.0**（1:1 原始像素） |
+| 1:1 裁剪看字 | 锐（笔画边缘是硬的） |
+
+⚠️ 装 APK 的坑：平板上装的是 **release 签名**，debug APK 装不上
+（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`）。**绝对不能卸载**（会丢平板上的配对记录），
+只能用 `D:\packageAPK\package-apk.ps1 -BuildType release -Install`。
+
+### 9. 收尾：虚拟屏**彻底不走 DXGI**（GDI 反而更快）+ 1:1 按钮改成三态循环
+
+**为什么虚拟屏不能走 DXGI**：在 IddCx 输出上新建桌面复制会**原生崩溃**
+（`0xC0000005`，.NET Core 抓不住 → 代理进程直接死、服务每 5 秒重启一次）。
+实测**与用哪个 API 无关**（`DuplicateOutput1` 和旧版 `DuplicateOutput` 都崩），
+与**模式**有关：非默认模式（3048×2032 等）必崩。
+
+**现在的做法**：`DxgiCapture.TryCreate` 里**整个跳过虚拟显示器输出**
+（`Description.DeviceName` 对上 `ScreenCapture.ListDisplays()`，DeviceId 是 `Root\…` 就是虚拟屏）
+→ 上层自动退回 **GDI BitBlt**。
+
+⚠️ 实测结果出乎意料：**GDI 反而更快**。
+
+| 采集路径 | 1920×1072 | 备注 |
+|---|---|---|
+| DXGI（虚拟屏） | 40~42 fps | 而且随时可能原生崩溃 |
+| **GDI BitBlt（虚拟屏）** | **60 fps** | 两线程并行 BitBlt，取帧 27~30 ms，转换 4 ms |
+
+（DXGI 路径只留给物理显示器 —— 主屏/HDMI 屏上它一直没问题。）
+
+**1:1 按钮改成三态循环**：自动 → 强制 1:1 → 强制铺满 → 自动。
+
+⚠️ 顺序很关键：「自动 → 强制 1:1」这一步画面**不变**（自动模式下本来就是 1:1），
+所以**手滑点一下不会把清晰度关掉**。之前是"直接取反"，在自动模式下第一次点就切到铺满 —— 反而更糊。
+
+**最终状态（这台机器）**：副屏 1920×1080 → 推流 1920×1072 @ **60 fps** → 平板 `upscale = 1.0`（1:1）。
+
+**用 adb 点平板上的按钮**（这个会话里合成鼠标在 Windows 上无效，但平板可以）：
+
+```powershell
+adb shell uiautomator dump /sdcard/ui.xml   # 拿按钮 bounds（1:1 在 1487,22..1707,107）
+adb shell input tap 1597 64                  # 点「1:1」
+adb logcat -d | Select-String 'upscale:'     # 确认 → 1.0
+```
+
+⚠️ 装 APK 必须是 **release**（平板上是 release 签名，debug 包签名不匹配会装不上，
+而且**绝对不能卸载** —— 会丢平板上的配对记录）。
+
+### 10. 副屏分辨率 = 电脑主屏分辨率（2026-12-24 晚，最终形态）
+
+用户要的是"副屏跟电脑现在一样分辨率，平板上放大一点就行"。最终状态：
+
+| 项 | 值 |
+|---|---|
+| 副屏（Virtual Display Driver） | **2880×1800**（= 电脑主屏） |
+| 推流 | **2880×1792 @ 27 fps**（满分辨率，码率 28 Mbps） |
+| 平板放大系数 | **0.946**（视频 2880×1792 被略微缩到面板可用区 —— 完全不放大） |
+
+#### 改虚拟屏分辨率的完整机制
+
+1. 驱动宣告的模式**完全来自** `C:\VirtualDisplayDriver\vdd_settings.xml` 的 `<resolutions>`；
+2. 目标模式**已在列表里** → `ChangeDisplaySettingsEx` 直接切（不需要重启，快）；
+3. **不在列表里** → 往 xml 插一条 → **重启虚拟屏设备节点** → 再切。
+
+⚠️ 重启设备节点只能用 **`pnputil /restart-device "<实例id>"`**：
+`CM_Disable_DevNode` 对这种**软件设备节点**无效（返回 CR_NO_SUCH_DEVNODE=5，提权也不行），
+`devcfg.dll` 的 `DiDisableDevice` 在这台机器上不存在，`SetupDiDisableDevice` 也没导出。
+设备节点实例 id 用 SetupAPI 枚举**显示类**（GUID `{4d36e968-…}`）拿，
+按 **FriendlyName 含 "Virtual Display"** 匹配 → `ROOT\DISPLAY\0000`。
+
+⚠️ **每次重启设备节点，设备名都会变**（DISPLAY10 → 11 → … → 49），
+而且会**留下多个僵尸显示节点**（DeviceId 全是 `Root\MttVDD`，DeviceString 却是各路适配器的名字）。
+⇒ 认副屏必须用 `DisplayTopologyManager.PickVirtualDisplay`：
+**先认名字里带 "Virtual Display" 的那块 → 再按 DeviceId → 只保留已接桌面的 → 取面积最大的**。
+认错的后果很具体：拿到旧的 1920×1080 节点 → "当前分辨率 ≠ 配置" → 无限重启设备。
+
+⚠️ 驱动重启后要 **2~5 秒**才重新宣告模式，而且**每次重启后设备名又变了**
+→ 等模式时必须**每轮重新找一次那块屏**（用旧名字查永远查不到）。
+另外：**重启后驱动自己就以设置文件的第一项起来了** → 先看当前模式是不是已经是目标，
+是就算成功（不用再"切"，切会失败）。
+
+#### 两个"会自己跟自己打架"的坑
+
+* **自适应缩放**：选了分辨率就必须**锁住**它（`AdaptiveScaleEnabled=false`），
+  否则它为了凑帧率会把分辨率降回去（实测 2880×1800 被压到 2304×1440 = 80%）。
+  ⚠️ 锁要由**配置**驱动（`SecondaryResolution` 非空就锁），不是"执行切换时才锁" ——
+  分辨率本来就对得上时不会触发切换，锁就漏了。
+* **"保持一致"的同步**：改完分辨率后设备还在抖（实例换名、模式列表慢慢补齐），
+  这时"当前分辨率 ≠ 配置"是**正常现象** → 必须有 **120 秒冷却**，否则每 23 秒重启一次设备。
+
+#### ⚠️⚠️ 写配置文件时 JSON 转义会**让服务起不来**
+
+往 `screenlink.json` 写 `"DisplayId": "Root\MttVDD"`（**单个反斜杠**）→ JSON 非法 →
+服务的 `AddJsonFile` 在 **Build() 阶段**就抛 → 服务**启动超时**（事件日志 7000/7009
+"The service did not respond to the start or control request in a timely fashion"），
+**完全看不出是配置坏了**（服务自己的日志一行都没有）。
+
+⇒ 写完配置**必须校验 JSON**（`ConvertFrom-Json`）再落盘；
+JSON 里的反斜杠要写两个：`"Root\\MttVDD"`。
+
+#### 机器上同时插着平板和**安卓模拟器**时
+
+adb 列表第一个可能是模拟器（`emulator-5554`）→ 连上发现没装我们的 App →
+**每秒"连上→断开"空转**（日志满屏 PeerClosed）。
+⇒ `LinkSessionRunner` 选设备时**跳过序列号以 `emulator-` 开头的**；
+服务自己的 session0 采集路径也要认 `AndroidSerial`（以前只有代理认）。
+
+## 十、2026-12-24 晚间：配对流程 + 端口 50000 + 选屏被吃掉
+
+### 1. "一直提示配对这台电脑"的真凶
+
+现场：平板反复弹「配对这台电脑」，**输对了码还是弹**。
+
+查 `C:\ProgramData\ScreenLink\logs\agent-*.log` + 平板 logcat，根因是**两件事**：
+
+1. **局域网里还有一台电脑在拨号**：`DESKTOP-O8JA672`（192.168.31.193，deviceId `ecf0b04d…`）
+   每 9 秒拨一次平板、一直没配对 → 平板不停弹框。
+   用户输的码被绑到**那台**电脑的 deviceId 上 → MAC 对不上 → 「配对码不对」→ 继续弹。
+   ⇒ **弹框要的是"发起拨号那台电脑"的码**，不是本机的。
+2. **本机的两个真 bug**（已修）：
+   - 电脑收到平板的 `AuthFail` 只记日志，**不结束等 HelloAck 的等待** →
+     白等 5 秒、报成"可能版本不匹配"，还会**给平板回一条 AuthFail**，
+     那条可能落到**下一条连接**上 → 把刚连上的掐掉 → 平板再弹一次框。
+   - 平板的 `AuthFail` 走异步队列、`failAuth` 发完立刻 `socket.close()` → **帧经常丢**。
+   - 平板的配对码可能绑到**空 deviceId** 上 → 永远匹配不上。
+
+   修法见 `docs/PAIRING-PLAN.md`「2026-12-24」小节；自测 `MfTest.exe auth`
+   新增两条用例（AuthFail 帧 → **1~3 ms 立刻失败**、**不再回帧**）。
+
+2. **认证失败要退避 30 秒**（`LinkSessionRunner.DelayBeforeRetryAsync`）：
+   以前失败后 1~5 秒就重拨一次 —— 认证没过时这是**骚扰**（平板每次都被戳一下）。
+   现在认证类失败（没配对 / 码不对 / 被限速）→ 等 30 秒；其它失败照旧 500ms→5s。
+
+### 2. 协议端口 5000 → **50000**（可在桌面程序里改）
+
+- 5000 太容易被别的软件占用（占用后的现象是"连不上"，极难定位）。
+- 新配置项 **`Port`**（默认 50000）**一个值管三个方向**：平板 listen / 电脑 listen /
+  电脑拨号 / `adb forward` 隧道目标端口。旧的 `WifiPort` 字段保留但**不再生效**。
+- 桌面程序「连接方式」页新增**端口**输入框（`Main_Link_Port`），改完立刻生效。
+- 安卓端 `ProtocolPorts.TCP = 50000` / `DISCOVERY = 50001`；
+  `PortsTest` 把这两个数字钉死（两端必须同时改）。
+- ⚠️ 两端没有共享代码 —— **改端口必须两端同时改**，否则 USB 能连、WiFi 连不上。
+
+### 3. 选屏被"看门狗"吃掉（选了主屏又自动回副屏）
+
+- 看门狗（`DisplayWatchdog`，每 3 秒）判"采集目标过期"后**按配置重新解析**，
+  而配置里的 `DisplayId`（副屏标识）还指着虚拟屏 → **每 3 秒弹回副屏**。
+- 修法（三处一起）：
+  1. `CaptureTargetFactory` 的选屏顺序改成 **名字 → 序号 → DisplayId(副屏)**
+     （原来 DisplayId 排最前）。
+  2. 看门狗找"当前那块屏"时**先按配置里的名字**找，别一律按 DisplayId。
+  3. **平板上选屏会落盘**（代理侧 `SelectDisplayRequested` → 写 `screenlink.json`），
+     不落盘的话看门狗永远按旧配置把你弹回去。
+- 「配置里的副屏标识已更新」那段**只在配置要投的就是虚拟屏时才改**
+  `DisplayName/DisplayIndex`（否则会把用户选的主屏覆盖掉）。
+
+### 4. 副屏卡片：一键安装驱动 / 一键转成副屏 ⇄ 转成主屏
+
+- **驱动装了就不再显示「一键安装」**（`BtnInstallVdd` → `Visibility.Collapsed`）。
+- **已经是扩展副屏时**，那个按钮变成「**转成主屏**」（`internal-display.flag` →
+  代理执行 `DisplayTopologyManager.SwitchToInternal`，并把采集源切回"整个桌面"）。
+  ⚠️ 不切回采集源的话，目标还指着已经不存在的虚拟屏 → 全黑；
+  而且看门狗会以为"屏掉了"又自动切回扩展（等于撤销用户的选择）。
+
+### 5. 托盘「启动/停止服务」不该弹 UAC（2026-12-24 22:0x 修）
+
+现象：托盘右键「停止服务」点了没反应；就算真停了，20 秒后又自己起来。
+
+三个原因叠在一起：
+
+1. **界面没有启停服务的权限** —— 界面是**服务用用户令牌拉起来的**
+   （托盘图标要出现在用户的任务栏通知区里），不是 SYSTEM，
+   所以 `sc stop` 直接拿到「拒绝访问」(OpenService 失败 5)。
+   → 修法：服务在启动时给**当前登录用户**单独加一条 SDDL ACE
+   （`CCLCSWRPWPDTLOCRRC` = start/stop/change-config），
+   托盘里启停就是秒回、**不用 UAC**。
+   ⚠️ 只给**这一个用户**（用 SID），不给 "Authenticated Users"（那包含网络登录的人）。
+   ⚠️ SDDL 里的账号名**必须用 SID**：中文账号名经命令行传给 sc.exe 会被按 ANSI 码页
+   转换 → 报 1337「指定的账户不存在」。
+   ⚠️ ACE 要插进 **DACL 段**（`D:(...)`）末尾，不是整个 SD 末尾 ——
+   后面还有 `S:(...)`（SACL），插那儿报 1804「指定的数据类型无效」。
+2. **服务被强杀 → 被当成"失败" → 恢复动作把它拉回来** ——
+   服务进程里有些常驻线程不会自己退出，`sc stop` 之后 SCM 等一会儿就**强杀**它。
+   → 修法：**服务自己在 `StopAsync` 里先清掉失败恢复动作**
+   （`sc failure ... actions= ""`；普通用户改不了这个配置，只能服务自己来），
+   启动时再把恢复动作装回去（`ArmFailureRecovery`）。
+3. **没有反馈** —— 以前只在日志里留一行字，托盘这边毫无动静。
+   → 修法：成功/失败都弹**托盘气泡**；并且 `sc` 失败码 5（拒绝访问）时
+   **自动退回提权子进程**（`ScreenLink.exe --service-control stop|start`），
+   老版本装的机器（没有那条 ACE）也还能用。
+
+实测（普通用户身份，无 UAC）：`sc stop` → 35 秒后仍是 Stopped（没被拉回来）→
+`sc start` → Running，失败恢复动作自动装回。
+
+### 6. 副屏卡片的按钮是**双态开关**（2026-12-24 22:3x 改）
+
+「扩展副屏 ⇄ 转成主屏」是**同一个按钮的两个功能**，互相转换：
+
+| 当前状态 | 按钮显示 | 点击后 |
+|---|---|---|
+| 没扩展（Single / InternalOnly / Clone） | 一键切换为扩展副屏 | 扩展副屏（`extend-display.flag`）|
+| 已经是 Extend | 转成主屏（只用主屏） | 收回扩展（`internal-display.flag`）|
+
+- ⚠️ **切换落地之前按钮保持禁用**（显示「正在切换…」）：
+  切换要几秒（可能要重启虚拟屏设备节点），这期间再点一下就会和上一次操作
+  打架（flag 互相覆盖、状态错乱）。
+  → 用「待办状态」实现：点完挂上 `_pendingExtendAction`，
+  **等健康文件确认了新拓扑**才解除待办、重新启用、并把按钮换成**另一个功能**。
+- ⚠️ 待办最多等 45 秒，超时（代理挂了 / 健康文件不更新）就放弃待办、
+  把按钮放回去并记一条日志 —— 别让按钮永远灰着。
+- 状态必须取**代理会话**的（健康文件里的 `DisplayTopology`）：
+  界面进程枚举的是自己会话（RDP）的显示器，看到的不是那块副屏。
+- 实测（服务端 flag 路径）：`internal-display.flag` → 拓扑变 `InternalOnly`；
+  `extend-display.flag` → 拓扑回 `Extend`；两个方向都通。
+
+## 十一、2026-12-25：画面"一层雾"的根因 + 一轮全面体检
+
+### 1. "一层雾"= 码流说的和数据做的不一致（已修）
+
+**现象**：平板上的画面像蒙了一层雾，黑不黑、白不白，文字发灰。
+
+**根因**（用 `MfTest.exe` 默认命令编一段真实码流 + 解析 SPS 证实的）：
+
+| 环节 | 实际情况 |
+|---|---|
+| Windows RGB→YUV（`ScreenCapture.BgraToNv12`） | **全范围 0~255** + BT.709 |
+| 微软 H.264 编码器写进 SPS 的 VUI | `video_full_range_flag=0`（**有限范围 16~235**）、不声明矩阵 |
+| 安卓 `MediaFormat` | `KEY_COLOR_RANGE=FULL` + `BT709` |
+
+解码端拿到两个互相矛盾的信号，不同芯片选边：信 VUI 的把 0~255 当 16~235 还原 → 对比度失真、发灰。
+
+**走过的弯路**：先试了 `CODECAPI_AVEncVideoNominalRange / ColorPrimaries / ColorTransfer / ColorMatrix`
+四个 ICodecAPI —— 微软软件编码器全部返回 `E_NOTIMPL`。媒体类型上的 `MF_MT_VIDEO_NOMINAL_RANGE`
+它收下但不往码流里写。代码保留（硬件编码器可能支持），但软件编码器得换路子。
+
+**修法**：`Media/SpsVuiPatcher.cs` —— 在 `H264Encoder.Encode` 输出处**改 SPS 的 VUI**：
+`video_full_range_flag` 置 1，补上 `colour_description`（primaries=1 / transfer=5 / matrix=1，都是 BT.709）。
+SPS 会变长 3 字节左右，位级重新对齐 + 重新加防竞争码；已是目标值的原样返回（幂等）。
+安卓端补了 `KEY_COLOR_TRANSFER=SDR_VIDEO`，和 VUI 完全一致。
+
+**怎么验证**：
+```powershell
+cd windows\MfTest\bin\Release\net8.0-windows\win-x64
+.\MfTest.exe                       # 默认命令会写出 test-output.h264
+python D:\Temp\opencode\sps-vui.py test-output.h264
+# 期望：video_full_range_flag=1, colour_description_present=1, primaries=1, transfer=5, matrix=1
+```
+安卓端是从码流里自己拆 SPS/PPS 建 `csd-0` 的，所以 Windows 这一处改完，平板拿到的一定是修正过的。
+
+> 参考做法：Sunshine 的 `encoderCscMode`（range + matrix）和 Moonlight 的
+> `KEY_COLOR_RANGE/STANDARD/TRANSFER` —— 都是"码流写清楚 + 客户端声明一致"。
+
+### 2. "副屏被吃掉"的真正源头：设置界面的下拉框（已修）
+
+`screenlink.json` 里 `DisplayName` 一直被改回主屏 `\\.\DISPLAY1`，而 `DisplayId` 指着虚拟屏 ——
+两边矛盾，按"名字→序号→DeviceId"的顺序就投了主屏。
+
+**源头不在代理，在界面**：`InitDisplayCombo` 的默认项是"第一块已连接的显示器"（= 主屏）；
+配置里名字/序号为空时界面选不中任何项，就停在默认项上，**一保存就把主屏的名字写回配置**。
+
+修法：下拉框加一项「副屏 · 自动（跟随虚拟显示器）」（`DisplayChoice.Index == -2`）。
+配置"无名字 + 无序号 + 有 DeviceId"时选中它；保存时写 `DisplayIndex=-1 / DisplayName=""`，
+让代理按**稳定的 DeviceId** 去找虚拟屏（`\\.\DISPLAYxx` 每次设备节点重启都会变，名字不可靠）。
+
+### 3. 顺手修掉的
+
+- **健康文件原子写**（`SessionCatalog.WriteHealth`）：每秒写、界面每秒读，以前直接 `WriteAllText`，
+  读到半截 JSON 会让 `_lastHealth` 瞬时为 null。现在 `.tmp` + `File.Move(overwrite)`。
+- **FileAck 回执失败不再静默**（`Agent Program.cs`）：落盘失败后回"空 Ack"这一步若也失败，
+  平板要等 120 秒超时 —— 现在记一条日志。
+- 两处 `GetAwaiter().GetResult()` 改成 `await`（`TryRescanDisplays` / `PruneDeadPeersAsync`，后者把释放挪到锁外）。
+- `ServiceOptions.WifiPort` 标 `[Obsolete] + [JsonIgnore]`，去掉代理里对它的变更检测。
+- 编译警告：`ParsePortBox(string? text)`；DPI 从两个 app.manifest 挪到 csproj。
+- `AGENTS.md` 两个 `## 六、` → 第二个改成 `## 六之二、`。
+
+### 4. ⚠️ 一个差点犯的错：本地化"死文案"是误报
+
+静态扫描 `Loc.Get("...")` 发现 92 个 key 没被引用 —— **差点删掉**。
+实际上它们是通过 `LabelKey` / `_statusTextKey` / `BookPageTitleKeys` / `QualityPresets[].HintKey`
+这类**变量**引用的。`MainWindow.xaml.cs` 里 `Loc.Get(变量)` 有 30 多处。
+**规则**：删本地化 key 之前必须用运行时手段（`verify-i18n.ps1` 跑一遍所有页面）确认，静态扫描不算数。
+
+### 5. 仍留着的
+
+- 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
+- DXGI 在 IddCx 适配器上原生崩溃的**真正原因**不明；现在是整块适配器绕开（物理屏退回 GDI）。
+- `System.gc()`（`ScreenLinkService.kt` OOM 分支）—— 看过上下文后**保留**：OOM 后主动回收是合理防御。

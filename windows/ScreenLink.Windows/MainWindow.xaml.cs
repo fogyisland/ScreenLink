@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -139,6 +139,10 @@ public partial class MainWindow : Window
         _tray.FileTransferRequested += ShowFileTransfer;
         _tray.OpenLogFolderRequested += OpenLogFolder;
         _tray.ToggleServiceRequested += ToggleService;
+        // 托盘右键「转换为辅助屏幕（USB-C）」/「连接到」—— 不用打开主窗口
+        _tray.ExtendDisplayRequested += () => _ = OnTrayExtendDisplayAsync();
+        _tray.ConnectRequested += target => _ = OnTrayConnectAsync(target);
+        _tray.ConnectTargetsProvider = GetConnectTargetsAsync;
         // 托盘里点「安装服务…」→ 弹确认窗口（用户已经在菜单里主动点了，
         // 这里不该因为「以后不再询问」而跳过 —— 他就是想看清楚装什么）
         _tray.InstallServiceRequested += () =>
@@ -291,26 +295,81 @@ public partial class MainWindow : Window
 
                 var r = ServiceInstaller.StartService();
                 if (r.Success)
+                {
                     AppendLog(Loc.Get("Main_Log_ServiceStarted"));
+                    _tray?.ShowBalloon(Loc.Get("Main_Log_ServiceStarted"));
+                }
                 else if (r.NeedElevation)
+                {
+                    // ⚠️ 界面不是管理员 → **提权再试一次**。
+                    //    以前到这里就结束了（只在日志里留一行"需要管理员权限"），
+                    //    什么都没做 → 用户看到的就是"点了没反应"。
                     AppendLog(Loc.Get("Main_Log_ServiceNeedAdmin", r.Message));
+                    var er = await ServiceInstaller.StartServiceElevatedAsync();
+                    ReportServiceControl(er, Loc.Get("Main_Log_ServiceStarted"));
+                }
                 else
+                {
                     AppendLog(Loc.Get("Main_Log_ServiceStartFailed", r.Message));
+                    _tray?.ShowBalloon(Loc.Get("Main_Log_ServiceStartFailed", r.Message), true);
+                }
             }
             else
             {
+                // ⚠️ 不在这里清「失败恢复」动作 —— 界面进程没有那个权限
+                //    （普通用户改不了服务的失败恢复配置）。是**服务自己**在停止时清的
+                //    （见 ScreenLinkWorker.StopAsync）。
                 var (code, output) = RunScVerbose("stop " + ServiceInstaller.ServiceName);
-                AppendLog(code == 0
-                    ? Loc.Get("Main_Log_ServiceStopped")
-                    : Loc.Get("Main_Log_ServiceStopFailed", code, output));
+                if (code == 0)
+                {
+                    AppendLog(Loc.Get("Main_Log_ServiceStopped"));
+                    _tray?.ShowBalloon(Loc.Get("Main_Log_ServiceStopped"));
+                }
+                else if (code == 5)
+                {
+                    // ⚠️ 退出码 5 = "拒绝访问" = 界面进程不是管理员。
+                    //    以前到这里就结束了：只在日志里留一行"停止失败"，
+                    //    托盘那边一点反馈都没有 → 用户看到的就是"点了没反应"。
+                    AppendLog(Loc.Get("Main_Log_ServiceNeedAdmin", output));
+                    var er = await ServiceInstaller.StopServiceElevatedAsync();
+                    ReportServiceControl(er, Loc.Get("Main_Log_ServiceStopped"));
+                }
+                else
+                {
+                    AppendLog(Loc.Get("Main_Log_ServiceStopFailed", code, output));
+                    _tray?.ShowBalloon(Loc.Get("Main_Log_ServiceStopFailed", code, output), true);
+                }
             }
 
+            ServiceRunningFresh();
             _tray?.SetServiceRunning(ServiceRunning());
             RefreshServiceDependentUi();
         }
         catch (Exception ex)
         {
             AppendLog(Loc.Get("Main_Log_ServiceOpFailed", ex.Message));
+            _tray?.ShowBalloon(Loc.Get("Main_Log_ServiceOpFailed", ex.Message), true);
+        }
+    }
+
+    /// <summary>
+    /// 提权子进程（启动 / 停止服务）的结果 → 日志 + **托盘气泡**。
+    ///
+    /// ⚠️ 气泡是必须的：托盘模式下主窗口是隐藏的，用户看不到日志区 ——
+    ///    没有气泡的话，他点完菜单只能"猜有没有生效"。
+    /// </summary>
+    private void ReportServiceControl(ServiceInstaller.InstallResult result, string okText)
+    {
+        if (result.Success)
+        {
+            AppendLog(okText);
+            _tray?.ShowBalloon(okText);
+        }
+        else
+        {
+            string msg = result.Message.Length > 0 ? result.Message : Loc.Get("Svc_Err_Failed");
+            AppendLog(msg);
+            _tray?.ShowBalloon(msg, true);
         }
     }
 
@@ -521,6 +580,7 @@ public partial class MainWindow : Window
             {
                 RebuildPresetCombo();
                 RebuildMaxResCombo();
+                RebuildSecondaryResolutionItems();
                 RebuildComboItems(EncoderCombo, EncoderOptions);
                 RebuildComboItems(RateControlCombo, RateControlOptions);
                 RebuildComboItems(LinkModeCombo, LinkModeOptions);
@@ -792,6 +852,12 @@ public partial class MainWindow : Window
         InitPresetCombo();
         UpdatePresetSelection();
 
+        // 副屏分辨率下拉框（清晰度的上限）
+        _uiReady = false;
+        RebuildSecondaryResolutionItems();
+        _uiReady = true;
+        UpdateSecondaryResolutionHint();
+
         // 日志区默认折叠（标题栏上显示最后一条日志）
         ApplyLogCollapsed();
 
@@ -1046,6 +1112,25 @@ public partial class MainWindow : Window
     /// 代理每 10 秒把统计写进 health 文件（SessionCatalog.WriteHealth），
     /// 这里每 2 秒读一次（比代理的写入频率高，读到旧值也无所谓）。
     /// </summary>
+    /// <summary>
+    /// 「扩展副屏 / 转成主屏」按钮的**待办状态**。
+    ///
+    /// * null      —— 没有待办，按钮按当前状态显示对应功能；
+    /// * "extend"  —— 正在切到扩展副屏；
+    /// * "primary" —— 正在收回扩展（转成主屏）。
+    ///
+    /// ⚠️ 待办期间按钮**保持禁用**：切换要几秒（可能要重启虚拟屏设备节点），
+    /// 这期间再点一下就会和上一次操作打架（flag 互相覆盖、状态错乱）。
+    /// 等健康文件确认了新状态，才重新启用、并把按钮换成**另一个功能**。
+    /// </summary>
+    private string? _pendingExtendAction;
+
+    /// <summary>挂上待办的时刻（超时了就放弃待办，别让按钮永远灰着）。</summary>
+    private DateTime _pendingExtendActionAt = DateTime.MinValue;
+
+    /// <summary>待办最多等这么久（秒）—— 超过就认为切换没成功，恢复按钮。</summary>
+    private const int ExtendActionTimeoutSeconds = 45;
+
     /// <summary>上次从健康文件看到的显示器列表（用来判断要不要刷新下拉）。</summary>
     private string _lastHealthDisplaysKey = "";
 
@@ -1658,6 +1743,12 @@ public partial class MainWindow : Window
                 if (pick < 0 && !string.IsNullOrEmpty(o.DisplayName))
                     pick = _displayItems.FindIndex(d =>
                         d.DeviceName.Contains(o.DisplayName, StringComparison.OrdinalIgnoreCase));
+                // ⚠️ 配置里没有名字/序号、但有 DeviceId → 这是「自动副屏」。
+                //    以前这种情况会落到下拉框默认项（第一块屏 = 主屏），
+                //    界面一保存就把主屏的名字写回配置 —— 用户要的副屏就被"吃"掉了。
+                if (pick < 0 && o.DisplayIndex < 0 && string.IsNullOrEmpty(o.DisplayName)
+                             && !string.IsNullOrEmpty(o.DisplayId))
+                    pick = _displayItems.FindIndex(d => d.Index == -2);
                 if (pick >= 0 && DisplayCombo is not null) DisplayCombo.SelectedIndex = pick;
             }
             else RbWholeScreen.IsChecked = true;
@@ -1682,6 +1773,8 @@ public partial class MainWindow : Window
                 i => i.Value.Equals(o.LinkMode ?? "", StringComparison.OrdinalIgnoreCase));
             LinkModeCombo.SelectedItem = linkItem ?? LinkModeOptions[0];
             WifiHostBox.Text = o.WifiHost ?? "";
+            PortBox.Text = (o.Port > 0 ? o.Port : 50000).ToString();
+            UpdatePortHint();
 
             // 广播（WiFi 模式下才有意义）
             if (BroadcastCheck is not null) BroadcastCheck.IsChecked = o.BroadcastMode;
@@ -1732,6 +1825,9 @@ public partial class MainWindow : Window
             o.LinkMode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
             o.WifiHost = (WifiHostBox.Text ?? "").Trim();
 
+            // 协议端口（平板 listen / 电脑 listen / 电脑拨号 共用）
+            o.Port = ParsePortBox(PortBox?.Text, o.Port);
+
             // 广播（只对 WiFi 有意义 —— USB 模式下界面已经把开关藏了）
             o.BroadcastMode = BroadcastCheck?.IsChecked == true;
 
@@ -1757,11 +1853,21 @@ public partial class MainWindow : Window
             }
             else if (RbDisplay.IsChecked == true)
             {
-                // 某块显示器（主屏 / 副屏）
+                // 某块显示器（主屏 / 副屏 / 自动副屏）
                 o.Source = "display";
                 var sel = DisplayCombo?.SelectedItem as DisplayChoice;
-                o.DisplayIndex = sel?.Index ?? -1;
-                o.DisplayName = sel?.DeviceName ?? "";
+                if (sel?.Index == -2)
+                {
+                    // 自动副屏：不写名字/序号，让代理按 DeviceId 找虚拟显示器
+                    //（\\.\DISPLAYxx 会随设备节点重启变化，名字不可靠）
+                    o.DisplayIndex = -1;
+                    o.DisplayName = "";
+                }
+                else
+                {
+                    o.DisplayIndex = sel?.Index ?? -1;
+                    o.DisplayName = sel?.DeviceName ?? "";
+                }
             }
             else if (!_sourceTouched && _loadedSource.Length > 0)
             {
@@ -2158,7 +2264,7 @@ public partial class MainWindow : Window
     /// <summary>下拉框里的一项：整个虚拟桌面，或某一块显示器。</summary>
     private sealed class DisplayChoice
     {
-        /// <summary>显示器序号（-1 = 整个虚拟桌面）。</summary>
+        /// <summary>显示器序号：-1 = 整个桌面；-2 = 自动副屏（按 DeviceId 找虚拟显示器）；≥0 = 具体某块</summary>
         public int Index { get; init; } = -1;
 
         /// <summary>设备名（写回配置用）。</summary>
@@ -2209,6 +2315,9 @@ public partial class MainWindow : Window
         var items = new List<DisplayChoice>
         {
             new() { Index = -1, Display = Loc.Get("Main_Display_All"), Detail = "" },
+            // 「自动副屏」= 不写死名字/序号，让代理按稳定的 DeviceId 去找虚拟显示器。
+            // 设备节点重启后 \\.\DISPLAYxx 会变，名字并不可靠（见 AGENTS.md 第十节）。
+            new() { Index = -2, Display = Loc.Get("Main_Display_AutoSecondary"), Detail = "" },
         };
 
         // ① 首选：代理写进健康文件的列表（= 真正能采集的屏）
@@ -2271,13 +2380,14 @@ public partial class MainWindow : Window
 
         // 默认选第一块已连接的显示器（没有就整个桌面）；
         // 重建时按序号或设备名保住用户原来选的那块屏
-        int defaultIdx = items.Count > 1 ? 1 : 0;
+        int firstReal = items.Count > 2 ? 2 : 0;
+        int defaultIdx = firstReal;
         if (preserveIndex is int want)
         {
             int found = items.FindIndex(i => i.Index == want);
             if (found >= 0) defaultIdx = found;
         }
-        if (defaultIdx == (items.Count > 1 ? 1 : 0) && !string.IsNullOrWhiteSpace(preserveDeviceName))
+        if (defaultIdx == firstReal && !string.IsNullOrWhiteSpace(preserveDeviceName))
         {
             int byName = items.FindIndex(i =>
                 i.DeviceName.Contains(preserveDeviceName, StringComparison.OrdinalIgnoreCase));
@@ -2294,13 +2404,19 @@ public partial class MainWindow : Window
         var sel = DisplayCombo.SelectedItem as DisplayChoice;
         if (sel is null) { SetText(DisplayHint, ""); return; }
 
+        if (sel.Index == -2)
+        {
+            SetText(DisplayHint, Loc.Get("Main_DisplayHint_AutoSecondary"));
+            return;
+        }
         if (sel.Index < 0)
         {
             SetText(DisplayHint, Loc.Get("Main_DisplayHint_All"));
             return;
         }
 
-        bool hasSecondary = _displayItems.Count > 2;   // 整个桌面 + 主屏 + 至少一块副屏
+        // 下拉框里前两项是「整个桌面」「自动副屏」，其余才是具体的屏
+        bool hasSecondary = _displayItems.Count(d => d.Index >= 0) > 1;   // 整个桌面 + 主屏 + 至少一块副屏
         SetText(DisplayHint, hasSecondary
             ? Loc.Get("Main_DisplayHint_Secondary", sel.Detail)
             : Loc.Get("Main_DisplayHint_Single", sel.Detail));
@@ -2378,17 +2494,76 @@ public partial class MainWindow : Window
             : new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF0, 0xB2, 0x7A));
         SetText(ExtendHintText, hintText);
 
-        if (BtnInstallVdd is not null && BtnInstallVdd.IsEnabled)
+        // ⚠️ 驱动装了就**不再显示**「一键安装」—— 装没装是**状态**，不是待办的事。
+        //    一直摆着一个"安装"按钮，用户会以为驱动没装上（实测装完它还在显示）。
+        if (BtnInstallVdd is not null)
         {
+            BtnInstallVdd.Visibility = hasVirtual ? Visibility.Collapsed : Visibility.Visible;
             BtnInstallVdd.Content = hasBundledVdd
                 ? Loc.Get("Main_Extend_Btn_InstallVddBundled")
                 : Loc.Get("Main_Extend_Btn_InstallVdd");
         }
+
+        // 「扩展副屏 ⇄ 转成主屏」：**同一个按钮，两个功能互相转换**。
+        //
+        //   已是扩展副屏 → 显示「转成主屏（只用主屏）」→ 点它收回扩展；
+        //   还没扩展     → 显示「一键切换为扩展副屏」→ 点它扩出副屏。
+        //
+        // ⚠️ 切换要几秒（可能要重启虚拟屏设备节点），这段时间按钮**保持禁用**：
+        //    再点一下就会和上一次操作打架（flag 互相覆盖、状态错乱）。
+        //    等健康文件确认了新状态，才重新启用并换成**另一个功能**。
+        if (BtnEnableExtend is not null)
+        {
+            bool isExtend = topoName == nameof(DisplayTopologyMode.Extend);
+            string backLabel = Loc.Get("Main_Extend_Btn_BackToPrimary");
+            string extendLabel = Loc.Get("Main_Extend_Btn_Enable");
+
+            if (_pendingExtendAction is not null)
+            {
+                // 目标状态到了没有？
+                bool reached = _pendingExtendAction == "extend" ? isExtend : !isExtend;
+                bool timedOut = (DateTime.Now - _pendingExtendActionAt).TotalSeconds
+                                > ExtendActionTimeoutSeconds;
+
+                if (reached)
+                {
+                    _pendingExtendAction = null;
+                    BtnEnableExtend.IsEnabled = true;
+                    BtnEnableExtend.Content = isExtend ? backLabel : extendLabel;
+                }
+                else if (timedOut)
+                {
+                    // 切换没成功（或健康文件没更新）→ 放弃待办，把按钮放回去，
+                    // 别让它永远灰着。
+                    AppendLog(Loc.Get("Main_Log_ExtendActionTimeout"));
+                    _pendingExtendAction = null;
+                    BtnEnableExtend.IsEnabled = true;
+                    BtnEnableExtend.Content = isExtend ? backLabel : extendLabel;
+                }
+                else
+                {
+                    BtnEnableExtend.IsEnabled = false;
+                    BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Working");
+                }
+            }
+            else
+            {
+                BtnEnableExtend.IsEnabled = true;
+                BtnEnableExtend.Content = isExtend ? backLabel : extendLabel;
+            }
+        }
+
+        // 副屏分辨率的提示（跟着健康文件里的实时分辨率走）
+        UpdateSecondaryResolutionHint();
     }
 
     private async void OnEnableExtendDisplay(object sender, RoutedEventArgs e)
     {
         if (BtnEnableExtend is null) return;
+
+        // ⚠️ 上一次切换还没落地 → 忽略这次点击。
+        //    （按钮那会儿是禁用的，这里是双保险：状态别被点乱。）
+        if (_pendingExtendAction is not null) return;
 
         // 单屏且未装虚拟显示器驱动时：若程序包已内置驱动，直接引导一键自动安装，避免点完"看似没反应"
         var curTopo = _lastHealth?.DisplayTopology;
@@ -2398,6 +2573,20 @@ public partial class MainWindow : Window
         bool isSingle = string.IsNullOrEmpty(curTopo)
             ? DisplayTopologyManager.GetStatus().Mode == DisplayTopologyMode.Single
             : curTopo == nameof(DisplayTopologyMode.Single);
+
+        // 按钮是**双态**的：当前已经是扩展副屏 → 这个按钮现在是「转成主屏」，
+        // 点它 = 收回扩展，只用主屏（反向操作）。
+        //
+        // ⚠️ 状态必须取**代理会话**的（健康文件里的 DisplayTopology）——
+        //    界面进程枚举的是自己会话（RDP）的显示器，看到的不是那块副屏。
+        bool isExtend = string.IsNullOrEmpty(curTopo)
+            ? DisplayTopologyManager.GetStatus().Mode == DisplayTopologyMode.Extend
+            : curTopo == nameof(DisplayTopologyMode.Extend);
+        if (isExtend)
+        {
+            await SwitchBackToPrimaryAsync();
+            return;
+        }
 
         if (isSingle && !hasVdd)
         {
@@ -2427,6 +2616,9 @@ public partial class MainWindow : Window
             }
         }
 
+        // 挂上待办：按钮保持禁用，直到健康文件确认拓扑真的变了。
+        _pendingExtendAction = "extend";
+        _pendingExtendActionAt = DateTime.Now;
         BtnEnableExtend.IsEnabled = false;
         BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Working");
 
@@ -2494,8 +2686,90 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Enable");
-            BtnEnableExtend.IsEnabled = true;
+            // ⚠️ **不在这里把按钮重新启用**：状态还没确认落地。
+            //    由 UpdateExtendDisplayUi 在健康文件确认后解除待办，
+            //    并把按钮换成**另一个功能**（扩展副屏 ⇄ 转成主屏）。
+            UpdateExtendDisplayUi(_lastHealth);
+        }
+    }
+
+    /// <summary>
+    /// 「转成主屏」：收回扩展副屏，只用主屏。
+    ///
+    /// 这是「一键切换为扩展副屏」的**反向**操作 —— 已经在副屏模式时，
+    /// 界面上的那个按钮会变成「转成主屏」。
+    ///
+    /// ⚠️ 服务模式下必须写 flag 请**代理**执行：
+    ///    <c>SetDisplayConfig</c> 要在交互式会话（代理所在的那个）里跑，
+    ///    界面进程自己跑会作用在错误的会话上。
+    /// </summary>
+    private async Task SwitchBackToPrimaryAsync()
+    {
+        if (BtnEnableExtend is null) return;
+
+        // 挂上待办：按钮保持禁用，直到健康文件确认扩展真的收回了。
+        // ⚠️ 这一步很关键 —— 收回扩展要几秒（可能要重启虚拟屏设备节点），
+        //    这期间再点一下就会和上一次操作打架。
+        _pendingExtendAction = "primary";
+        _pendingExtendActionAt = DateTime.Now;
+        BtnEnableExtend.IsEnabled = false;
+        BtnEnableExtend.Content = Loc.Get("Main_Extend_Btn_Working");
+
+        try
+        {
+            if (ServiceRunningCached())
+            {
+                string flag = Path.Combine(
+                    ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigDirectory,
+                    "internal-display.flag");
+                Directory.CreateDirectory(Path.GetDirectoryName(flag)!);
+                File.WriteAllText(flag, "1");
+                AppendLog(Loc.Get("Main_Log_ExtendBackRequested"));
+
+                // 等代理切换并回写配置与健康文件（约 1~3 秒）
+                await Task.Delay(2500);
+                ReloadOptionsFromDisk();
+                RefreshRemoteStatus();
+            }
+            else
+            {
+                var (ok, detail) = await Task.Run(() =>
+                {
+                    bool done = DisplayTopologyManager.SwitchToInternal(out string why);
+                    return (done, why);
+                });
+
+                AppendLog(Loc.Get(ok ? "Main_Log_ExtendBackOk" : "Main_Log_ExtendBackFail", detail));
+
+                if (ok)
+                {
+                    // 采集源回到"整个桌面"（现在唯一还亮着的那块屏 = 主屏）
+                    bool prev = _uiReady;
+                    _uiReady = false;
+                    try
+                    {
+                        RbWholeScreen.IsChecked = true;
+                        _sourceTouched = true;
+                        _displayTouched = false;
+                    }
+                    finally { _uiReady = prev; }
+
+                    UpdateSourceHint();
+                    ApplyTargetToRunner();
+                    SaveOptionsToDisk(Loc.Get("Main_What_Display"), announce: false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog(Loc.Get("Main_Log_ExtendBackFail", ex.Message));
+        }
+        finally
+        {
+            // ⚠️ **不在这里把按钮重新启用**：收回扩展还没确认落地。
+            //    由 UpdateExtendDisplayUi 在健康文件确认后解除待办，
+            //    并把按钮换成**另一个功能**（扩展副屏 ⇄ 转成主屏）。
+            UpdateExtendDisplayUi(_lastHealth);
         }
     }
 
@@ -3389,8 +3663,8 @@ public partial class MainWindow : Window
         try
         {
             var ips = ScreenLink.Windows.Core.Transport.LanDiscovery.LocalAddresses();
-            int port = ScreenLink.Windows.Core.Configuration.OptionsStore.Load().WifiPort;
-            if (port <= 0) port = 5000;
+            int port = ScreenLink.Windows.Core.Configuration.OptionsStore.Load().Port;
+            if (port <= 0) port = 50000;
 
             LocalIpHint.Text = ips.Count == 0
                 ? Loc.Get("Main_LocalIp_None")
@@ -3416,6 +3690,50 @@ public partial class MainWindow : Window
         _ = VerifyWifiHostAsync();
     }
 
+    /// <summary>
+    /// 「端口」输入框失焦：解析并保存。
+    ///
+    /// ⚠️ 端口是**协议级**的（平板 listen / 电脑 listen / 电脑拨号 / adb 隧道目标
+    ///    都用它），所以填错的后果是"完全连不上" —— 必须当场校验，
+    ///    非法值直接退回原来的（并在框里标红），而不是默默写一个坏值下去。
+    /// </summary>
+    private void OnPortChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+        if (PortBox is null) return;
+
+        string text = (PortBox.Text ?? "").Trim();
+        if (int.TryParse(text, out int port) && port is > 0 and <= 65535)
+        {
+            UpdatePortHint();
+            ScheduleSave(Loc.Get("Main_What_Port"));
+            return;
+        }
+
+        // 非法 → 还原成配置里的值
+        var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
+        PortBox.Text = (options.Port > 0 ? options.Port : 50000).ToString();
+        UpdatePortHint();
+    }
+
+    /// <summary>
+    /// 解析端口输入框；非法就退回 <paramref name="fallback"/>。
+    /// </summary>
+    private static int ParsePortBox(string? text, int fallback)
+    {
+        if (int.TryParse((text ?? "").Trim(), out int port) && port is > 0 and <= 65535) return port;
+        return fallback > 0 ? fallback : 50000;
+    }
+
+    /// <summary>端口框旁边的说明（跟着当前值走）。</summary>
+    private void UpdatePortHint()
+    {
+        if (PortHint is null) return;
+        int port = 50000;
+        if (int.TryParse((PortBox?.Text ?? "").Trim(), out int p) && p is > 0 and <= 65535) port = p;
+        PortHint.Text = Loc.Get("Main_Link_PortHint2", port);
+    }
+
     /// <summary>点「自动发现」：广播扫一遍局域网，把找到的平板填进地址框。</summary>
     private async void OnDetectTablet(object sender, RoutedEventArgs e)
     {
@@ -3429,7 +3747,7 @@ public partial class MainWindow : Window
         {
             var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
             var found = await ScreenLink.Windows.Core.Transport.LanDiscovery.DiscoverAsync(
-                options.DiscoveryPort > 0 ? options.DiscoveryPort : 5001,
+                options.DiscoveryPort > 0 ? options.DiscoveryPort : 50001,
                 options.DiscoveryTimeoutMs > 0 ? options.DiscoveryTimeoutMs : 3000,
                 null);
 
@@ -3442,8 +3760,8 @@ public partial class MainWindow : Window
                 // 发现的应答里带了对端监听端口 —— 把它一起填进去。
                 // 只填 IP 的话，对端要是没在 5000 上监听（改过端口 / 端口转发），
                 // 用户看到的地址是对的却连不上。
-                int foundPort = found.Port > 0 ? found.Port : 5000;
-                int defaultPort = options.WifiPort > 0 ? options.WifiPort : 5000;
+                int foundPort = found.Port > 0 ? found.Port : 50000;
+                int defaultPort = options.Port > 0 ? options.Port : 50000;
                 if (WifiHostBox is not null)
                     WifiHostBox.Text = ScreenLink.Windows.Core.Transport.HostPort
                         .Format(found.Address, foundPort, defaultPort);
@@ -3476,7 +3794,7 @@ public partial class MainWindow : Window
         }
 
         var options = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
-        int port = options.WifiPort > 0 ? options.WifiPort : 5000;
+        int port = options.Port > 0 ? options.Port : 50000;
 
         // 地址可能带端口（跨网段做端口转发时）—— 探的必须是**真正要连的那个**
         // 端口，否则用户看到"能连通"却连不上，比不给反馈还糟。
@@ -3606,7 +3924,9 @@ public partial class MainWindow : Window
             MaxHeight = SelectedMaxHeight(),
             LinkMode = linkOpts.LinkMode,
             WifiHost = linkOpts.WifiHost,
-            WifiPort = linkOpts.WifiPort,
+            WifiPort = linkOpts.Port,
+            IncomingPort = linkOpts.Port,
+            DevicePort = linkOpts.Port,
             DiscoveryPort = linkOpts.DiscoveryPort,
             DiscoveryTimeoutMs = linkOpts.DiscoveryTimeoutMs,
             BroadcastMode = linkOpts.BroadcastMode,

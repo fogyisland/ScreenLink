@@ -16,11 +16,11 @@ namespace ScreenLink.Windows.Core.Transport;
 ///
 /// 协议（故意做得极简，UDP 单包往返）
 /// --------------------------------
-///   Windows → 广播 255.255.255.255:5001（以及每个网段的定向广播）
+///   Windows → 广播 255.255.255.255:50001（以及每个网段的定向广播）
 ///       负载：<c>SCREENLINK-DISCOVER/1\n</c>
 ///
 ///   平板 → 单播回 Windows
-///       负载：<c>SCREENLINK-HERE/1\nname=&lt;名字&gt;\nscreenlink=&lt;5000&gt;\n</c>
+///       负载：<c>SCREENLINK-HERE/1\nname=&lt;名字&gt;\nscreenlink=&lt;50000&gt;\n</c>
 ///
 /// 用文本而不是二进制是为了能直接用 netcat / 手机抓包工具调试 ——
 /// 这条链路出问题时，靠"看不见的二进制包"排查会非常痛苦。
@@ -47,11 +47,11 @@ public static class LanDiscovery
     ///
     /// 返回 null 表示超时（没平板在听 / 被防火墙挡了 / 客户端隔离）。
     /// </summary>
-    /// <param name="discoveryPort">平板监听的 UDP 端口（默认 5001）。</param>
+    /// <param name="discoveryPort">平板监听的 UDP 端口（默认 50001）。</param>
     /// <param name="timeoutMs">最多等多久。</param>
     /// <param name="preferredHost">用户手填的地址；非空时先直接试它。</param>
     public static async Task<FoundTablet?> DiscoverAsync(
-        int discoveryPort = 5001,
+        int discoveryPort = 50001,
         int timeoutMs = 3000,
         string? preferredHost = null,
         CancellationToken ct = default)
@@ -75,7 +75,7 @@ public static class LanDiscovery
     /// 这样"第一台"就是最先应答的那台，和单台模式的直觉一致。
     /// </summary>
     public static Task<List<FoundTablet>> DiscoverAllAsync(
-        int discoveryPort = 5001,
+        int discoveryPort = 50001,
         int timeoutMs = 3000,
         string? preferredHost = null,
         CancellationToken ct = default)

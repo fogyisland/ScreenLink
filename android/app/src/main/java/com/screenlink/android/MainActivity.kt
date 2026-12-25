@@ -201,8 +201,34 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
      */
     private var recreatingForLanguage = false
 
-    /** 1:1 原始像素显示（不放大，文字锐利） */
-    private var nativeScale = false
+    /**
+     * 1:1 显示模式：[VideoGeometry.SCALE_AUTO] / 强制 1:1 / 强制铺满。
+     *
+     * ⚠️ 默认是**自动**：源分辨率比平板屏幕小的时候自动用 1:1（不放大 → 文字锐利）。
+     *    以前默认是"铺满"，于是 1920×1080 的控制台投到 3048×2032 的平板上
+     *    被放大 1.59 倍 —— 用户看到的"字发虚"就是这么来的（跟码率无关）。
+     */
+    private var nativeScaleMode = VideoGeometry.SCALE_AUTO
+
+    /**
+     * 当前**实际生效**的是不是 1:1 原始像素显示。
+     *
+     * 自动模式下它会随视频分辨率变化（源比屏幕小 → 1:1），
+     * 所以不能当成一个固定开关读 —— 用这个计算属性。
+     */
+    private val nativeScale: Boolean
+        get() {
+            val panelW = if (::container.isInitialized) container.width else 0
+            val panelH = if (::container.isInitialized) container.height else 0
+            return VideoGeometry.shouldUseNativeScale(
+                nativeScaleMode, videoWidth, videoHeight, panelW, panelH
+            )
+        }
+
+    /**
+     * 程序化改开关时抑制回调（否则会被当成"用户手动选的"而写进偏好）。
+     */
+    private var suppressNativeScaleCallback = false
 
     /** 记住显示模式的偏好。 */
     private lateinit var prefs: android.content.SharedPreferences
@@ -547,11 +573,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // 恢复上次选的显示模式（1:1 是用户为了"文字清晰"特意选的，
         // 重启应用就丢掉会很烦）
         // （prefs / calibX / calibY 已在 setupCalibration() 之前读好）
-        nativeScale = prefs.getBoolean(KEY_NATIVE_SCALE, false)
+        nativeScaleMode = readNativeScaleMode(prefs)
         swNativeScale.isChecked = nativeScale
-        btnNativeScale.setBackgroundColor(
-            if (nativeScale) 0xAA00AA55.toInt() else 0x33AA5500
-        )
+        applyNativeScaleUi()
 
         // 连接方式：先按偏好显示，等服务绑定上再以服务为准同步一次。
         // 不先设的话，面板一打开会先显示"USB"再跳成"网络"，像出了 bug。
@@ -740,14 +764,14 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
 
         // 1:1 原始像素显示
         swNativeScale.setOnCheckedChangeListener { _, checked ->
-            nativeScale = checked
+            if (suppressNativeScaleCallback) return@setOnCheckedChangeListener
+
+            // 用户明确表态了：勾 = 强制 1:1，不勾 = 强制铺满（不再自动）
+            nativeScaleMode =
+                if (checked) VideoGeometry.SCALE_FORCE_NATIVE else VideoGeometry.SCALE_FORCE_FIT
+            prefs.edit().putInt(KEY_NATIVE_SCALE, nativeScaleMode).apply()
             applyVideoLayout()
-            // 记住用户的选择（重启后保持）
-            prefs.edit().putBoolean(KEY_NATIVE_SCALE, checked).apply()
-            // 设置面板里改了，顶栏按钮的高亮也要跟着变
-            btnNativeScale.setBackgroundColor(
-                if (checked) 0xAA00AA55.toInt() else 0x33AA5500
-            )
+            applyNativeScaleUi()
         }
 
         // 顶栏的「1:1」快捷按钮：和设置面板里的开关联动。
@@ -757,17 +781,29 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         // **这不是码率问题**（实测 24 Mbps 和 8 Mbps 的清晰度几乎一样），
         // 唯一的办法是按 1:1 像素显示 —— 而那个开关藏在齿轮设置里，
         // 用户看到"发虚"根本想不到去那里找。
+        //
+        // ⚠️ 三态循环：**自动 → 强制 1:1 → 强制铺满 → 自动**。
+        //    顺序很关键：「自动 → 强制 1:1」这一下画面**不变**（自动模式下
+        //    本来就是 1:1），所以**手滑点一下不会把清晰度关掉**。
+        //    （之前是"直接取反"，在自动模式下第一次点就切到铺满 —— 反而更糊。）
         findViewById<Button>(R.id.btnNativeScale).setOnClickListener {
-            swNativeScale.isChecked = !swNativeScale.isChecked
-            // 按钮高亮表示"当前是 1:1"
-            btnNativeScale.isSelected = swNativeScale.isChecked
-            btnNativeScale.setBackgroundColor(
-                if (swNativeScale.isChecked) 0xAA00AA55.toInt() else 0x33AA5500
-            )
+            val next = when (nativeScaleMode) {
+                VideoGeometry.SCALE_AUTO -> VideoGeometry.SCALE_FORCE_NATIVE
+                VideoGeometry.SCALE_FORCE_NATIVE -> VideoGeometry.SCALE_FORCE_FIT
+                else -> VideoGeometry.SCALE_AUTO
+            }
+            nativeScaleMode = next
+            prefs.edit().putInt(KEY_NATIVE_SCALE, next).apply()
+            applyVideoLayout()
+            applyNativeScaleUi()
+            Log.i(TAG, "1:1 显示模式: $next")
             Toast.makeText(
                 this,
-                if (swNativeScale.isChecked) getString(R.string.toast_native_on)
-                else getString(R.string.toast_native_off),
+                when (next) {
+                    VideoGeometry.SCALE_FORCE_NATIVE -> getString(R.string.toast_native_on)
+                    VideoGeometry.SCALE_FORCE_FIT -> getString(R.string.toast_native_off)
+                    else -> getString(R.string.toast_native_auto)
+                },
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -3380,6 +3416,44 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     // ------------------------------------------------------------------
 
     /**
+     * 读回 1:1 显示模式的偏好。
+     *
+     * ⚠️ 老版本存的是 **Boolean**（true=1:1 / false=铺满），新版本存 **Int**（三态）。
+     *    `prefs.getInt` 碰到 Boolean 值会抛 ClassCastException —— 所以先看 `all[]`
+     *    里的实际类型再取。
+     *
+     * 老值 false 归到**自动**：那只是当年的默认值，不是用户特意选的；
+     * 归到自动之后，"源比屏幕小 → 自动 1:1"才能生效（正是用户要的"字别糊"）。
+     */
+    private fun readNativeScaleMode(prefs: android.content.SharedPreferences): Int =
+        when (val v = prefs.all[KEY_NATIVE_SCALE]) {
+            is Boolean -> if (v) VideoGeometry.SCALE_FORCE_NATIVE else VideoGeometry.SCALE_AUTO
+            is Int -> v
+            else -> VideoGeometry.SCALE_AUTO
+        }
+
+    /**
+     * 把「1:1」的实际状态同步到设置开关和顶栏按钮。
+     *
+     * 自动模式下实际状态会随视频分辨率变（源比屏幕小 → 1:1），
+     * 所以每次布局变化都要重新同步一次。
+     */
+    private fun applyNativeScaleUi() {
+        val effective = nativeScale
+        if (::swNativeScale.isInitialized && swNativeScale.isChecked != effective) {
+            suppressNativeScaleCallback = true
+            swNativeScale.isChecked = effective
+            suppressNativeScaleCallback = false
+        }
+        if (::btnNativeScale.isInitialized) {
+            btnNativeScale.isSelected = effective
+            btnNativeScale.setBackgroundColor(
+                if (effective) 0xAA00AA55.toInt() else 0x33AA5500
+            )
+        }
+    }
+
+    /**
      * 把 SurfaceView 缩放到视频内容矩形：
      * 这样视频正好铺满 Surface（不被拉伸变形），黑边由容器背景承担。
      */
@@ -3388,6 +3462,10 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val cw = container.width
         val ch = container.height
         if (cw <= 0 || ch <= 0) return
+
+        // 实际生效的是不是 1:1（自动模式会随分辨率变）→ 同步开关和按钮
+        applyNativeScaleUi()
+
         val rect = VideoGeometry.contentRect(cw, ch, videoWidth, videoHeight, nativeScale)
         contentRect = rect
         val w = Math.round(rect.width)
@@ -4039,7 +4117,19 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
                     codeBox.error = getString(R.string.auth_code_invalid)
                     return@setOnClickListener
                 }
-                service?.submitPairingCode(code)
+                // ⚠️ 服务没绑上（界面刚重建 / 服务被系统回收）时**不能**静默关窗：
+                //    以前 `service?.submitPairingCode(code)` 是个空调用，用户看到
+                //    "正在校验配对码…"，实际上什么都没发生，下一次重连又弹配对框 ——
+                //    这就是"输了码还是一直弹"的一种。
+                val svc = service
+                if (svc == null) {
+                    codeBox.error = getString(R.string.auth_service_unavailable)
+                    return@setOnClickListener
+                }
+                if (!svc.submitPairingCode(code)) {
+                    codeBox.error = getString(R.string.auth_code_invalid)
+                    return@setOnClickListener
+                }
                 dialog.dismiss()
                 Toast.makeText(
                     this@MainActivity,

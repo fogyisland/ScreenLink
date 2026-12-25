@@ -163,7 +163,7 @@ Get-Content C:\ProgramData\ScreenLink\logs\agent-20261201.log -Tail 50        # 
   "TouchReturn": true,      // 是否把平板触摸注入 Windows
   "LinkMode": "auto",       // auto | usb | wifi —— 见下面「三种连接模式」
   "WifiHost": "",           // 平板的局域网 IP；留空 = 靠 UDP 广播自动发现
-  "WifiPort": 5000,
+  "Port": 50000,
   "BroadcastMode": false,   // true = 同一画面同时发给局域网里所有平板
   "BroadcastMaxPeers": 8,
   "SharedFolders": [],      // 平板能浏览的目录（PC 端绝对路径，拒绝整盘根）

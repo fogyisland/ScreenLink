@@ -19,7 +19,6 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <RootNamespace>ScreenLink.Windows.Core</RootNamespace>
     <AssemblyName>ScreenLink.Windows.Core</AssemblyName>
   </PropertyGroup>

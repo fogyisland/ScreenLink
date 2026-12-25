@@ -257,10 +257,10 @@ public sealed class ServiceOptions
     /// | `usb` | 只用 USB（adb forward），没插线就等着 |
     /// | `wifi` | 只用网络（WiFi / 有线），完全不碰 adb |
     ///
-    /// 两种模式的**协议完全一样**：都是平板在 5000 端口 listen、
+    /// 两种模式的**协议完全一样**：都是平板在 50000 端口 listen、
     /// Windows 作为 TCP 客户端连过去。区别只在"连哪个地址"：
     ///   * usb  → 127.0.0.1:&lt;adb 分配的本地端口&gt;
-    ///   * wifi → 平板在局域网里的 IP:5000
+    ///   * wifi → 平板在局域网里的 IP:50000
     ///
     /// 所以 WiFi 模式下平板端**不需要** adb、不需要 USB 调试，
     /// 只要和 Windows 在同一个局域网里就行。
@@ -277,16 +277,45 @@ public sealed class ServiceOptions
     /// </summary>
     public string WifiHost { get; set; } = "";
 
-    /// <summary>WiFi 模式下平板监听的端口（默认 5000，与 USB 模式一致）。</summary>
-    public int WifiPort { get; set; } = 5000;
+    /// <summary>
+    /// ScreenLink 的**协议端口**（默认 50000）。
+    ///
+    /// ⚠️ 为什么默认 50000 而不是 5000：50000 是最常见的"随便挑一个"端口，
+    /// 平板 / 电脑上跑着别的软件（本地调试服务、模拟器、某些国产软件的
+    /// "更新服务"…）占用它的概率不低。而占用之后的现象是
+    /// **连不上**（电脑端日志：「无法在 50000 端口监听平板连入」）。
+    /// 50000 这种高位端口几乎不会撞车。
+    ///
+    /// 这个端口用于**所有**方向：
+    ///   * 平板 listen（WiFi 模式下电脑连过去）；
+    ///   * 电脑 listen（平板主动连过来）；
+    ///   * 电脑拨号时连平板的端口；
+    ///   * `adb forward` 隧道的**目标**端口（平板侧那个）。
+    ///
+    /// ⚠️ 改这个值的话，**平板端必须一致**
+    ///    （安卓端 `com.screenlink.android.protocol.ProtocolPorts.TCP`）——
+    ///    两端没有共享代码，只能靠默认值对齐。
+    /// </summary>
+    public int Port { get; set; } = 50000;
 
     /// <summary>
-    /// 局域网自动发现用的 UDP 端口（默认 5001）。
+    /// 【旧字段】WiFi 模式下平板监听的端口。
+    ///
+    /// ⚠️ 现在统一用 <see cref="Port"/>（所有方向共用一个端口）。
+    ///    这个字段只为兼容旧配置文件保留，**不再生效**：
+    ///    读进来就被忽略，也不再写回配置文件（JsonIgnore）。
+    /// </summary>
+    [Obsolete("请用 Port（所有方向共用一个端口）")]
+    [JsonIgnore]
+    public int WifiPort { get; set; } = 50000;
+
+    /// <summary>
+    /// 局域网自动发现用的 UDP 端口（默认 50001）。
     ///
     /// 平板在这个端口上监听探测包并回包；Windows 广播过去收回应。
     /// 改这个值的话两边必须一致（一般不需要改）。
     /// </summary>
-    public int DiscoveryPort { get; set; } = 5001;
+    public int DiscoveryPort { get; set; } = 50001;
 
     /// <summary>
     /// WiFi 模式下最多等多久找平板（毫秒，默认 3000）。
@@ -360,6 +389,47 @@ public sealed class ServiceOptions
 
     /// <summary>Android 端主 Activity。</summary>
     public string AndroidActivity { get; set; } = "com.screenlink.android.MainActivity";
+
+    /// <summary>
+    /// 只连这台 USB 设备（adb 序列号，如 <c>"30481af8"</c>）。空 = 自动选第一台。
+    ///
+    /// 托盘右键「连接到」里点了某台 USB 平板时写的就是它：
+    /// 代理的监督循环每轮都读 <c>runner.Serial</c>，空 = 拿 adb 列表的第一台。
+    ///
+    /// ⚠️ 序列号带冒号的是 adb 网络设备（<c>192.168.1.5:5555</c>）——
+    /// 别用 <c>Split(':')</c> 之类去切它（见 AdbTunnel 里转发清理踩过的坑）。
+    /// </summary>
+    public string AndroidSerial { get; set; } = "";
+
+    /// <summary>
+    /// 副屏（虚拟显示器）用哪个分辨率。
+    ///
+    /// | 值 | 含义 |
+    /// |---|---|
+    /// | 空 | 不管它（保持驱动当前支持的分辨率） |
+    /// | `auto` | **跟随平板**：用平板自己的原生分辨率（3048×2032 → 平板上 1:1 像素） |
+    /// | `1920x1080` 等 | 指定分辨率（`宽x高`，可带 `@刷新率`） |
+    ///
+    /// 默认 **1920x1080**：这是"流畅 + 清晰"的平衡点 —— 采集便宜（40+ fps），
+    /// 而平板在源比屏幕小时会自动按 **1:1 原始像素**显示（不放大 → 字是锐的）。
+    /// 想让副屏铺满平板又不在乎放大（发虚），可以选 auto / 更大分辨率。
+    ///
+    /// ⚠️ 副屏的分辨率**决定了画面的清晰度上限**：平板是 3048×2032，
+    /// 副屏只给 1920×1080 的话，铺满显示就是放大 1.09 倍，怎么调码率都还是糊。
+    ///
+    /// 代价：分辨率越高，DXGI 采集（整块输出拷贝）越慢，帧率会掉
+    /// （实测 1920×1080 → 40 fps，2060×1600 → 22 fps，3048×2032 → 24 fps）。
+    /// </summary>
+    public string SecondaryResolution { get; set; } = "1920x1080";
+
+    /// <summary>
+    /// 副屏的**稳定标识**（DeviceId，例如 <c>Root\MttVDD</c>）。
+    ///
+    /// ⚠️ 为什么不能只记设备名：虚拟屏的设备节点重启之后，设备名会变
+    /// （实测 <c>\\.\DISPLAY10</c> → <c>\\.\DISPLAY11</c>），
+    /// 而 DeviceId 一直不变 —— 认副屏必须认它，否则每次改分辨率都会"找不到那块屏"。
+    /// </summary>
+    public string DisplayId { get; set; } = "";
 
     // ------------------------------------------------------------------
     // 配对认证（协议 v2，见 docs/PAIRING-PLAN.md §6）

@@ -29,6 +29,49 @@ data class ContentRect(
  */
 object VideoGeometry {
 
+    /** 显示模式：自动（源比屏幕小时用 1:1，不放大）。 */
+    const val SCALE_AUTO = 0
+
+    /** 显示模式：强制 1:1 原始像素（不放大，文字锐利，四周留黑边）。 */
+    const val SCALE_FORCE_NATIVE = 1
+
+    /** 显示模式：强制铺满（源比屏幕小时会被放大 → 文字发虚）。 */
+    const val SCALE_FORCE_FIT = 2
+
+    /**
+     * 当前**实际生效**的是不是 1:1 原始像素显示。
+     *
+     * ⚠️ 自动模式的判据是"**会不会被放大**"：
+     * 源分辨率比平板屏幕小的时候，铺满就是把画面**放大**（实测 1920×1080 的控制台
+     * 投到 3048×2032 的平板上是 1.59 倍），文字必然发虚 ——
+     * 这跟码率没关系（实测 24 Mbps 和 8 Mbps 的清晰度几乎一样）。
+     * 而 1:1 是像素对像素，**每个源像素正好落到一个屏幕像素**，字是锐的；
+     * 代价只是画面没有铺满（四周留黑边）—— 对"当第二块屏"完全可接受。
+     *
+     * 所以：源比屏幕小 → 自动用 1:1；源比屏幕大（少见）→ 铺满（等比缩小，和 1:1 效果一样）。
+     *
+     * @param mode [SCALE_AUTO] / [SCALE_FORCE_NATIVE] / [SCALE_FORCE_FIT]
+     */
+    fun shouldUseNativeScale(
+        mode: Int,
+        videoW: Int,
+        videoH: Int,
+        panelW: Int,
+        panelH: Int
+    ): Boolean = when (mode) {
+        SCALE_FORCE_NATIVE -> true
+        SCALE_FORCE_FIT -> false
+        else -> {
+            if (videoW <= 0 || videoH <= 0 || panelW <= 0 || panelH <= 0) {
+                // 还不知道视频/屏幕尺寸 → 先按铺满（和以前一致），等尺寸齐了再自动切
+                false
+            } else {
+                // 源比屏幕小 → 铺满会被放大 → 用 1:1
+                videoW < panelW || videoH < panelH
+            }
+        }
+    }
+
     /**
      * 计算视频内容矩形（相对父容器坐标系）。
      *

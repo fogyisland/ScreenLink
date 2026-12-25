@@ -109,7 +109,7 @@ Root\ScreenLinkHid  → hidclass.sys → MsHidUmdf.sys → WUDFRd（加载 Scree
 | adb 路径 | ✅ 已做 | 多级回退（程序目录 → 开发目录 → ANDROID_HOME → PATH），正式包随附 platform-tools |
 | 写死会话号 3 / IP / 设备型号 | ✅ | 只出现在注释和文档里 |
 | 日志里含机器名/用户/IP | ⚠️ 待做 | 通用软件应可关日志/脱敏（P1-7） |
-| 端口常量散落 Android 多文件 | ✅ 已修 | 统一到 `protocol/Ports.kt` 的 `ProtocolPorts`（5000/5001），`PortsTest.kt` 钉死 |
+| 端口常量散落 Android 多文件 | ✅ 已修 | 统一到 `protocol/Ports.kt` 的 `ProtocolPorts`（50000/50001），`PortsTest.kt` 钉死 |
 
 ## 4. P0 进展（2026-12-14）
 

@@ -6,9 +6,14 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <RootNamespace>ScreenLink.Windows</RootNamespace>
     <AssemblyName>ScreenLink</AssemblyName>
+    <!--
+        产品版本。MSI 安装包（installer\build-msi.ps1）从这里读 <Version>
+        来填 ProductVersion / UpgradeCode 派生值 —— 改版本只需要改这一处。
+        与 installer\ScreenLink.iss 里的 AppVersion 保持一致。
+    -->
+    <Version>1.0.0</Version>
     <UseWPF>true</UseWPF>
     <!--
         托盘图标要用 WinForms 的 NotifyIcon。
@@ -18,6 +23,8 @@
     -->
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- DPI 感知：SDK 推荐写在这里（manifest 里写会报 WFAC010），效果与 manifest 声明相同 -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!--
         exe 本身的图标（任务栏按钮、Alt-Tab、资源管理器、开始菜单）。

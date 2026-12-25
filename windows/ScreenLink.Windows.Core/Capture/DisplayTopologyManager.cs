@@ -113,8 +113,13 @@ public static class DisplayTopologyManager
         // 查 CCD 拓扑数据库
         uint ccdTopology = QueryCurrentTopologyId();
 
-        // 找真正的独立副屏：非主屏且已附着、尺寸有效
-        DisplayInfo? secondary = attached.FirstOrDefault(d => !d.IsPrimary);
+        // 找真正的独立副屏：非主屏且已附着、尺寸有效。
+        //
+        // ⚠️ 优先挑"那块虚拟屏"（见 PickVirtualDisplay 的说明）：
+        //    虚拟屏在多路显卡上会各留一个节点（DeviceId 相同、名字是适配器的名字），
+        //    按"第一个非主屏"去挑会挑到那些旧节点 —— 副屏位置/分辨率全不对。
+        DisplayInfo? secondary = PickVirtualDisplay(attached, null)
+                               ?? attached.FirstOrDefault(d => !d.IsPrimary);
 
         // 统计是否处于镜像/复制模式（CCD 报 CLONE，或两块已附着屏位置完全重合）
         bool isClone = ccdTopology == DISPLAYCONFIG_TOPOLOGY_CLONE
@@ -243,6 +248,75 @@ public static class DisplayTopologyManager
 
         detail = "已请求扩展模式，但 Windows 仍只检测到 1 块可用屏幕（请先安装虚拟显示器驱动，或接入第二块显示器 / HDMI 欺骗器）";
         return false;
+    }
+
+    /// <summary>
+    /// 在一堆显示设备里挑出"那块虚拟副屏"。
+    ///
+    /// ⚠️ 为什么需要专门的函数（2026-12-24 实测踩坑）：
+    /// 虚拟显示器会留下**多个**显示节点 —— 每次重启设备节点就多一个
+    /// （DISPLAY11 → DISPLAY16 → … → DISPLAY40），而且它们的 **DeviceId 全是
+    /// `Root\MttVDD`**（DeviceString 却是各路适配器的名字，比如
+    /// "NVIDIA GeForce RTX 4060 Laptop GPU"）。
+    /// 所以"按 DeviceId 找副屏"会**认错**：取到的可能是某个旧的、分辨率也不对的节点
+    /// → 于是"当前分辨率 ≠ 配置" → 无限重启设备。
+    ///
+    /// 认的顺序：
+    /// 1. DeviceId 匹配（认驱动）+ **设备名里带 "Virtual Display"**（认那块真正的虚拟屏）；
+    /// 2. DeviceId 匹配 + 是**软件设备节点**（`ROOT\…`，物理显卡输出是 `PCI\…`）；
+    /// 3. 只按 DeviceId 匹配。
+    /// 每一步都只保留**已接桌面**的，并取**面积最大**的（最新接上的那个）。
+    /// </summary>
+    public static DisplayInfo? PickVirtualDisplay(IEnumerable<DisplayInfo> displays, string? deviceIdHint)
+    {
+        List<DisplayInfo> all = displays.ToList();
+
+        // ① **先认名字里带 "Virtual Display" 的那块** ——
+        //    虚拟屏在多路显卡上会各留一个节点，它们的 DeviceId 全是同一个
+        //    （Root\MttVDD），DeviceString 却是各路适配器的名字，
+        //    只有这块的 DeviceString 是驱动自己的名字。
+        List<DisplayInfo> named = all.Where(d =>
+            d.DeviceString.Contains("Virtual Display", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (named.Count > 0)
+        {
+            DisplayInfo? pick = PickBest(named);
+            if (pick is not null) return pick;
+        }
+
+        // ② 再按 DeviceId 提示（认驱动）
+        List<DisplayInfo> byId = string.IsNullOrWhiteSpace(deviceIdHint)
+            ? new List<DisplayInfo>()
+            : all.Where(d => d.DeviceId.Contains(deviceIdHint, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        if (byId.Count == 0)
+            byId = all.Where(IsVirtualDisplayDevice).ToList();
+
+        if (byId.Count == 0) return null;
+
+        // ③ 软件设备节点（ROOT\…，物理显卡输出是 PCI\…）
+        DisplayInfo? software = PickBest(byId.Where(d =>
+            d.DeviceId.StartsWith(@"ROOT\", StringComparison.OrdinalIgnoreCase) ||
+            d.DeviceId.StartsWith(@"SWD\", StringComparison.OrdinalIgnoreCase)));
+        if (software is not null) return software;
+
+        // ④ 兜底
+        return PickBest(byId);
+    }
+
+    /// <summary>只保留已接桌面的，并取面积最大的那个。</summary>
+    private static DisplayInfo? PickBest(IEnumerable<DisplayInfo> candidates)
+    {
+        List<DisplayInfo> list = candidates.ToList();
+        if (list.Count == 0) return null;
+
+        List<DisplayInfo> active = list
+            .Where(d => d.IsAttached && d.Width > 0 && d.Height > 0)
+            .ToList();
+
+        if (active.Count > 0)
+            return active.OrderByDescending(d => (long)d.Width * d.Height).First();
+
+        return list[0];
     }
 
     /// <summary>判断一块显示设备是否是虚拟显示器（IddCx / 间接显示驱动）。</summary>

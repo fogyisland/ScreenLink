@@ -586,7 +586,7 @@ if ((DateTime.UtcNow - _pendingConsoleSince.Value).TotalMilliseconds < consoleSt
 
 ### ②.1 僵尸 adb forward 会越攒越多（2026-12-02 修复）
 
-每次代理重启都会 `adb forward tcp:0 tcp:5000` 建一条新转发，
+每次代理重启都会 `adb forward tcp:0 tcp:50000` 建一条新转发，
 而旧的**只在代理正常退出时**才会删。代理被服务强杀（会话切换、崩溃）时，
 转发就留下了 —— `adb forward --list` 里能看到一堆僵尸：
 
@@ -2503,8 +2503,8 @@ public struct SP_DEVINFO_DATA { public int cbSize; public Guid ClassGuid; ... }
 
 | 模式 | 平板端行为 | Windows 端 |
 |---|---|---|
-| **USB（默认）** | `bind(127.0.0.1:5000)`，**局域网里谁都连不进来** | `adb forward` → 连 `127.0.0.1:<隧道端口>` |
-| **网络** | `bind(0.0.0.0:5000)` + UDP 5001 自动发现 | UDP 广播发现 → 直连平板 IP:5000 |
+| **USB（默认）** | `bind(127.0.0.1:50000)`，**局域网里谁都连不进来** | `adb forward` → 连 `127.0.0.1:<隧道端口>` |
+| **网络** | `bind(0.0.0.0:50000)` + UDP 50001 自动发现 | UDP 广播发现 → 直连平板 IP:5000 |
 
 协议本身**完全一样**（都是平板 listen、Windows 当 TCP 客户端），
 所以切换模式不需要重新握手，也不影响输入回传。
@@ -2521,10 +2521,10 @@ Windows 端 `LinkMode` 只能决定"我去连谁"，**不能决定平板让不�
 ### 自动发现协议（UDP，单包往返）
 
 ```
-Windows → 广播 255.255.255.255:5001 + 每块网卡的定向广播
+Windows → 广播 255.255.255.255:50001 + 每块网卡的定向广播
     SCREENLINK-DISCOVER/1\n
 平板 → 单播回源地址
-    SCREENLINK-HERE/1\nname=<设备名>\nscreenlink=5000\n
+    SCREENLINK-HERE/1\nname=<设备名>\nscreenlink=50000\n
 ```
 
 * 用**纯文本**而不是二进制：出问题时能直接用抓包工具看懂。

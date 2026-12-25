@@ -92,6 +92,19 @@ internal sealed class ICodecApi : IDisposable
     /// <summary>质量与速度权衡（CODECAPI_AVEncCommonQualityVsSpeed，VT_UI4，0=最快 100=最高画质）。</summary>
     public static readonly Guid QualityVsSpeed = new Guid("98332df8-03cd-476b-89fa-3f9e442dec9f");
 
+    // ---- 色彩信息（写进 H.264 SPS 的 VUI）----
+    //
+    // ⚠️ 为什么必须用 ICodecAPI 设，而不是只设媒体类型：
+    //    MF_MT_VIDEO_NOMINAL_RANGE / MF_MT_YUV_MATRIX 只是**描述输入输出媒体**，
+    //    微软的 H.264 编码器**不会**把它们翻译成码流里的 VUI
+    //    （实测：媒体类型写 0~255 + BT.709，编出来的 SPS 仍是 video_full_range_flag=0、
+    //      colour_description_present=0 —— 解码端按默认规则还原就会发灰/偏色）。
+    //    解码端（安卓 MediaCodec / SurfaceFlinger）认的是**码流里的 VUI**。
+    public static readonly Guid VideoNominalRange = new Guid("c00d2bb2-704c-4cde-9f63-a4ee04a26d6e");   // CODECAPI_AVEncVideoNominalRange
+    public static readonly Guid VideoColorPrimaries = new Guid("96c00fde-9bcd-40bb-929b-d00cb6a88df4"); // CODECAPI_AVEncVideoColorPrimaries
+    public static readonly Guid VideoColorTransfer = new Guid("91208577-dc4c-4371-b9e6-bcc6d0cbfc53");  // CODECAPI_AVEncVideoColorTransfer
+    public static readonly Guid VideoColorMatrix = new Guid("9e897133-217d-4eae-a027-5f9c960ce85e");     // CODECAPI_AVEncVideoColorMatrix
+
     // ---- VARIANT（VARTYPE 枚举值）----
     private const short VT_I4 = 3;
     private const short VT_BOOL = 11;

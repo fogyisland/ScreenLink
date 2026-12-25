@@ -179,7 +179,7 @@ Edit `%ProgramData%\ScreenLink\screenlink.json` (restart the service to apply):
   "TouchReturn": true,      // inject the tablet's touches into Windows
   "LinkMode": "auto",       // auto | usb | wifi — see "Three connection modes" below
   "WifiHost": "",           // the tablet's LAN IP; empty = discover via UDP broadcast
-  "WifiPort": 5000,
+  "Port": 50000,
   "BroadcastMode": false,   // true = send the same picture to every tablet on the LAN
   "BroadcastMaxPeers": 8,
   "SharedFolders": [],      // folders the tablet may browse (absolute paths, no drive roots)

@@ -260,6 +260,51 @@ public sealed class LinkSession : IAsyncDisposable
     private TaskCompletionSource<(uint Version, byte Result, byte[] Mac)>? _helloAckTcs;
 
     /// <summary>
+    /// 等「平板主动上报认证失败」（<see cref="MessageType.AuthFail"/> 帧）的等待点。
+    ///
+    /// ⚠️ 平板验不过电脑的 <c>mac_W</c> 时**不会回 HelloAck**，而是回一条
+    /// <c>AuthFail</c> 然后关连接（协议规定 HelloAck 只能 A→W）。
+    /// 以前这条帧在 <see cref="HandleMessage"/> 里只被记了一行日志，
+    /// 等 HelloAck 的任务**永远等不到** —— 每次被拒都要白等满 5 秒超时，
+    /// 而且超时报的是错的原因（"平板端没有响应 HelloAck（可能版本不匹配）"），
+    /// 还会顺手给平板回一条 AuthFail（那条可能落到**下一条连接**上，把刚连上的
+    /// 新连接掐掉并让平板再弹一次配对框 —— 用户看到的就是"输了码还一直弹"）。
+    /// </summary>
+    private TaskCompletionSource<(byte Result, string Message)>? _peerAuthFailTcs;
+
+    /// <summary>
+    /// 作废所有握手等待点（断开 / 新连接顶上来时调）。
+    ///
+    /// ⚠️ 以前 <see cref="Disconnect"/> 只是把它们置 null：正在等的那一方
+    /// 于是**继续挂着等满超时**，超时后又走 <see cref="FailAuth"/> 往**当前**的
+    /// 流上发帧 —— 那时流早就换成新连接的了。
+    /// </summary>
+    private void CancelHandshakeWaiters(string reason)
+    {
+        FailWaiter(_readyTcs, reason);
+        FailWaiter(_helloAckTcs, reason);
+        FailWaiter(_peerAuthFailTcs, reason);
+        _readyTcs = null;
+        _helloAckTcs = null;
+        _peerAuthFailTcs = null;
+    }
+
+    /// <summary>让一个等待点以"连接没了"结束；没人等它也不会变成未观察到的异常。</summary>
+    private static void FailWaiter<T>(TaskCompletionSource<T>? tcs, string reason)
+    {
+        if (tcs is null) return;
+        if (!tcs.TrySetException(new IOException(reason))) return;
+
+        // 等待点可能已经没人 await 了（比如发起方早就从另一条路返回了）——
+        // 不挂一个空的延续，异常会变成"未观察到的任务异常"。
+        _ = tcs.Task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
     /// 认证未完成期间先把业务消息**攒着**（而不是丢掉、也不是阻塞等）。
     ///
     /// 为什么需要它：接收循环**在等 Ready 之前**就起来了（协议 v2 时序要求），
@@ -589,6 +634,10 @@ public sealed class LinkSession : IAsyncDisposable
         // （2026-12-04 实测：平板手动连接后立刻掉线，就是这个原因。）
         int epoch = Interlocked.Increment(ref _connectionEpoch);
 
+        // 上一条连接还在等 Ready / HelloAck 的握手**必须立刻作废**：
+        // 否则它会挂满 5 秒超时，然后往下面刚挂上的这条**新**流上发 AuthFail。
+        CancelHandshakeWaiters("连接已被新连接取代");
+
         _client = client;
         _stream = client.GetStream();
 
@@ -631,11 +680,11 @@ public sealed class LinkSession : IAsyncDisposable
             }
             catch (TimeoutException)
             {
-                FailAuth(AuthFailureKind.None, "平板端没有响应（等不到 Ready）", sendAuthFail: false);
+                FailAuth(AuthFailureKind.None, "平板端没有响应（等不到 Ready）", sendAuthFail: false, epoch);
                 throw new IOException("平板端没有响应（等不到 Ready）");
             }
 
-            await AuthenticateAsync(ready, cancellationToken);
+            await AuthenticateAsync(ready, epoch, cancellationToken);
         }
         else
         {
@@ -652,7 +701,7 @@ public sealed class LinkSession : IAsyncDisposable
                 // 明确失败（而不是"照样认证"或"静默放行"）——
                 // 硬走认证的话平板那侧根本不知道本端在干什么，只会卡到超时；
                 // 静默放行则等于把认证口子留在"配置不一致"上。
-                FailAuth(AuthFailureKind.None,
+                FailAuthOnEpoch(epoch, AuthFailureKind.None,
                          "两端对这条链路是否需要认证的判断不一致（本端按 USB 免认证，" +
                          "平板要求认证）：请两端一起升级到同一版本");
                 throw new IOException("USB 链路与平板声明的认证要求不一致");
@@ -666,7 +715,7 @@ public sealed class LinkSession : IAsyncDisposable
             //
             // ⚠️ 这里**不等 HelloAck**：USB 是可信路径（127.0.0.1），等它只会让
             //    老版本平板（回 4 字节 HelloAck）白白卡 5 秒然后失败。
-            await SendHelloAsync(new byte[LinkAuth.MacSize], cancellationToken);
+            await SendHelloAsync(new byte[LinkAuth.MacSize], epoch, cancellationToken);
             Trace($"[链路] USB 链路：免配对认证，已发送 Hello（含 deviceId，mac 全 0）" +
                   $"（平板声明 {(peerReady is null ? "未声明" : peerReady.Value.AuthKind == 0 ? "免认证" : "要认证")}）");
         }
@@ -763,7 +812,7 @@ public sealed class LinkSession : IAsyncDisposable
         Trace($"[链路] 认证通过，补发认证期间收到的 {pending.Count} 条消息");
         foreach (var (type, payload) in pending)
         {
-            try { HandleMessage(type, payload); }
+            try { HandleMessage(type, payload, Volatile.Read(ref _connectionEpoch)); }
             catch (Exception ex) { Trace($"[链路] 补发 {type} 失败: {ex.Message}"); }
         }
     }
@@ -787,8 +836,14 @@ public sealed class LinkSession : IAsyncDisposable
     /// 失败时：给平板发一条 <see cref="MessageType.AuthFail"/>（让它立刻知道原因，
     /// 而不是干等超时）、置 <see cref="LastAuthFailure"/>、触发 <see cref="AuthFailed"/>、
     /// 然后抛异常（调用方的 catch 会断开链路）。
+    ///
+    /// ⚠️ <paramref name="epoch"/> 是**这条连接**的代数。认证过程中连接随时可能被
+    /// 新连接顶掉（平板重连 / 监督循环重拨），过期的那次握手**绝不能**再发帧、
+    /// 也不能改 <see cref="LastAuthFailure"/> 或触发事件 ——
+    /// 否则它会把刚连上的新连接掐掉（平板收到一条莫名其妙的 AuthFail 就关连接，
+    /// 并再弹一次配对框，用户看到的就是「输了配对码还是一直弹」）。
     /// </summary>
-    private async Task AuthenticateAsync(ReadyInfo ready, CancellationToken ct)
+    private async Task AuthenticateAsync(ReadyInfo ready, int epoch, CancellationToken ct)
     {
         PairingContext? pairing = Pairing;
         if (pairing is null || pairing.Key.Length != LinkAuth.KeySize)
@@ -796,7 +851,8 @@ public sealed class LinkSession : IAsyncDisposable
             // 本机没有配对码 / deviceId —— 配置没初始化好。
             // 明确失败（而不是"跳过认证"）：跳过等于给所有网络连接开绿灯。
             FailAuth(AuthFailureKind.NotConfigured,
-                     "本机还没生成配对码（配置文件里的 PairingCode / DeviceId 为空）");
+                     "本机还没生成配对码（配置文件里的 PairingCode / DeviceId 为空）",
+                     epoch: epoch);
             throw new IOException("本机还没有配对码，无法认证网络链路");
         }
 
@@ -808,7 +864,8 @@ public sealed class LinkSession : IAsyncDisposable
         {
             TimeSpan wait = _throttle.DelayFor(deviceIdHex);
             FailAuth(AuthFailureKind.TooManyAttempts,
-                     $"尝试次数过多，请 {(int)Math.Ceiling(wait.TotalMinutes)} 分钟后再试");
+                     $"尝试次数过多，请 {(int)Math.Ceiling(wait.TotalMinutes)} 分钟后再试",
+                     epoch: epoch);
             throw new IOException("配对尝试次数过多（已锁定）");
         }
 
@@ -817,28 +874,66 @@ public sealed class LinkSession : IAsyncDisposable
 
         var ackTcs = new TaskCompletionSource<(uint Version, byte Result, byte[] Mac)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerFailTcs = new TaskCompletionSource<(byte Result, string Message)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         _helloAckTcs = ackTcs;
+        _peerAuthFailTcs = peerFailTcs;
 
         try
         {
-            await SendHelloAsync(macW, ct);
+            await SendHelloAsync(macW, epoch, ct);
             Trace("[链路] 已发送 Hello（带 deviceId + mac），等待 HelloAck…");
 
-            (uint Version, byte Result, byte[] Mac) ack;
+            // 等两个结果之一：
+            //   * HelloAck —— 正常流程（平板验过了 mac_W 才会回这个）；
+            //   * AuthFail —— 平板**验不过** mac_W 时的回执（协议规定它不能发 HelloAck）。
+            //
+            // ⚠️ 后者必须**立刻**结束等待：以前这条帧在 HandleMessage 里只被记了一行日志，
+            //    等 HelloAck 的任务永远等不到 → 每次被拒都要白等满 5 秒，
+            //    而且超时报的是错的原因（"可能版本不匹配"），还会顺手给平板回一条 AuthFail。
+            Task finished;
             try
             {
-                ack = await ackTcs.Task.WaitAsync(HelloAckTimeout, ct);
+                finished = await Task.WhenAny(ackTcs.Task, peerFailTcs.Task)
+                                     .WaitAsync(HelloAckTimeout, ct);
             }
             catch (TimeoutException)
             {
-                FailAuth(AuthFailureKind.KeyMismatch, "平板端没有响应 HelloAck（可能版本不匹配）");
+                FailAuth(AuthFailureKind.KeyMismatch,
+                         "平板端没有响应 HelloAck（可能版本不匹配）", epoch: epoch);
                 throw new IOException("平板端没有响应 HelloAck");
             }
+
+            if (ReferenceEquals(finished, peerFailTcs.Task))
+            {
+                (byte peerResult, string peerMessage) = await peerFailTcs.Task;
+
+                // ⚠️ **不要再给平板回 AuthFail**：它已经知道原因、并且已经把连接关了。
+                //    回的那一条走的是"当前 `_stream`"，很可能落到**下一条连接**上，
+                //    把刚连上的新连接掐掉，平板还会再弹一次配对框。
+                AuthFailureKind kind = peerResult == ProtocolCodec.AuthResultNotPaired
+                    ? AuthFailureKind.NotPaired
+                    : AuthFailureKind.KeyMismatch;
+                string message = peerResult == ProtocolCodec.AuthResultNotPaired
+                    ? "平板还没有配对：请在平板上输入电脑显示的 6 位配对码"
+                    : "配对码不匹配（平板上的配对码已过期？请在平板上输入电脑显示的新配对码）";
+                if (peerMessage.Length > 0)
+                    Trace($"[链路] 平板给出的原因: {peerMessage}");
+
+                // ⚠️ 和下面 HelloAck 的两条同理：**不记失败**（平板没有"猜码"能力）。
+                FailAuth(kind, message, sendAuthFail: false, epoch: epoch);
+                throw new IOException(kind == AuthFailureKind.NotPaired
+                    ? "平板还没有配对（需要输入配对码）"
+                    : "配对码不匹配");
+            }
+
+            (uint Version, byte Result, byte[] Mac) ack = await ackTcs.Task;
 
             if (ack.Version != ProtocolCodec.Version)
             {
                 FailAuth(AuthFailureKind.KeyMismatch,
-                         $"协议版本不匹配（平板 {ack.Version}，电脑 {ProtocolCodec.Version}）：请两端一起升级");
+                         $"协议版本不匹配（平板 {ack.Version}，电脑 {ProtocolCodec.Version}）：请两端一起升级",
+                         epoch: epoch);
                 throw new IOException($"协议版本不匹配: 平板 {ack.Version}");
             }
 
@@ -851,7 +946,7 @@ public sealed class LinkSession : IAsyncDisposable
                     if (!LinkAuth.FixedTimeEquals(expected, ack.Mac))
                     {
                         _throttle.RecordFailure(deviceIdHex);
-                        FailAuth(AuthFailureKind.KeyMismatch, "平板端认证码不对");
+                        FailAuth(AuthFailureKind.KeyMismatch, "平板端认证码不对", epoch: epoch);
                         throw new IOException("平板端认证码不对");
                     }
 
@@ -867,7 +962,8 @@ public sealed class LinkSession : IAsyncDisposable
                     //    去平板上输码的这半分钟里，Windows 每秒重连一次会把自己硬锁 15 分钟，
                     //    然后用户输对了码也连不上（提示变成"尝试次数过多"）。
                     FailAuth(AuthFailureKind.NotPaired,
-                             "平板还没有配对：请在平板上输入电脑显示的 6 位配对码");
+                             "平板还没有配对：请在平板上输入电脑显示的 6 位配对码",
+                             epoch: epoch);
                     throw new IOException("平板还没有配对（需要输入配对码）");
 
                 case ProtocolCodec.AuthResultKeyMismatch:
@@ -883,13 +979,16 @@ public sealed class LinkSession : IAsyncDisposable
                     //    真正的猜码面在平板那侧（`submitPairingCode`），它自己按 deviceId
                     //    限速就够了；电脑这边再记一次是**重复计数**。
                     FailAuth(AuthFailureKind.KeyMismatch,
-                             "配对码不匹配（平板上的配对码已过期？请在平板上输入电脑显示的新配对码）");
+                             "配对码不匹配（平板上的配对码已过期？请在平板上输入电脑显示的新配对码）",
+                             epoch: epoch);
                     throw new IOException("配对码不匹配");
             }
         }
         finally
         {
-            _helloAckTcs = null;
+            // 只清**自己这一轮**的等待点：连接被顶掉时，字段可能已经属于下一条连接了
+            if (ReferenceEquals(_helloAckTcs, ackTcs)) _helloAckTcs = null;
+            if (ReferenceEquals(_peerAuthFailTcs, peerFailTcs)) _peerAuthFailTcs = null;
         }
     }
 
@@ -898,9 +997,20 @@ public sealed class LinkSession : IAsyncDisposable
     ///
     /// 不在这里关连接 —— 由调用方（<c>AttachClientAsync</c> 的 throw 之后，
     /// 监督循环的 catch）负责断开，这样"失败原因"能一路传到界面上。
+    ///
+    /// ⚠️ <paramref name="epoch"/> = 这条失败属于**哪一条连接**（-1 = 不校验）。
+    /// 过期连接的失败必须**整条忽略**：既不能往当前流上发帧（会把新连接掐掉），
+    /// 也不能改 <see cref="LastAuthFailure"/> / 触发 <see cref="AuthFailed"/>
+    /// （界面会把上一条连接的原因当成这一条的）。
     /// </summary>
-    private void FailAuth(AuthFailureKind kind, string message, bool sendAuthFail = true)
+    private void FailAuth(AuthFailureKind kind, string message, bool sendAuthFail = true, int epoch = -1)
     {
+        if (epoch >= 0 && Volatile.Read(ref _connectionEpoch) != epoch)
+        {
+            Trace($"[链路] 忽略过期连接的认证失败: {message}");
+            return;
+        }
+
         LastAuthFailure = kind;
 
         // 认证期间攒下的业务消息整批丢弃（认证没通过，一条都不许生效）
@@ -918,7 +1028,8 @@ public sealed class LinkSession : IAsyncDisposable
                     _ => ProtocolCodec.AuthResultKeyMismatch,
                 };
                 _ = SendMessageAsync(MessageType.AuthFail,
-                                     ProtocolCodec.BuildAuthFail(result, message), CancellationToken.None);
+                                     ProtocolCodec.BuildAuthFail(result, message),
+                                     CancellationToken.None, epoch);
             }
             catch { /* 连接已经断了就算了 */ }
         }
@@ -928,6 +1039,15 @@ public sealed class LinkSession : IAsyncDisposable
         try { AuthFailed?.Invoke(message); }
         catch { /* 订阅方异常不能影响链路 */ }
     }
+
+    /// <summary>
+    /// 绑定到某一条连接的认证失败（握手路径里的调用都该走这个）。
+    ///
+    /// 单独给一个入口是为了**不漏传 epoch**：漏了的话，上一条连接的失败会写到
+    /// 新连接上 —— 平板收到一条莫名其妙的 AuthFail 就关连接并再弹一次配对框。
+    /// </summary>
+    private void FailAuthOnEpoch(int epoch, AuthFailureKind kind, string message)
+        => FailAuth(kind, message, sendAuthFail: true, epoch: epoch);
 
     /// <summary>
     /// 尝试次数限制表。
@@ -941,12 +1061,12 @@ public sealed class LinkSession : IAsyncDisposable
     public static void ResetAuthThrottle() => _throttle.Clear();
 
     /// <summary>发 Hello（协议 v2：version + flags + deviceId + mac）。</summary>
-    private Task SendHelloAsync(byte[] mac, CancellationToken ct)
+    private Task SendHelloAsync(byte[] mac, int epoch, CancellationToken ct)
     {
         uint flags = TouchReturnEnabled ? ProtocolCodec.FlagTouchReturn : 0u;
         byte[] deviceId = Pairing?.DeviceId ?? new byte[LinkAuth.DeviceIdSize];
         return SendMessageAsync(MessageType.Hello,
-                                ProtocolCodec.BuildHello(flags, deviceId, mac), ct);
+                                ProtocolCodec.BuildHello(flags, deviceId, mac), ct, epoch);
     }
 
     /// <summary>
@@ -991,7 +1111,7 @@ public sealed class LinkSession : IAsyncDisposable
                 if (length > 0 && !await ReadExactlyAsync(stream, payload, cancellationToken))
                     throw new IOException("负载读取中断");
 
-                HandleMessage(type, payload);
+                HandleMessage(type, payload, epoch);
             }
         }
         catch (OperationCanceledException)
@@ -1037,8 +1157,13 @@ public sealed class LinkSession : IAsyncDisposable
         return DisconnectKind.Unknown;
     }
 
-    private void HandleMessage(MessageType type, byte[] payload)
+    private void HandleMessage(MessageType type, byte[] payload, int epoch)
     {
+        // ⚠️ **过期连接的帧一律丢弃**：这条帧属于上一条连接，绝不能拿去完成
+        //    新连接的握手等待点（Ready / HelloAck / AuthFail）——
+        //    否则"上一条连接的尸体"会把刚连上的新连接掐掉。
+        if (Volatile.Read(ref _connectionEpoch) != epoch) return;
+
         // ⚠️ **认证通过之前，业务消息一律不处理**。
         //
         // 接收循环是在等 Ready **之前**就起来的（协议 v2 时序要求），
@@ -1159,7 +1284,15 @@ public sealed class LinkSession : IAsyncDisposable
 
             case MessageType.AuthFail:
                 if (ProtocolCodec.TryParseAuthFail(payload, out byte failResult, out string failMsg))
+                {
                     Trace($"[链路] 平板上报认证失败: result={failResult} {failMsg}");
+
+                    // ⚠️ 必须**立刻**结束等 HelloAck 的等待：平板验不过 mac_W 时
+                    //    不会回 HelloAck（协议规定它不能发），它发的是这条帧然后关连接。
+                    //    不完成等待点的话，握手要白等满 5 秒、报成"可能版本不匹配"，
+                    //    还会给平板回一条 AuthFail —— 那条很可能落到下一条连接上。
+                    _peerAuthFailTcs?.TrySetResult((failResult, failMsg));
+                }
                 break;
 
             case MessageType.SetOptions:
@@ -1514,7 +1647,7 @@ public sealed class LinkSession : IAsyncDisposable
     ///
     /// 公开版**不带 MAC**（走 <see cref="ProtocolCodec.BuildHelloPlain"/>）——
     /// 它只给测试 / 诊断工具用。真实链路走内部的
-    /// <see cref="SendHelloAsync(byte[], CancellationToken)"/>，那里的 MAC 由
+    /// <see cref="SendHelloAsync(byte[], int, CancellationToken)"/>，那里的 MAC 由
     /// <c>AuthenticateAsync</c> 算出来。
     ///
     /// ⚠️ 以前这个方法是握手的主路径。现在它**不再是**了：
@@ -1687,7 +1820,8 @@ public sealed class LinkSession : IAsyncDisposable
     private const long MaxReceiveBytes = 4L * 1024 * 1024 * 1024;
 
     /// <summary>发送一条消息（帧头 + 负载）。</summary>
-    private async Task SendMessageAsync(MessageType type, byte[] payload, CancellationToken ct)
+    private async Task SendMessageAsync(MessageType type, byte[] payload, CancellationToken ct,
+                                        int epoch = -1)
     {
         // ⚠️ 取流必须在**锁内**，而且要确认还是同一条连接。
         //
@@ -1698,6 +1832,12 @@ public sealed class LinkSession : IAsyncDisposable
         await _writeLock.WaitAsync(ct);
         try
         {
+            // ⚠️ 握手期的帧（Hello / AuthFail）必须带上 epoch：
+            //    过期的那次握手绝不能往**新连接**的流上写东西 ——
+            //    一条迟到的 AuthFail 落到新连接上，平板会关掉它并再弹一次配对框。
+            if (epoch >= 0 && Volatile.Read(ref _connectionEpoch) != epoch)
+                throw new IOException("连接已被新连接取代");
+
             var stream = _stream;
             if (stream is null) throw new IOException("链路未连接");
 
@@ -1746,8 +1886,9 @@ public sealed class LinkSession : IAsyncDisposable
         IsAuthenticated = false;
         // 攒下的业务消息丢掉（这条连接已经没了，补发等于把输入注入到新连接上）
         DropPendingBusiness();
-        _readyTcs = null;
-        _helloAckTcs = null;
+        // 握手等待点要**作废**（不是置 null）：正在等的那一方必须立刻醒来，
+        // 否则它会挂满超时，然后往"当前"的流上发 AuthFail —— 那时流已经是新连接的了。
+        CancelHandshakeWaiters("链路已断开");
 
         try { _stream?.Dispose(); } catch { }
         try { _client?.Dispose(); } catch { }

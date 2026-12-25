@@ -90,3 +90,5 @@ $RECYCLE.BIN/
 !receiveMark.jpg
 #  驱动安装脚本 / 文档里提到的示例 exe 不需要，图标要
 !windows/ScreenLink.Windows.Core/Assets/screenlink.ico
+# MSI 构建输出（msi-staging / verify / 日志），66 MB，不入库
+artifacts/

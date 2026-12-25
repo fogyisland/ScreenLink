@@ -11,7 +11,11 @@
 ; 编译：installer\build-installer.ps1（会先 publish 产物，再调 ISCC）
 
 #define AppName        "ScreenLink"
-#define AppVersion     "1.0.0"
+; 版本号由 build-installer.ps1 从 ScreenLink.Windows.csproj 的 <Version> 读出来，
+; 通过 /DAppVersion=... 传进来（和 MSI 共用同一个来源，别在这里手改）。
+#ifndef AppVersion
+  #define AppVersion   "0.0.0"
+#endif
 #define AppPublisher   "ScreenLink"
 #define AppExe         "ScreenLink.exe"
 #define ServiceExe     "ScreenLink.Service.exe"

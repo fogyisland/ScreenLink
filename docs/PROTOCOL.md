@@ -7,14 +7,14 @@
 
 Windows 端 = **客户端 (Client)**，Android 端 = **服务端 (Server)**。
 
-USB 通道：Windows 通过 `adb forward tcp:<hostPort> tcp:5000` 建立 USB 隧道，
+USB 通道：Windows 通过 `adb forward tcp:<hostPort> tcp:50000` 建立 USB 隧道，
 再以 TCP 客户端连接 `127.0.0.1:<hostPort>`，流量被 ADB 转发到平板上的 `5000` 端口。
 Android 端是纯服务端，启动后立即 `bind()` 并 `listen()`，**绑定地址随连接方式变**：
 
 | 连接方式 | 绑定地址 | 说明 |
 |---|---|---|
-| USB（默认） | `127.0.0.1:5000` | 局域网里**没有任何设备能连进来**，只有 `adb forward` 能进 |
-| 网络（WiFi） | `0.0.0.0:5000` | Windows 可以直接从 WiFi 连过来，不用插线 |
+| USB（默认） | `127.0.0.1:50000` | 局域网里**没有任何设备能连进来**，只有 `adb forward` 能进 |
+| 网络（WiFi） | `0.0.0.0:50000` | Windows 可以直接从 WiFi 连过来，不用插线 |
 
 Windows 端连上即自动开始推流 —— 满足"安卓端启动后自动接受 Windows 连接"。
 

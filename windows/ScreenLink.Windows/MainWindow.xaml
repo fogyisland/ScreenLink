@@ -650,6 +650,22 @@
                                                            Margin="0,6,0,0" TextWrapping="Wrap"/>
                                             </Grid>
 
+                                            <!-- 协议端口：平板 listen / 电脑 listen / 电脑拨号 都用它 -->
+                                            <Grid Margin="0,12,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{loc:Loc Key=Main_Link_Port}"
+                                                           Style="{StaticResource FieldLabel}"/>
+                                                <TextBox Grid.Column="1" x:Name="PortBox" Width="110"
+                                                         Margin="0,0,8,0" LostFocus="OnPortChanged"
+                                                         ToolTip="{loc:Loc Key=Main_Link_PortTip}"/>
+                                                <TextBlock Grid.Column="2" x:Name="PortHint" Style="{StaticResource CardHint}"
+                                                           VerticalAlignment="Center"/>
+                                            </Grid>
+
                                             <!-- 广播：把画面同时发给局域网里的所有平板 -->
                                             <Border x:Name="BroadcastBox" Margin="0,14,0,0"
                                                     BorderBrush="#2C313A" BorderThickness="1"
@@ -809,6 +825,25 @@
                                                        Foreground="#7FD1A0" Margin="0,6,0,0" TextWrapping="Wrap"/>
                                             <TextBlock x:Name="ExtendHintText" Style="{StaticResource CardHint}"
                                                        Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                            <!-- 副屏分辨率：清晰度的上限 -->
+                                            <!--
+                                                副屏（虚拟显示器）只有 1920×1080 时，平板上是 1.59 倍放大的图 ——
+                                                怎么调码率都还是糊。要清晰，副屏本身得接近平板的原生分辨率。
+                                                改分辨率可能要重启虚拟屏设备节点（几秒），由代理执行。
+                                            -->
+                                            <Grid Margin="0,12,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{loc:Loc Key=Main_Extend_Res_Label}"
+                                                           Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+                                                <ComboBox Grid.Column="1" x:Name="SecondaryResolutionCombo" Height="30" Margin="10,0,0,0"
+                                                          SelectionChanged="OnSecondaryResolutionChanged"/>
+                                            </Grid>
+                                            <TextBlock x:Name="SecondaryResolutionHint" Style="{StaticResource CardHint}"
+                                                       Margin="0,6,0,0" TextWrapping="Wrap"/>
+
                                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                                                 <Button x:Name="BtnEnableExtend"
                                                         Content="{loc:Loc Key=Main_Extend_Btn_Enable}"

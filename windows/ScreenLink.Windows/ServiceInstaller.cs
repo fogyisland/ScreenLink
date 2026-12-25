@@ -40,6 +40,16 @@ public static class ServiceInstaller
     private const string WorkerArg = "--install-service-worker";
 
     /// <summary>
+    /// 提权子进程参数：**启动 / 停止服务**。
+    ///
+    /// ⚠️ 为什么需要它：界面进程通常**不是管理员**，
+    ///    直接 <c>sc stop ScreenLink</c> 会拿到「拒绝访问」（exit code 5）——
+    ///    表现就是"托盘里点了停止服务，什么也没发生"。
+    ///    （而且只在日志里留一行字，托盘那边一点反馈都没有。）
+    /// </summary>
+    public const string ServiceControlWorkerArg = "--service-control";
+
+    /// <summary>
     /// 「以后不再询问」的持久化标记（存在 HKCU，不需要管理员）。
     /// 放注册表而不是配置文件：配置文件在 ProgramData，普通用户写不了。
     /// </summary>
@@ -182,6 +192,9 @@ public static class ServiceInstaller
         RunSc($"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000");
         RunSc($"config {ServiceName} start= auto");
 
+        // ---- 3.5 给当前用户"启停服务"的权限（托盘菜单要用）----
+        GrantUserServiceControl();
+
         // ---- 4. 启动 ----
         Say(Loc.Get("Svc_Say_Start"));
         var (startCode, startOut) = RunSc("start " + ServiceName);
@@ -196,9 +209,59 @@ public static class ServiceInstaller
         return new InstallResult(true, Loc.Get("Svc_Ok_Installed"));
     }
 
-    /// <summary>启动已安装的服务（需要管理员）。</summary>
-    public static InstallResult StartService()
+    /// <summary>
+    /// 给**当前登录用户**加上"启动 / 停止服务"的权限。
+    ///
+    /// ⚠️ 为什么需要：托盘里的「启动服务 / 停止服务」是**界面进程**发起的，
+    ///    而界面进程是**服务用用户令牌拉起来的**（这样托盘图标才会出现在
+    ///    用户的任务栏通知区里）—— 它没有管理员权限，
+    ///    `sc stop` 会拿到「拒绝访问」(OpenService 失败 5)。
+    ///    以前只能弹 UAC 提权（用户点了「否」就变成"点了没反应"）。
+    ///
+    ///    现在给**这一个用户**单独加一条 ACE（含 start / stop / change-config），
+    ///    托盘里的启停就是**秒回**、不用 UAC。
+    ///
+    /// ⚠️ 只给**当前用户**，不给 "Authenticated Users" ——
+    ///    后者包含网络登录的用户，他们不该能控制这台机器上的服务。
+    /// </summary>
+    public static bool GrantUserServiceControl()
     {
+        try
+        {
+            // ⚠️ **必须用 SID，不能用账号名**：
+            //    中文账号名经命令行传给 sc.exe 会被按 ANSI 码页转换，
+            //    SDDL 解析直接报 1337「指定的账户不存在」。SID 是纯 ASCII，没这个问题。
+            string account = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? "";
+            if (account.Length == 0) return false;
+
+            var (code, sd) = RunSc("sdshow " + ServiceName);
+            if (code != 0 || string.IsNullOrWhiteSpace(sd)) return false;
+
+            // 已经有这条就别重复加
+            if (sd.Contains(account, StringComparison.OrdinalIgnoreCase)) return true;
+
+            // ⚠️ 要插进 **DACL 段**（`D:(...)`）的末尾，**不是**整个字符串的末尾 ——
+            //    后面还有一段 `S:(...)`（SACL），插到那儿会得到非法的 SD
+            //    （sc sdset 报 1804「指定的数据类型无效」）。
+            int daclStart = sd.IndexOf("D:(", StringComparison.Ordinal);
+            if (daclStart < 0) return false;
+            int daclEnd = sd.IndexOf(')', daclStart);
+            if (daclEnd < 0) return false;
+
+            string ace = "(A;;CCLCSWRPWPDTLOCRRC;;;" + account + ")";
+            string newSd = sd.Substring(0, daclEnd + 1) + ace + sd.Substring(daclEnd + 1);
+
+            var (setCode, setOut) = RunSc($"sdset {ServiceName} \"{newSd}\"");
+            return setCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>启动已安装的服务（需要管理员）。</summary>
+    public static InstallResult StartService()    {
         if (!IsInstalled())
             return new InstallResult(false, Loc.Get("Svc_Err_NotInstalled"));
 
@@ -209,24 +272,66 @@ public static class ServiceInstaller
         return new InstallResult(true, Loc.Get("Svc_Ok_Started"));
     }
 
-    /// <summary>卸载服务（托盘菜单/命令行用）。</summary>
-    public static InstallResult Uninstall()    {
+    /// <summary>
+    /// **删除**服务（停掉 + sc delete）。
+    ///
+    /// ⚠️ 停之前必须先清掉「失败恢复」动作（sc failure ... actions= ""）。
+    ///    否则服务被 SCM 强杀后算成"服务失败"，20 秒后又被自动拉回来 ——
+    ///    服务还活着，文件（exe）就被占着，MSI 只能改成"重启后再装"。
+    ///
+    /// ⚠️ 这个动作还被 **MSI 安装器**用作自定义动作：
+    ///    MSI 的 ServiceInstall 遇到**同名服务**会直接失败（1073），
+    ///    而旧版（Inno Setup / 手工 sc create）装出来的服务是 MSI 接管不了的，
+    ///    只能先删掉再让 MSI 建一个新的。
+    /// </summary>
+    public static InstallResult RemoveService()
+    {
+        // 没装过 → 什么都不用做。
+        // ⚠️ 必须算**成功**：MSI 的自定义动作不能因为"本来就没有服务"而失败。
         if (!IsInstalled())
             return new InstallResult(true, Loc.Get("Svc_Ok_NotInstalled"));
 
-        RunSc("stop " + ServiceName);
-        WaitServiceStop(TimeSpan.FromSeconds(20));
+        // 先清恢复动作（见上面的注释）
+        RunSc($"failure {ServiceName} reset= 86400 actions= \"\"");
+
+        if (IsRunning())
+        {
+            var (stopCode, stopOut) = RunSc("stop " + ServiceName);
+            if (stopCode != 0 && IsRunning())
+                return new InstallResult(false, Loc.Get("Svc_Err_StopFailedShort", stopCode, stopOut.Trim()));
+            WaitServiceStop(TimeSpan.FromSeconds(20));
+        }
+
         var (code, output) = RunSc("delete " + ServiceName);
-        return code == 0
-            ? new InstallResult(true, Loc.Get("Svc_Ok_Uninstalled"))
-            : new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", code, output.Trim()));
+        if (code != 0)
+            return new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", code, output.Trim()));
+
+        // sc delete 只是"标记删除"：进程退出后服务才真正消失
+        WaitServiceDeleted(TimeSpan.FromSeconds(15));
+        return IsInstalled()
+            ? new InstallResult(false, Loc.Get("Svc_Err_UninstallFailed", -1, Loc.Get("Svc_Err_ServiceStillThere")))
+            : new InstallResult(true, Loc.Get("Svc_Ok_Uninstalled"));
     }
 
     // ─────────────────────────────────────────────────────────────
     // 提权子进程
     // ─────────────────────────────────────────────────────────────
 
-    private static async Task<InstallResult> RunElevatedWorkerAsync(IProgress<string>? progress)
+    /// <summary>
+    /// 提权**停止服务**（界面不是管理员时用这个）。
+    ///
+    /// ⚠️ 失败（用户点了 UAC 的「否」）时返回 Success=false，
+    ///    消息里是"用户在 UAC 提权确认里拒绝了"。
+    /// </summary>
+    public static Task<InstallResult> StopServiceElevatedAsync(IProgress<string>? progress = null)
+        => RunElevatedWorkerAsync(progress, ServiceControlWorkerArg, " --action stop");
+
+    /// <summary>提权**启动服务**（界面不是管理员时用这个）。</summary>
+    public static Task<InstallResult> StartServiceElevatedAsync(IProgress<string>? progress = null)
+        => RunElevatedWorkerAsync(progress, ServiceControlWorkerArg, " --action start");
+
+    private static async Task<InstallResult> RunElevatedWorkerAsync(
+        IProgress<string>? progress, string workerArg = WorkerArg, string extraArgs = "")
     {
         string exe = Environment.ProcessPath ?? "";
         if (exe.Length == 0)
@@ -239,7 +344,7 @@ public static class ServiceInstaller
         var psi = new ProcessStartInfo
         {
             FileName = exe,
-            Arguments = $"{WorkerArg} --out \"{outFile}\"",
+            Arguments = $"{workerArg}{extraArgs} --out \"{outFile}\"",
             UseShellExecute = true,
             Verb = "runas",          // ← 触发 UAC
             WindowStyle = ProcessWindowStyle.Hidden,
@@ -299,6 +404,10 @@ public static class ServiceInstaller
     /// </summary>
     public static int RunWorker(string[] args)
     {
+        // 提权子进程有两种：装服务 / 启停服务
+        if (args.Any(a => string.Equals(a, ServiceControlWorkerArg, StringComparison.OrdinalIgnoreCase)))
+            return RunServiceControlWorker(args);
+
         string outFile = "";
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -321,7 +430,104 @@ public static class ServiceInstaller
             result = new InstallResult(false, Loc.Get("Svc_Err_Unhandled", ex.Message));
         }
 
-        // 写结果：第一行 OK/FAIL，后面是明细
+        return WriteWorkerResult(outFile, result, sb);
+    }
+
+    /// <summary>
+    /// 提权子进程：**启动 / 停止 / 删除服务**。
+    ///
+    /// 用法：<c>ScreenLink.exe --service-control stop|start|remove --out &lt;结果文件&gt;</c>
+    /// </summary>
+    public static int RunServiceControlWorker(string[] args)
+    {
+        string outFile = "";
+        string action = "";
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--out") outFile = args[i + 1];
+            else if (args[i] == "--action") action = args[i + 1];
+        }
+        // 兼容两种写法：`--action stop` 和裸的 `stop`
+        // （命令行手敲时用后者更顺手，忘了带 --action 也不该跑成"启动"）
+        if (action.Length == 0)
+        {
+            foreach (string a in args)
+            {
+                if (a.Equals("stop", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("start", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("remove", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("delete", StringComparison.OrdinalIgnoreCase) ||
+                    a.Equals("uninstall", StringComparison.OrdinalIgnoreCase))
+                {
+                    action = a;
+                    break;
+                }
+            }
+        }
+        if (action.Length == 0)
+            action = "stop";   // 没指定动作时按"停止"处理（更安全：不会误启动）
+
+        InstallResult result;
+        try
+        {
+            result = action.ToLowerInvariant() switch
+            {
+                "start" => DoStartService(),
+                "remove" or "delete" or "uninstall" => RemoveService(),
+                _ => DoStopService(),
+            };
+        }
+        catch (Exception ex)
+        {
+            result = new InstallResult(false, Loc.Get("Svc_Err_Unhandled", ex.Message));
+        }
+
+        return WriteWorkerResult(outFile, result, new StringBuilder());
+    }
+
+    /// <summary>停止服务（提权子进程里用）。</summary>
+    private static InstallResult DoStopService()
+    {
+        if (!IsInstalled())
+            return new InstallResult(false, Loc.Get("Svc_Err_NotInstalled"));
+
+        // ⚠️ **先清掉「失败恢复」动作**（sc failure ... actions= ""）。
+        //
+        // 为什么：服务进程里有些常驻线程不会自己退出（会话管理器、UI 宿主……），
+        // `sc stop` 之后 SCM 会等一会儿、然后**强杀**它 ——
+        // 强杀在 SCM 看来是"服务失败"，于是失败恢复动作（restart/5000…）
+        // 20 秒后又把它拉起来。表现就是"点了停止服务，过一会儿它又自己回来了"。
+        //
+        // 清掉之后服务就真的停住了；下次启动时服务会把这套恢复动作装回去
+        // （见 ScreenLinkWorker 的 ArmFailureRecovery）。
+        RunSc($"failure {ServiceName} reset= 86400 actions= \"\"");
+
+        var (code, output) = RunSc("stop " + ServiceName);
+        if (code != 0)
+            return new InstallResult(false, Loc.Get("Svc_Err_StopFailedShort", code, output.Trim()));
+
+        WaitServiceStop(TimeSpan.FromSeconds(20));
+        return new InstallResult(true, Loc.Get("Svc_Ok_Stopped"));
+    }
+
+    /// <summary>启动服务（提权子进程里用）。</summary>
+    private static InstallResult DoStartService()
+    {
+        if (!IsInstalled())
+            return new InstallResult(false, Loc.Get("Svc_Err_NotInstalled"));
+
+        var (code, output) = RunSc("start " + ServiceName);
+        if (code != 0)
+            return new InstallResult(false, Loc.Get("Svc_Err_StartFailedShort", code, output.Trim()));
+        return new InstallResult(true, Loc.Get("Svc_Ok_Started"));
+    }
+
+    /// <summary>
+    /// 把结果写进临时文件 —— 提权子进程 → 界面进程的回传通道。
+    /// 第一行 OK/FAIL，后面是明细。
+    /// </summary>
+    private static int WriteWorkerResult(string outFile, InstallResult result, StringBuilder sb)
+    {
         var outText = new StringBuilder();
         outText.AppendLine(result.Success ? "OK" : "FAIL");
         outText.Append(sb.ToString());

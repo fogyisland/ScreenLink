@@ -313,6 +313,12 @@ internal static class Program
             return TrayIconTest.Run(args.Skip(1).ToArray());
         }
 
+        // 区域亮度探针自测（副屏黑屏 / 窗口兜底恢复用）
+        if (args.Length > 0 && args[0] == "blankprobe")
+        {
+            return BlankProbe.Run(args.Skip(1).ToArray());
+        }
+
         if (args.Length > 0 && args[0] == "displayhex")
         {
             return DisplayHexDump.Run();
@@ -446,6 +452,8 @@ internal static class Program
         Console.WriteLine($"\n=== 创建编码器 {W}x{H}@{FPS} ===");
 
         H264Encoder enc;
+        // 把编码器的诊断打印出来（协商结果 / VUI 色彩声明 / ICodecAPI 返回码）
+        H264Encoder.Diagnostic += m => Console.WriteLine("  " + m);
         try
         {
             enc = H264Encoder.Create(W, H, FPS, 2_000_000);

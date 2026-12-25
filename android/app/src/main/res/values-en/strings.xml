@@ -64,6 +64,7 @@
 
     <!-- ================= Toasts ================= -->
     <string name="toast_native_on">Now showing 1:1 native pixels (sharpest text, smaller picture)</string>
+    <string name="toast_native_auto">Auto: uses 1:1 native pixels when the source is smaller than the screen (sharpest text)</string>
     <string name="toast_native_off">Now filling the screen (bigger picture, text gets blurry from upscaling)</string>
     <string name="toast_cad_sent">Ctrl+Alt+Del sent</string>
     <string name="toast_cad_delivered">Ctrl+Alt+Del sent to the target session</string>
@@ -305,6 +306,7 @@
     <string name="auth_dialog_ok">Pair</string>
     <string name="auth_dialog_cancel">Cancel</string>
     <string name="auth_code_invalid">The pairing code must be 6 digits</string>
+    <string name="auth_service_unavailable">The casting service isn\'t ready yet — please try again</string>
     <string name="auth_pairing_progress">Verifying code…</string>
     <string name="auth_pairing_ok">Paired</string>
 

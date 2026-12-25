@@ -18,11 +18,14 @@
 
   "Svc_Err_NotInstalled": "服务未安装",
   "Svc_Err_StartFailedShort": "启动失败（退出码 {0}）：{1}",
+  "Svc_Err_StopFailedShort": "停止服务失败（代码 {0}）：{1}",
+  "Svc_Ok_Stopped": "服务已停止",
   "Svc_Ok_Started": "服务已启动",
 
   "Svc_Ok_NotInstalled": "服务未安装，无需卸载",
   "Svc_Ok_Uninstalled": "服务已卸载",
   "Svc_Err_UninstallFailed": "卸载失败（退出码 {0}）：{1}",
+  "Svc_Err_ServiceStillThere": "服务仍然存在（可能还有进程占用着）",
 
   "Svc_Err_NoProcessPath": "取不到当前程序路径",
   "Svc_Err_UacCancelled": "已取消（UAC 提权被拒绝）",

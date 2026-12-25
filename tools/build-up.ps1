@@ -103,7 +103,8 @@ if (-not $SkipWindows) {
 
     # ---- adb：只留运行必需的三个文件 ----
     # fastboot / sqlite3 / mke2fs 那些是刷机工具，投屏用不到，白占 6 MB
-    $ptSrc = Join-Path $repo 'tools\platform-tools'
+    # adb 来源：仓库 tools\platform-tools，或环境变量 SCREENLINK_PLATFORM_TOOLS 指向的目录
+    $ptSrc = if ($env:SCREENLINK_PLATFORM_TOOLS) { $env:SCREENLINK_PLATFORM_TOOLS } else { Join-Path $repo 'tools\platform-tools' }
     if (Test-Path $ptSrc) {
         Say "复制 adb（只含运行必需的 3 个文件）..."
         $ptDst = Join-Path $winDir 'tools\platform-tools'

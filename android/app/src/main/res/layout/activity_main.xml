@@ -388,14 +388,24 @@
                 handleFullscreenEdge）。退出全屏用返回键，或滑出顶栏后点「⛶」。
             -->
 
-            <!-- 等待连接时的引导提示：连上后自动隐藏 -->
+            <!--
+                等待连接时的引导提示：连上后自动隐藏。
+
+                ⚠️ 必须是**不透明黑底 + 占满内容区**：
+                SurfaceView 是独立图层，普通 View 画在它上面；以前这个引导页是
+                "透明底 + 居中一小块"，于是上一帧画面（服务停了、断开之后还在）
+                会从文字四周透出来 —— 文字和画面**混在一起**，看得很难受。
+                现在等待时整块内容区是纯黑，浅色文字（#FFE4E6EB 等）清清楚楚。
+                连上后 waitingHint 变 GONE，画面照旧显示。
+            -->
             <LinearLayout
                 android:id="@+id/waitingHint"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
+                android:layout_height="match_parent"
                 android:layout_gravity="center"
                 android:orientation="vertical"
                 android:gravity="center"
+                android:background="#FF000000"
                 android:padding="28dp">
 
                 <TextView

@@ -160,6 +160,44 @@ public static class DisplayModes
         => SetForDevice(PrimaryDevice(), width, height, hz);
 
     /// <summary>
+    /// 指定显示器**当前**的模式（宽x高@刷新率）；取不到返回 (0,0,0)。
+    /// </summary>
+    public static (int Width, int Height, int Hz) CurrentModeOf(string? deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName)) return (0, 0, 0);
+        var dm = NewDevMode();
+        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref dm))
+            return (0, 0, 0);
+        return (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+    }
+
+    /// <summary>
+    /// 指定显示器上**有没有**这个模式（宽x高@刷新率）。
+    ///
+    /// ⚠️ 用途：虚拟屏的设备节点重启后，驱动要过几秒才会重新宣告模式
+    ///    （实测 2~5 秒）。这时立刻去切会得到"模式不在可用列表里"，
+    ///    所以要先轮询等它出现。
+    /// </summary>
+    public static bool HasMode(string? deviceName, int width, int height, int hz = 0)
+    {
+        string? dev = string.IsNullOrWhiteSpace(deviceName) ? PrimaryDevice() : deviceName;
+        if (dev is null) return false;
+
+        var probe = NewDevMode();
+        bool sizeMatch = false;
+
+        for (int i = 0; EnumDisplaySettings(dev, i, ref probe); i++)
+        {
+            if (probe.dmPelsWidth != width || probe.dmPelsHeight != height) continue;
+            sizeMatch = true;
+            if (hz <= 0 || probe.dmDisplayFrequency == hz) return true;
+        }
+
+        // 刷新率对不上也认（自定义模式常被报成 59/0 之类）—— 尺寸对就行
+        return sizeMatch;
+    }
+
+    /// <summary>
     /// 把指定显示器（主屏或副屏）切到指定分辨率与刷新率。
     /// </summary>
     public static (bool ok, string message) SetForDevice(string? deviceName, int width, int height, int hz = 0)
@@ -179,6 +217,20 @@ public static class DisplayModes
             target = probe;
             found = true;
             break;
+        }
+
+        if (!found)
+        {
+            // ⚠️ 刷新率对不上也再试一次（自定义模式常被报成 59 / 0 之类）——
+            //    尺寸对得上就算有这个模式。
+            var probe2 = NewDevMode();
+            for (int i = 0; EnumDisplaySettings(dev, i, ref probe2); i++)
+            {
+                if (probe2.dmPelsWidth != width || probe2.dmPelsHeight != height) continue;
+                target = probe2;
+                found = true;
+                break;
+            }
         }
 
         if (!found)

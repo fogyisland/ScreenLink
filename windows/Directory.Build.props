@@ -1,0 +1,12 @@
+<Project>
+  <!--
+    五个 .csproj 共用的属性。放在这里，别在各个 csproj 里重复。
+
+    RuntimeIdentifier 默认 win-x64：
+      `dotnet publish -r win-arm64` 命令行上的 -r 会覆盖它（全局属性优先），
+      所以 ARM64 发布不受影响；平时 `dotnet build` 不带 -r 也知道自己该按哪个 RID 还原。
+  -->
+  <PropertyGroup>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  </PropertyGroup>
+</Project>

@@ -114,7 +114,8 @@ class HistoryCodecTest {
 
     @Test
     fun `显示地址在默认端口时不重复写端口`() {
-        assertEquals("192.168.1.5", HistoryEntry("192.168.1.5", 5000, 0L).display())
+        // 默认端口现在是 50000（见 ProtocolPorts.TCP）—— 用默认端口时只显示主机名
+        assertEquals("192.168.1.5", HistoryEntry("192.168.1.5", 50000, 0L).display())
         assertEquals("192.168.1.5:6000", HistoryEntry("192.168.1.5", 6000, 0L).display())
     }
 }

@@ -106,8 +106,34 @@ public sealed class DxgiCapture : IDisposable
         {
             using IDXGIFactory1 factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
 
+            // ⚠️⚠️ **第一遍：先把"挂着虚拟显示器"的适配器标出来**。
+            //
+            //    为什么要在建复制**之前**就知道：
+            //    在 IddCx（虚拟显示器）适配器上建桌面复制会**原生崩溃**
+            //    （Vortice 的 AccessViolationException，.NET Core 抓不住 →
+            //      代理进程直接死，服务不停重启，退出码 0xC0000005）。
+            //
+            //    ⚠️ **不只是虚拟屏自己会崩** —— 同一块适配器上的**物理输出**一样崩
+            //    （EventLog 栈：DuplicateOutput1 → DxgiCapture.TryCreate →
+            //      ThreadedCapture.CaptureLoop；实测把采集目标改成虚拟屏之后照样崩，
+            //      崩的还是物理输出 DISPLAY1）。
+            //    → 凡是枚举出虚拟显示器的适配器，**整块不走 DXGI**，
+            //      让上层退回 GDI BitBlt（慢一点，但绝不崩）。
+            //
+            //    GDI 在虚拟屏上实测反而更快（60 fps vs DXGI 40~42 fps，
+            //    见 AGENTS.md 第九节）。
+            List<DisplayInfo> knownDisplays = SafeListDisplays();
+            HashSet<uint> adaptersWithVirtualOutput = FindAdaptersWithVirtualOutput(factory, knownDisplays);
+
             for (uint ai = 0; factory.EnumAdapters1(ai, out IDXGIAdapter1 adapter).Success; ai++)
             {
+                if (adaptersWithVirtualOutput.Contains(ai))
+                {
+                    lastSkipReason = $"适配器#{ai} 挂着虚拟显示器（整块不走 DXGI，避免原生崩溃）";
+                    Trace?.Invoke($"DXGI: 跳过适配器#{ai}（上面挂着虚拟显示器 → 走 GDI）");
+                    continue;
+                }
+
                 using (adapter)
                 {
                     for (uint oi = 0; adapter.EnumOutputs(oi, out IDXGIOutput output).Success; oi++)
@@ -123,6 +149,23 @@ public sealed class DxgiCapture : IDisposable
                             int width = cand.DesktopCoordinates.Right - left;
                             int height = cand.DesktopCoordinates.Bottom - top;
                             if (width <= 0 || height <= 0) continue;
+
+                            // ⚠️⚠️ **虚拟显示器（IddCx）一律不走 DXGI**：
+                            //    在它上面新建桌面复制会**原生崩溃**
+                            //    （Vortice 的 AccessViolationException，.NET Core 抓不住 →
+                            //      代理进程直接死，服务反复重启，退出码 0xC0000005）。
+                            //    实测跟**模式**有关：默认的 1920×1080 偶尔崩，
+                            //    非默认模式（3048×2032 等）必崩 —— 与用哪个 API 无关。
+                            //    → 直接跳过这个输出，让上层退回 GDI BitBlt：
+                            //      慢一点（实测 2.07 MPix 约 17 ms/帧，两线程并行），
+                            //      但**绝不崩**。
+                            if (IsVirtualDisplayOutput(cand.DeviceName, knownDisplays))
+                            {
+                                lastSkipReason = $"输出 {cand.DeviceName} 是虚拟显示器（不走 DXGI，避免原生崩溃）";
+                                Trace?.Invoke($"DXGI: 跳过虚拟显示器输出 {cand.DeviceName}（{left},{top} {width}x{height}）");
+                                if (wantSpecificRect) break;
+                                continue;
+                            }
 
                             if (wantSpecificRect)
                             {
@@ -167,9 +210,16 @@ public sealed class DxgiCapture : IDisposable
                                 continue;
                             }
 
-                            // 优先用 IDXGIOutput5::DuplicateOutput1 显式声明 BGRA8 格式：
-                            // 对 IddCx 虚拟显示器（MttVDD / HDR / 10-bit 输出）兼容性远优于旧版 DuplicateOutput。
+                            // 优先用 IDXGIOutput5::DuplicateOutput1 显式声明 BGRA8 格式。
+                            //
+                            // ⚠️ 虚拟显示器已经在上面被**整个跳过**了（它上面建复制会原生崩溃），
+                            //    所以这里只处理物理显示器 —— DuplicateOutput1 在它们上一直没问题。
                             Exception? dupEx = null;
+
+                            // ⚠️ 这行日志是"崩溃定位"的唯一线索（原生 AV 之后什么都不会留下）
+                            Trace?.Invoke($"DXGI: 正在复制输出 {cand.DeviceName}（{left},{top} {width}x{height}）" +
+                                          $"{(wantSpecificRect ? $"目标 {targetX},{targetY} {targetWidth}x{targetHeight}" : "目标未知")}");
+
                             try
                             {
                                 using IDXGIOutput5? output5 = output.QueryInterfaceOrNull<IDXGIOutput5>();
@@ -282,6 +332,100 @@ public sealed class DxgiCapture : IDisposable
     /// <summary>判断目标区域是否完整落在当前 DXGI 输出内。</summary>
     public bool Covers(int x, int y, int width, int height) =>
         x >= Left && y >= Top && x + width <= Left + Width && y + height <= Top + Height;
+    /// <summary>
+    /// 诊断回调（谁在用它就把日志接过去）。
+    ///
+    /// ⚠️ 存在的理由：DXGI 复制失败是**原生崩溃**（AV），进程直接死，
+    ///    日志里什么都不会留下 —— 只能靠"崩之前的最后一行"定位是哪个输出。
+    /// </summary>
+    public static Action<string>? Trace { get; set; }
+
+    /// <summary>
+    /// 这个 DXGI 输出是不是**虚拟显示器**（IddCx 间接显示）。
+    ///
+    /// ⚠️ 为什么要专门判：**虚拟屏上不能调 DuplicateOutput1** ——
+    ///    实测会原生崩溃（Vortice 的 AV，.NET Core 抓不住 → 进程直接死）。
+    ///    判出来之后就不走 DXGI，改用 GDI BitBlt。
+    ///
+    /// 判定方式：DXGI 的 <c>Description.DeviceName</c>（形如 <c>\\.\DISPLAY11</c>）
+    /// 和 <see cref="ScreenCapture.ListDisplays"/> 的结果对上，再看那块屏是不是虚拟的
+    /// （DeviceId 形如 <c>Root\MttVDD</c>）。
+    ///
+    /// ⚠️ **判不出来时一律按"是虚拟屏"处理**（fail-safe）：
+    ///    名字对不上，通常意味着 EnumDisplayDevices 和 DXGI 的枚举结果此刻不一致
+    ///    （虚拟屏的设备节点刚重启过 —— 每次重启名字都会变，见 AGENTS.md 第十节）。
+    ///    这种时候宁可退回 GDI（慢），也不要建那个可能**原生崩溃**的桌面复制。
+    /// </summary>
+    private static bool IsVirtualDisplayOutput(string? dxgiDeviceName, List<DisplayInfo>? known = null)
+    {
+        if (string.IsNullOrWhiteSpace(dxgiDeviceName)) return true;
+
+        List<DisplayInfo> displays;
+        try
+        {
+            displays = known is not null ? known : SafeListDisplays();
+        }
+        catch
+        {
+            // 枚举失败 → 判不准 → 保守当虚拟屏
+            return true;
+        }
+
+        foreach (DisplayInfo d in displays)
+        {
+            if (!string.Equals(d.DeviceName, dxgiDeviceName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            return DisplayTopologyManager.IsVirtualDisplayDevice(d);
+        }
+
+        // 名字对不上 → 判不准 → 按虚拟屏处理（宁可慢，不要崩）
+        Trace?.Invoke($"DXGI: 输出 {dxgiDeviceName} 在显示列表里找不到 → 按虚拟屏处理（退回 GDI）");
+        return true;
+    }
+
+    /// <summary>列出显示设备；失败返回空表（调用方按"判不准"处理）。</summary>
+    private static List<DisplayInfo> SafeListDisplays()
+    {
+        try { return ScreenCapture.ListDisplays(); }
+        catch { return new List<DisplayInfo>(); }
+    }
+
+    /// <summary>
+    /// 找出"上面挂着虚拟显示器输出"的适配器下标。
+    ///
+    /// ⚠️ 为什么要整块适配器都跳过：在 IddCx 适配器上建桌面复制会**原生崩溃**，
+    ///    而且**不只虚拟屏自己会崩** —— 同一块适配器上的**物理输出**也一样崩。
+    ///    → 凡是枚举出虚拟显示器的适配器，整个不走 DXGI（退回 GDI BitBlt）。
+    /// </summary>
+    private static HashSet<uint> FindAdaptersWithVirtualOutput(IDXGIFactory1 factory, List<DisplayInfo> known)
+    {
+        var result = new HashSet<uint>();
+
+        for (uint ai = 0; factory.EnumAdapters1(ai, out IDXGIAdapter1 probe).Success; ai++)
+        {
+            using (probe)
+            {
+                for (uint oi = 0; probe.EnumOutputs(oi, out IDXGIOutput pout).Success; oi++)
+                {
+                    if (pout is null) continue;
+                    using (pout)
+                    {
+                        var d = pout.Description;
+                        if (!d.AttachedToDesktop) continue;
+                        if (!IsVirtualDisplayOutput(d.DeviceName, known)) continue;
+
+                        result.Add(ai);
+                        Trace?.Invoke($"DXGI: 适配器#{ai} 挂着虚拟显示器 {d.DeviceName} → 整块不走 DXGI");
+                        break;
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
     /// <summary>最近一次创建失败的说明（空串 = 上次成功）。</summary>
     public static string LastCreateError { get; private set; } = "";
 

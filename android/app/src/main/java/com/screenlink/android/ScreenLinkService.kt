@@ -1515,19 +1515,41 @@ class ScreenLinkService : Service() {
 
         Thread({
             var socket: Socket? = null
-            try {
-                socket = Socket()
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(hostOnly, portOnly), CONNECT_TIMEOUT_MS)
-                // 把目标地址/端口带进会话（日志和界面要用）
-                handleSession(socket, hostOnly, portOnly)
-            } catch (e: Exception) {
-                Log.e(TAG, "手动连接失败: ${e.message}")
-                publishState(
-                    phase = LinkState.Phase.ERROR,
-                    message = str(R.string.svc_connect_failed, hostOnly, portOnly)
-                )
-                try { socket?.close() } catch (ignored: Exception) {}
+            var attempt = 0
+            while (true) {
+                try {
+                    socket = Socket()
+                    socket.tcpNoDelay = true
+                    socket.connect(InetSocketAddress(hostOnly, portOnly), CONNECT_TIMEOUT_MS)
+                    // 把目标地址/端口带进会话（日志和界面要用）
+                    //
+                    // ⚠️ handleSession 会**阻塞**到这一路结束（正常断开也返回）。
+                    //    所以只有"连不上"才重试；连上了又断开是用户/对端的事，不自动重来。
+                    handleSession(socket, hostOnly, portOnly)
+                    return@Thread
+                } catch (e: Exception) {
+                    try { socket?.close() } catch (ignored: Exception) {}
+                    socket = null
+                    attempt++
+                    if (attempt >= ManualConnectMaxAttempts) {
+                        Log.e(TAG, "手动连接失败（已尝试 $attempt 次）: ${e.message}")
+                        publishState(
+                            phase = LinkState.Phase.ERROR,
+                            message = str(R.string.svc_connect_failed, hostOnly, portOnly)
+                        )
+                        return@Thread
+                    }
+                    // ⚠️ 有限次退避重试：电脑可能正忙着（服务刚起 / 刚重启），
+                    //    或者网络刚切过来。立刻再连一次多半还是失败。
+                    //    但也**不是**无限重试 —— 那会变成另一种"不停连接"。
+                    val waitMs = ManualConnectRetryDelays[attempt - 1]
+                    Log.w(TAG, "手动连接失败（第 $attempt 次）: ${e.message}，${waitMs / 1000} 秒后重试")
+                    publishState(
+                        phase = LinkState.Phase.CONNECTING,
+                        message = str(R.string.svc_connecting, hostOnly, portOnly)
+                    )
+                    try { Thread.sleep(waitMs) } catch (ignored: InterruptedException) { return@Thread }
+                }
             }
         }, "screenlink-manual-connect").apply { isDaemon = true }.start()
 
@@ -1587,6 +1609,33 @@ class ScreenLinkService : Service() {
      */
     @Volatile
     private var lastFailedDeviceId: String = ""
+
+    /**
+     * 最近一次认证失败的那条链路，是不是**平板自己拨出去**的（host / port；host 为空 =
+     * 电脑连进来的）。
+     *
+     * 为什么要记：认证失败后那条连接已经被 [failAuth] 关掉了。
+     * * 电脑主动连进来的那条 —— 电脑自己会重连（1~5 秒一次），用户输完配对码什么都不用做；
+     * * **平板拨出去**的那条 —— 电脑那边是被动接受的一方，它**不会**替我们重连，
+     *   用户输完码就再也没人发起握手了，配对码会一直躺在 [pendingPairingCode] 里，
+     *   界面表现就是"输了码还是连不上 / 还在弹配对框"。
+     */
+    @Volatile
+    private var lastFailedDialHost: String = ""
+
+    @Volatile
+    private var lastFailedDialPort: Int = 0
+
+    /** 记下"最近一次认证失败的是不是我们自己拨出去的"（是 → 输完码要自己重连）。 */
+    private fun rememberDialTarget(st: TabletSession) {
+        if (st.port != 0) {
+            lastFailedDialHost = st.host
+            lastFailedDialPort = st.port
+        } else {
+            lastFailedDialHost = ""
+            lastFailedDialPort = 0
+        }
+    }
 
     /** 认证失败限速（按 deviceId 隔离，一个电脑被限速不影响配另一台）。 */
     private val authThrottle = LinkAuthThrottle()
@@ -1657,7 +1706,12 @@ class ScreenLinkService : Service() {
         val deviceIdHex = LinkAuth.toHex(hello.deviceId)
         val peerName = st.sourceTitle.ifEmpty { st.host }
         val address = if (st.port != 0) "${st.host}:${st.port}" else st.host
-        val usingPending = pendingPairingCode.isNotEmpty() && pendingBoundDeviceId == deviceIdHex
+        // ⚠️ `pendingBoundDeviceId` 为空 = 用户输码时我们还不知道这个码是给哪台电脑的
+        //    （比如认证失败是电脑那边先发 AuthFail 过来的）。这种"未绑定"的码
+        //    允许给**下一条**握手用一次，用的时候才绑上（见 [currentKeyFor]）——
+        //    绑到空串上的话它永远匹配不上，用户会看到"输了码还是一直弹配对框"。
+        val usingPending = pendingPairingCode.isNotEmpty() &&
+                (pendingBoundDeviceId.isEmpty() || pendingBoundDeviceId == deviceIdHex)
 
         // 能不能算出"一个待验证的密钥"
         //
@@ -1753,9 +1807,13 @@ class ScreenLinkService : Service() {
      */
     private fun currentKeyFor(deviceIdHex: String): ByteArray? {
         val code = pendingPairingCode
-        if (code.isNotEmpty() && pendingBoundDeviceId == deviceIdHex) {
+        if (code.isNotEmpty() && (pendingBoundDeviceId.isEmpty() || pendingBoundDeviceId == deviceIdHex)) {
             val deviceId = LinkAuth.fromHex(deviceIdHex) ?: return null
-            LinkAuth.deriveKey(code, deviceId)?.let { return it }
+            val key = LinkAuth.deriveKey(code, deviceId) ?: return null
+            // 用户输码时我们还不知道是给哪台电脑的 → 现在绑上。
+            // 从这一刻起这个码只用于这台电脑（不会拿去试别的电脑）。
+            if (pendingBoundDeviceId.isEmpty()) pendingBoundDeviceId = deviceIdHex
+            return key
         }
         pairedPeers.find(deviceIdHex)?.let { peer ->
             LinkAuth.fromHex(peer.keyHex)?.let { return it }
@@ -1774,19 +1832,16 @@ class ScreenLinkService : Service() {
         st.authFailure = result
         st.authenticated = false
         if (st.peerDeviceId.isNotEmpty()) lastFailedDeviceId = st.peerDeviceId
-        try {
-            s.sendFrame(MsgType.AUTH_FAIL, buildAuthFail(result, message))
-        } catch (e: Exception) {
-            Log.w(TAG, "发 AuthFail 失败: ${e.message}")
-        }
+        // 记下这条链路是不是我们自己拨出去的（决定输完码之后要不要自己重连）
+        rememberDialTarget(st)
         Log.w(TAG, "认证失败${st.tag}: result=$result $message")
         if (session === s) {
             mainHandler.post { listener?.onAuthFailed(result, message) }
         }
-        try {
-            s.socket.close()
-        } catch (ignored: Exception) {
-        }
+        // ⚠️ AuthFail 是"关连接前的最后一条"，必须**同步写出去再关**：
+        //    走发送队列的话，close() 会中断写线程并清空队列，这条帧经常**丢**——
+        //    实测电脑端收不到任何回应，白等 5 秒后报"可能版本不匹配"。
+        s.sendLastFrameAndClose(MsgType.AUTH_FAIL, buildAuthFail(result, message))
     }
 
     /**
@@ -1797,14 +1852,48 @@ class ScreenLinkService : Service() {
      * 握手走到 [verifyPeer] 就用它算出密钥、验过就把密钥存进"已配对"。
      *
      * @param deviceIdHex 这个码是给哪台电脑的；空 = 用最近一次认证失败的那台
+     *   （还是空就留成"未绑定"，下一次握手时绑定）
+     * @return false = 这个码不是 6 位数字（**什么都没做**，界面应当让用户重输）
      */
-    fun submitPairingCode(code: String, deviceIdHex: String = "") {
-        if (!LinkAuth.isValidCode(code)) return
+    fun submitPairingCode(code: String, deviceIdHex: String = ""): Boolean {
+        if (!LinkAuth.isValidCode(code)) return false
         val target = deviceIdHex.ifEmpty { lastFailedDeviceId }
         pendingPairingCode = LinkAuth.normalizeCode(code)
+        // ⚠️ target 可能是空的（认证失败是电脑那边先发 AuthFail 过来的，或者 Hello 里
+        //    压根没带 deviceId）。空串**不能**当"绑定到某台电脑"——那样这个码永远
+        //    匹配不上任何握手，用户会看到"输了码还是一直弹配对框"。
+        //    留空表示"未绑定"：下一次握手时用它一次并顺手绑上（见 [currentKeyFor]）。
         pendingBoundDeviceId = target.lowercase()
         authThrottle.clear()
-        Log.i(TAG, "用户输入了配对码（6 位），目标电脑=$target")
+        Log.i(TAG, "用户输入了配对码（6 位），目标电脑=" +
+                target.ifEmpty { "（未确定，下一次握手时绑定）" })
+        redialAfterPairingCodeIfNeeded()
+        return true
+    }
+
+    /**
+     * 用户刚输完配对码：如果上一条失败的链路是**平板自己拨出去**的，
+     * 这里主动再拨一次。
+     *
+     * 电脑主动连进来的那条**不用管**（电脑自己 1~5 秒重连一次，握手自然会带上新密钥）。
+     * 但平板拨出去的那条，电脑那边只是被动接受 —— 没人重连的话，
+     * 配对码会一直躺在 [pendingPairingCode] 里永远用不上。
+     */
+    private fun redialAfterPairingCodeIfNeeded() {
+        val host = lastFailedDialHost
+        val port = lastFailedDialPort
+        if (host.isEmpty() || port <= 0) return
+        lastFailedDialHost = ""
+        lastFailedDialPort = 0
+        Thread({
+            try {
+                // 等上一条连接的 finally 先跑完，否则 connectToWindows 会判成"已经连着"
+                Thread.sleep(300)
+            } catch (ignored: InterruptedException) {
+            }
+            Log.i(TAG, "输完配对码：重新连接 $host:$port")
+            connectToWindows(host, port)
+        }, "screenlink-pair-redial").apply { isDaemon = true }.start()
     }
 
     /** 界面弹窗要用：最近一次认证失败的是哪台电脑（可能为空）。 */
@@ -2257,6 +2346,12 @@ class ScreenLinkService : Service() {
                         val msg = parsed?.second ?: ""
                         Log.w(TAG, "电脑端报告认证失败${st.tag}: result=$code $msg")
                         st.authFailure = code
+                        // ⚠️ 这条路以前**不记** deviceId / 拨号方向，而界面马上就要弹配对框：
+                        //    配对码必须知道是给哪台电脑的（[pendingBoundDeviceId]），
+                        //    也要知道输完码之后要不要我们自己重连（[lastFailedDialHost]）。
+                        //    不记的话，用户输的码会绑到空串上 → 永远匹配不上 → 一直弹框。
+                        if (st.peerDeviceId.isNotEmpty()) lastFailedDeviceId = st.peerDeviceId
+                        rememberDialTarget(st)
                         if (shown()) {
                             mainHandler.post { listener?.onAuthFailed(code, msg) }
                         }
@@ -3205,6 +3300,9 @@ class ScreenLinkService : Service() {
         @Volatile
         private var closed = false
 
+        /** 写锁：写线程与 [sendLastFrameAndClose] 不能同时往 socket 上写（否则帧会交错）。 */
+        private val writeLock = Any()
+
         private val writerThread = Thread({
             try {
                 try {
@@ -3214,15 +3312,17 @@ class ScreenLinkService : Service() {
                 val out = java.io.BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
                 while (!closed) {
                     var msg = outQ.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                    out.write(msg)
-                    // 合并同一时刻排队的触摸/控制包，一次 flush 发出，降低 syscall 与延迟
-                    var drained = 0
-                    while (drained < 16) {
-                        msg = outQ.poll() ?: break
+                    synchronized(writeLock) {
                         out.write(msg)
-                        drained++
+                        // 合并同一时刻排队的触摸/控制包，一次 flush 发出，降低 syscall 与延迟
+                        var drained = 0
+                        while (drained < 16) {
+                            msg = outQ.poll() ?: break
+                            out.write(msg)
+                            drained++
+                        }
+                        out.flush()
                     }
-                    out.flush()
                 }
             } catch (e: Exception) {
                 Log.i(TAG, "写线程结束: ${e.message}")
@@ -3286,6 +3386,41 @@ class ScreenLinkService : Service() {
             } catch (ignored: Exception) {
             }
             outQ.clear()
+        }
+
+        /**
+         * 发一条**关连接前的最后一条**帧，然后关连接。
+         *
+         * ⚠️ 不能走 [sendFrame]：那是**异步队列**，而 [close] 会中断写线程并清空队列 ——
+         * 这条帧经常还没写出去连接就没了。实测（2026-12-24）：平板发了 AuthFail 就关，
+         * 电脑端**收不到任何回应**，白等 5 秒后报"可能版本不匹配"，
+         * 平板这边却以为已经告诉过它原因了。
+         */
+        fun sendLastFrameAndClose(type: Int, payload: ByteArray) {
+            closed = true
+            outQ.clear()
+            try {
+                writerThread.interrupt()
+            } catch (ignored: Exception) {
+            }
+            try {
+                // 等写线程把手上那一批写完 —— 否则两边同时写会交错成半截帧
+                writerThread.join(300)
+            } catch (ignored: InterruptedException) {
+            }
+            synchronized(writeLock) {
+                try {
+                    val out = java.io.BufferedOutputStream(socket.getOutputStream(), 4096)
+                    out.write(buildFrame(type, payload))
+                    out.flush()
+                } catch (e: Exception) {
+                    Log.w(TAG, "发送最后一条帧（${MsgType.name(type)}）失败: ${e.message}")
+                }
+            }
+            try {
+                socket.close()
+            } catch (ignored: Exception) {
+            }
         }
     }
 
@@ -3396,6 +3531,17 @@ class ScreenLinkService : Service() {
 
     companion object {
         private const val TAG = "ScreenLinkService"
+
+        /**
+         * 手动连接失败时的重试间隔（毫秒）：2s / 4s / 8s / 15s。
+         *
+         * 为什么有限次：电脑可能刚重启、刚切网络，立刻再连多半还是失败；
+         * 但**无限重试**就是另一种"不停连接"，所以只给 5 次尝试。
+         */
+        private val ManualConnectRetryDelays = longArrayOf(2000, 4000, 8000, 15000)
+
+        /** 手动连接最多尝试几次（含第一次）。 */
+        private const val ManualConnectMaxAttempts = 5
 
         /**
          * 协议约定的服务端端口（= 平板主动连 Windows 时的默认目标端口）。

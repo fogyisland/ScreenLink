@@ -193,7 +193,7 @@ Windows 收到后把该链路 `Fps` 降到 5、尺寸降到 480p；点开放大�
 ### 3.4 自动发现（新文件 `net/LanDiscoveryScanner.kt`）
 
 ```
-广播 SCREENLINK-DISCOVER/1 到 255.255.255.255:5001 + 每块网卡的定向广播
+广播 SCREENLINK-DISCOVER/1 到 255.255.255.255:50001 + 每块网卡的定向广播
 收集 2 秒窗口内所有 SCREENLINK-HERE/1 应答，按地址去重
 → List<FoundHost>(address, port, name)
 ```

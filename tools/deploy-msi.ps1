@@ -1,0 +1,137 @@
+﻿# deploy-msi.ps1 —— 把 artifacts 里的 MSI 装到本机（整机安装）
+#
+# 用法（**管理员** PowerShell 里跑，或者双击让它自己提权）：
+#   powershell -ExecutionPolicy Bypass -File tools\deploy-msi.ps1
+#   powershell -ExecutionPolicy Bypass -File tools\deploy-msi.ps1 -Msi "路径\ScreenLink-1.0.0-win-x64-zh-CN.msi"
+#
+# 做的事：
+#   1. 停服务（普通用户也能停 —— 服务启动时已经把启停权限给了当前登录用户）
+#   2. 跑 MSI（同版本 = 维护/修复；文件全部重写）
+#   3. 清掉配置里的 AgentPath（装完应该用安装目录里的那份）
+#   4. 起服务 + 自检
+param(
+    [string]$Msi = '',
+    [switch]$NoElevate
+)
+
+$ErrorActionPreference = 'Continue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$repo = Split-Path -Parent $PSScriptRoot
+if (-not $Msi) {
+    $cand = Get-ChildItem (Join-Path $repo 'artifacts') -Filter '*.msi' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $cand) { Write-Host 'artifacts 里没有 .msi，先跑 installer\build-msi.ps1'; exit 1 }
+    $Msi = $cand.FullName
+}
+Write-Host "安装包: $Msi"
+
+# ---- 需要管理员：MSI 要往 Program Files 里写文件、并注册服务 ----
+$id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = (New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole(
+    [System.Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    if ($NoElevate) { Write-Host '需要管理员权限'; exit 1 }
+    Write-Host '需要管理员权限 —— 弹 UAC，请在弹窗里点「是」'
+    $self = $MyInvocation.MyCommand.Path
+    Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"", '-Msi', "`"$Msi`"", '-NoElevate' `
+        -Verb RunAs -Wait
+    exit $LASTEXITCODE
+}
+
+# ---- 1. 停服务 ----
+Write-Host '[1/4] 停服务...'
+(& sc.exe stop ScreenLink 2>&1) | Select-Object -First 2 | ForEach-Object { Write-Host "  $_" }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while ($sw.Elapsed.TotalSeconds -lt 40) {
+    $st = (Get-Service ScreenLink -ErrorAction SilentlyContinue).Status
+    if ($st -eq 'Stopped' -or -not $st) { break }
+    Start-Sleep -Seconds 2
+}
+
+# ---- 2. 装 ----
+Write-Host '[2/4] 安装（同版本 = 维护/修复，文件全部重写）...'
+$log = Join-Path $env:TEMP 'screenlink-msi-install.log'
+
+function Get-InstalledScreenLink {
+    $codes = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+                        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
+            $pp = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            if ($pp.DisplayName -like 'ScreenLink*' -and $pp.PSChildName -like '{*') {
+                $codes.Add($pp.PSChildName)
+            }
+        }
+    }
+    return $codes
+}
+
+function Invoke-Msi([string[]]$msiArgs) {
+    # ⚠️ 参数别叫 $args —— 那是 PowerShell 的自动变量（脚本实参），会冲突
+    $p = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
+    return $p.ExitCode
+}
+
+$code = Invoke-Msi @('/i', "`"$Msi`"", '/qn', '/l*v', "`"$log`"")
+
+# ⚠️ **1638 = "已安装了此产品的其它版本"**。
+#
+#    原因：WiX v6 每次构建都生成**随机**的 PackageCode（钉不住 ——
+#    `Package/@PackageCode` 属性不存在、`@Id` 只收标识符、预处理变量被忽略），
+#    而 Windows Installer 是按 PackageCode 认包的。
+#    → 重新构建过的同版本包，直接装会被拒。
+#
+#    处理：先卸载旧的产品，再装新的。
+if ($code -eq 1638) {
+    Write-Host '  1638（这个包和已安装的不是同一个包 —— PackageCode 变了）→ 先卸载再装'
+    foreach ($c in (Get-InstalledScreenLink)) {
+        Write-Host "  卸载 $c ..."
+        $uc = Invoke-Msi @('/x', $c, '/qn')
+        Write-Host "    msiexec /x 退出码 = $uc"
+    }
+    $code = Invoke-Msi @('/i', "`"$Msi`"", '/qn', '/l*v', "`"$log`"")
+}
+
+Write-Host "  msiexec 退出码 = $code"
+if ($code -ne 0) {
+    Write-Host '  安装失败，日志尾部：'
+    Get-Content $log -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
+    exit $code
+}
+
+# ---- 3. 清掉临时指过去的 AgentPath（装完应该用安装目录里的那份）----
+Write-Host '[3/4] 清掉配置里的 AgentPath 覆盖...'
+$cfg = Join-Path $env:ProgramData 'ScreenLink\screenlink.json'
+if (Test-Path $cfg) {
+    try {
+        $c = [System.IO.File]::ReadAllText($cfg) | ConvertFrom-Json
+        if ($c.PSObject.Properties.Name -contains 'AgentPath' -and $c.AgentPath) {
+            Write-Host "  原来指向: $($c.AgentPath)"
+            $c.AgentPath = ''
+            [System.IO.File]::WriteAllText($cfg, ($c | ConvertTo-Json -Depth 6),
+                (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host '  已清空（下次启动用安装目录里的 Agent）'
+        } else { Write-Host '  没有 AgentPath 覆盖，不用动' }
+    } catch { Write-Host "  读配置失败: $($_.Exception.Message)" }
+}
+
+# ---- 4. 起服务 + 自检 ----
+Write-Host '[4/4] 启动服务并自检...'
+(& sc.exe start ScreenLink 2>&1) | Select-Object -First 2 | ForEach-Object { Write-Host "  $_" }
+Start-Sleep -Seconds 15
+Write-Host "  服务状态 = $((Get-Service ScreenLink).Status)"
+Write-Host "  adb 就位 = $(Test-Path (Join-Path $env:ProgramFiles 'ScreenLink\tools\platform-tools\adb.exe'))"
+$hf = Join-Path $env:ProgramData 'ScreenLink\agent-health.txt'
+if (Test-Path $hf) {
+    try {
+        $h = [System.IO.File]::ReadAllText($hf) | ConvertFrom-Json
+        Write-Host "  链路: Transport=$($h.Transport) Link=$($h.LinkConnected) Fps=$($h.Fps) 拓扑=$($h.DisplayTopology)"
+    } catch { }
+}
+$ag = @(Get-Process ScreenLink.Agent -ErrorAction SilentlyContinue)
+Write-Host "  Agent 进程数 = $($ag.Count)"
+
+Write-Host ''
+Write-Host '完成。'

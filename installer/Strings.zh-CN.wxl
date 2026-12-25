@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  简体中文的安装界面文案。
+
+  安装向导上的每一句提示都放在这里；英文版见 Strings.en-US.wxl。
+
+  Every string the wizard shows lives here; the authoring refers to them
+  with [!StringId].  Localizable="yes" is required.
+-->
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="zh-CN">
+  <String Id="BtnBack" Value="&lt; 上一步(&amp;B)" Localizable="yes" />
+  <String Id="BtnCancel" Value="取消" Localizable="yes" />
+  <String Id="BtnFinish" Value="完成(&amp;F)" Localizable="yes" />
+  <String Id="BtnInstall" Value="安装(&amp;I)" Localizable="yes" />
+  <String Id="BtnNext" Value="下一步(&amp;N) &gt;" Localizable="yes" />
+  <String Id="BtnNo" Value="继续安装(&amp;N)" Localizable="yes" />
+  <String Id="BtnYes" Value="取消安装(&amp;Y)" Localizable="yes" />
+  <String Id="CancelText" Value="确定要退出 ScreenLink 安装向导吗？未完成的更改会&#x0A;自动回滚。" Localizable="yes" />
+  <String Id="CancelTitle" Value="确认取消安装？" Localizable="yes" />
+  <String Id="DesktopShortcut" Value="创建桌面快捷方式" Localizable="yes" />
+  <String Id="Options_InstallVdd" Value="安装虚拟显示器驱动（把平板当作 Windows 的扩展副屏，推荐）" Localizable="yes" />
+  <String Id="Options_InstallHid" Value="安装虚拟 HID 驱动（可在 Windows 登录界面输入；不装则用模拟按键）" Localizable="yes" />
+  <String Id="DialogTitle" Value="ScreenLink 安装向导" Localizable="yes" />
+  <String Id="DlgFont" Value="Microsoft YaHei UI" Localizable="yes" />
+  <String Id="DowngradeError" Value="此计算机上已安装更新版本的 ScreenLink。请先卸载新版本再安装当前版本。" Localizable="yes" />
+  <String Id="ExitCardNote" Value="提示：首次使用建议先在「设置 → 连接方式」里确认配对与端口，&#x0A;再在平板端输入配对码即可开始投屏。" Localizable="yes" />
+  <String Id="ExitCardTitle" Value="已安装位置" Localizable="yes" />
+  <String Id="ExitDescription" Value="ScreenLink 已成功安装并准备就绪，您可以直接从开始菜单&#x0A;或桌面快捷方式启动。" Localizable="yes" />
+  <String Id="ExitDescriptionUninstall" Value="ScreenLink 已从此计算机移除。配置、日志与配对记录仍保留在原处，&#x0A;重新安装后可直接继续使用。" Localizable="yes" />
+  <String Id="ExitLaunchApp" Value="完成后立即启动 ScreenLink" Localizable="yes" />
+  <String Id="ExitTitle" Value="安装完成" Localizable="yes" />
+  <String Id="ExitTitleRepair" Value="修复完成" Localizable="yes" />
+  <String Id="ExitTitleUninstall" Value="卸载完成" Localizable="yes" />
+  <String Id="ExtraHeading" Value="附加任务" Localizable="yes" />
+  <String Id="FatalDescription" Value="ScreenLink 安装过程中遇到错误而提前结束，系统未被修改&#x0A;。请重新运行安装包重试。" Localizable="yes" />
+  <String Id="FatalTitle" Value="安装意外终止" Localizable="yes" />
+  <String Id="LicenseAccept" Value="我已阅读并接受上述许可协议的全部条款" Localizable="yes" />
+  <String Id="LicenseHint" Value="勾选上方复选框后「下一步」按钮将自动启用；如需退出请点击「取消」。" Localizable="yes" />
+  <String Id="LicenseSubtitle" Value="步骤 1 / 3  ·  安装 ScreenLink 前请先阅读并确认以下条款" Localizable="yes" />
+  <String Id="LicenseTitle" Value="许可协议" Localizable="yes" />
+  <String Id="MaintenanceBody" Value="请选择对现有安装执行的维护操作：" Localizable="yes" />
+  <String Id="MaintenanceNote" Value="修复会重新校验程序文件并重建快捷方式，不会改动您的配置、&#x0A;配对记录与日志；卸载默认也保留这些数据，重新安装后仍在原处。" Localizable="yes" />
+  <String Id="MaintenanceSubtitle" Value="检测到当前计算机已安装版本 [ProductVersion]" Localizable="yes" />
+  <String Id="MaintenanceTitle" Value="维护 ScreenLink" Localizable="yes" />
+  <String Id="OptionsSubtitle" Value="步骤 2 / 3  ·  选择安装范围（当前用户或整台计算机）与快捷方式" Localizable="yes" />
+  <String Id="OptionsTitle" Value="安装选项" Localizable="yes" />
+  <String Id="ProductDescription" Value="ScreenLink —— 把 Windows 桌面投到安卓平板，平板当第二块屏并可触控回传。" Localizable="yes" />
+  <String Id="ProgressActCopyFiles" Value="正在复制程序文件..." Localizable="yes" />
+  <String Id="ProgressActCost" Value="正在计算所需磁盘空间..." Localizable="yes" />
+  <String Id="ProgressActInit" Value="正在准备安装环境..." Localizable="yes" />
+  <String Id="ProgressActPublish" Value="正在完成收尾工作..." Localizable="yes" />
+  <String Id="ProgressActRegister" Value="正在注册应用程序..." Localizable="yes" />
+  <String Id="ProgressActRegistry" Value="正在写入配置与安装标记..." Localizable="yes" />
+  <String Id="ProgressActRemoveFiles" Value="正在移除程序文件..." Localizable="yes" />
+  <String Id="ProgressActRemoveRegistry" Value="正在移除配置与安装标记..." Localizable="yes" />
+  <String Id="ProgressActRemoveShortcuts" Value="正在移除快捷方式..." Localizable="yes" />
+  <String Id="ProgressActShortcuts" Value="正在创建快捷方式..." Localizable="yes" />
+  <String Id="ProgressActUpgrade" Value="正在替换旧版本程序..." Localizable="yes" />
+  <String Id="ProgressActValidate" Value="正在校验安装配置..." Localizable="yes" />
+  <String Id="ProgressBody" Value="正在复制程序文件并配置快捷方式，整个过程大约需要 1–2 分钟。" Localizable="yes" />
+  <String Id="ProgressNote" Value="操作进行期间请勿关闭此窗口；如需中止请点击右下角「取消」。" Localizable="yes" />
+  <String Id="ProgressStatusLabel" Value="当前状态：" Localizable="yes" />
+  <String Id="ProgressSubtitle" Value="Windows Installer 正在执行安装任务，请稍候" Localizable="yes" />
+  <String Id="ProgressTitle" Value="正在处理 ScreenLink" Localizable="yes" />
+  <String Id="ReadyBody" Value="请核对下方安装摘要。如需调整范围或快捷方式请点「上一步」，确认无误请点「安装」。" Localizable="yes" />
+  <String Id="ReadyCardTitle" Value="安装配置摘要" Localizable="yes" />
+  <String Id="ReadyDataLabel" Value="数据目录：" Localizable="yes" />
+  <String Id="ReadyDataMachine" Value="%ProgramData%\ScreenLink（所有用户共用，配置文件与配对记录在此）" Localizable="yes" />
+  <String Id="ReadyDataUser" Value="程序目录内（支持整目录便携备份）" Localizable="yes" />
+  <String Id="ReadyNote" Value="安装通常耗时 1–2 分钟。原有配置与配对记录不会被覆盖。" Localizable="yes" />
+  <String Id="ReadyPathLabel" Value="安装目录：" Localizable="yes" />
+  <String Id="ReadyScopeLabel" Value="安装范围：" Localizable="yes" />
+  <String Id="ReadyScopeMachine" Value="为整台计算机安装（注册 Windows 服务，所有用户可用）" Localizable="yes" />
+  <String Id="ReadyScopeUser" Value="仅当前用户（无需管理员权限）" Localizable="yes" />
+  <String Id="ReadyShortcutLabel" Value="快捷方式：" Localizable="yes" />
+  <String Id="ReadyShortcutStartOnly" Value="仅开始菜单快捷方式" Localizable="yes" />
+  <String Id="ReadyShortcutWithDesktop" Value="开始菜单 + 桌面快捷方式" Localizable="yes" />
+  <String Id="ReadySubtitle" Value="步骤 3 / 3  ·  核对以下配置无误后即可开始安装" Localizable="yes" />
+  <String Id="ReadyTitle" Value="确认安装配置" Localizable="yes" />
+  <String Id="ReadyUacNote" Value="提示：选择「为整台计算机安装」后系统将弹出管理员权限确认（UAC），请点击「是」继续。" Localizable="yes" />
+  <String Id="RepairOption" Value="修复现有安装 —— 重新校验程序文件并重建快捷方式（保留配置与配对记录）" Localizable="yes" />
+  <String Id="ScopeDescEveryone" Value="注册为系统服务，登录后自动运行；配置与配对记录所有用户共用。" Localizable="yes" />
+  <String Id="ScopeDescJustMe" Value="便携布局：配置与日志都在程序目录内，不注册系统服务。" Localizable="yes" />
+  <String Id="ScopeEveryone" Value="为整台计算机安装（装入 Program Files，注册服务，需要管理员权限）" Localizable="yes" />
+  <String Id="ScopeHeading" Value="选择安装范围" Localizable="yes" />
+  <String Id="ScopeJustMe" Value="仅为当前用户安装（推荐，无需管理员权限）" Localizable="yes" />
+  <String Id="ScopeNote" Value="两种范围装的是同一套程序；选「整台计算机」会弹 UAC 提权并注册系统服务。" Localizable="yes" />
+  <String Id="ScopePathEveryone" Value="目标目录：" Localizable="yes" />
+  <String Id="ScopePathJustMe" Value="目标目录：" Localizable="yes" />
+  <String Id="ServiceDescription" Value="把 Windows 桌面投到安卓平板（平板作为第二块屏，可触控回传）。" Localizable="yes" />
+  <String Id="ServiceDisplayName" Value="ScreenLink 副屏投屏服务" Localizable="yes" />
+  <String Id="UninstallOption" Value="卸载 ScreenLink —— 从此计算机移除程序、服务与快捷方式" Localizable="yes" />
+  <String Id="UserExitDescription" Value="ScreenLink 安装向导已中断，系统未被修改。如需稍后安装&#x0A;，重新运行本安装包即可。" Localizable="yes" />
+  <String Id="UserExitTitle" Value="安装已取消" Localizable="yes" />
+  <String Id="WelcomeBody" Value="把 Windows 桌面投到安卓平板：平板当第二块屏，&#x0A;触摸与键盘直接回传，文件双向互传。" Localizable="yes" />
+  <String Id="WelcomeCardTitle" Value="核心能力一览" Localizable="yes" />
+  <String Id="WelcomeFeatures" Value="·  USB / WiFi 两种连接方式，局域网内自动发现&#x0A;·  H.264 硬件加速推流，平板端可 1:1 原生像素显示&#x0A;·  触摸与键盘回传，可选装虚拟 HID 驱动绕过 UIPI 限制&#x0A;·  平板当扩展副屏，电脑桌面一块屏变两块" Localizable="yes" />
+  <String Id="WelcomeNote" Value="整个安装约需 1 分钟。配对码、配置与日志均严格留在本机。" Localizable="yes" />
+  <String Id="WelcomeSubtitle" Value="安装向导  ·  版本 [ProductVersion]" Localizable="yes" />
+  <String Id="WelcomeTitle" Value="ScreenLink" Localizable="yes" />
+
+</WixLocalization>

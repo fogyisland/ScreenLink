@@ -25,7 +25,24 @@ namespace ScreenLink.Windows;
 ///    另外**绝不能拿菜单项的 Text 做逻辑判断**（翻译后字符串比较会全废）——
 ///    服务三项现在直接持有字段引用。
 /// </summary>
-public sealed class TrayIcon : IDisposable
+/// <summary>
+/// 「连接到」子菜单里的一台目标平板。
+/// </summary>
+/// <param name="Kind">分组："paired"（已配对 / 连过）/ "usb"（当前插着）/ "lan"（局域网扫描到）。</param>
+/// <param name="Label">菜单主文字（平板名字）。</param>
+/// <param name="Detail">菜单提示文字（地址 / 序列号），可空。</param>
+/// <param name="Transport">连它要走哪条路："usb" / "wifi"。</param>
+/// <param name="Address">WiFi = IP；USB = adb 序列号。</param>
+/// <param name="Port">WiFi 端口；USB = 0。</param>
+public sealed record ConnectTarget(
+    string Kind,
+    string Label,
+    string Detail,
+    string Transport,
+    string Address,
+    int Port);
+
+public sealed partial class TrayIcon : IDisposable
 {
     /// <summary>
     /// <see cref="NotifyIcon.Text"/> 的硬上限（Win32 NOTIFYICONDATA.szTip 是 64 字节含结尾 0）。
@@ -33,9 +50,14 @@ public sealed class TrayIcon : IDisposable
     /// </summary>
     private const int MaxTipLength = 63;
 
+    /// <summary>托盘气泡文字的硬上限（超了会被系统截掉 / 气泡显示不全）。</summary>
+    private const int MaxBalloonLength = 240;
+
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _showItem;
+    private readonly ToolStripMenuItem _extendItem;
+    private readonly ToolStripMenuItem _connectItem;
     private readonly ToolStripMenuItem _fileTransferItem;
     private readonly ToolStripMenuItem _logItem;
     private readonly ToolStripMenuItem _autoStartItem;
@@ -43,6 +65,12 @@ public sealed class TrayIcon : IDisposable
     private readonly ToolStripMenuItem _startItem;
     private readonly ToolStripMenuItem _stopItem;
     private readonly ToolStripMenuItem _exitItem;
+
+    /// <summary>WPF 的 Dispatcher（把扫描结果送回 UI 线程重建子菜单）。</summary>
+    private readonly System.Windows.Threading.Dispatcher? _dispatcher;
+
+    /// <summary>正在进行的「连接到」扫描（菜单又展开一次时取消上一次）。</summary>
+    private CancellationTokenSource? _connectScanCts;
 
     /// <summary>当前状态原文（语言切换时要重新拼悬停提示，所以得留着）。</summary>
     private string _status;
@@ -58,6 +86,21 @@ public sealed class TrayIcon : IDisposable
     /// <summary>点击菜单「文件传递」时触发。</summary>
     public event Action? FileTransferRequested;
 
+    /// <summary>点击菜单「转换为辅助屏幕（USB-C）」时触发。</summary>
+    public event Action? ExtendDisplayRequested;
+
+    /// <summary>点击「连接到」子菜单里的某台平板时触发。</summary>
+    public event Action<ConnectTarget>? ConnectRequested;
+
+    /// <summary>
+    /// 枚举「连接到」子菜单里该列哪些平板 —— 由主窗口提供
+    /// （已配对 / 连过的 + 当前插着的 USB 设备 + 局域网扫描到的）。
+    ///
+    /// ⚠️ 只在**菜单展开时**才调，所以可以慢一点（adb 枚举 + UDP 发现要几百毫秒到几秒）；
+    /// 展开时会先显示「正在扫描…」占位，扫完再填。
+    /// </summary>
+    public Func<Task<IReadOnlyList<ConnectTarget>>>? ConnectTargetsProvider { get; set; }
+
     /// <summary>点击菜单「启动服务 / 停止服务」时触发（参数 true = 启动）。</summary>
     public event Action<bool>? ToggleServiceRequested;
 
@@ -70,11 +113,18 @@ public sealed class TrayIcon : IDisposable
     public TrayIcon()
     {
         _status = Loc.Get("Tray_Status_Starting");
+        _dispatcher = System.Windows.Application.Current?.Dispatcher;
 
         _statusItem = new ToolStripMenuItem(_status) { Enabled = false };
 
         _showItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_ShowMain"));
         _showItem.Click += (_, _) => ShowRequested?.Invoke();
+
+        _extendItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Extend"));
+        _extendItem.Click += (_, _) => ExtendDisplayRequested?.Invoke();
+
+        _connectItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_Connect"));
+        _connectItem.DropDownOpening += OnConnectMenuOpening;
 
         _fileTransferItem = new ToolStripMenuItem(Loc.Get("Tray_Menu_FileTransfer"));
         _fileTransferItem.Click += (_, _) => FileTransferRequested?.Invoke();
@@ -110,6 +160,8 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_showItem);
+        menu.Items.Add(_extendItem);
+        menu.Items.Add(_connectItem);
         menu.Items.Add(_fileTransferItem);
         menu.Items.Add(_logItem);
         menu.Items.Add(_autoStartItem);
@@ -169,6 +221,8 @@ public sealed class TrayIcon : IDisposable
         try
         {
             _showItem.Text = Loc.Get("Tray_Menu_ShowMain");
+            _extendItem.Text = Loc.Get("Tray_Menu_Extend");
+            _connectItem.Text = Loc.Get("Tray_Menu_Connect");
             _fileTransferItem.Text = Loc.Get("Tray_Menu_FileTransfer");
             _logItem.Text = Loc.Get("Tray_Menu_OpenLogs");
             _autoStartItem.Text = Loc.Get("Tray_Menu_AutoStart");
@@ -208,6 +262,7 @@ public sealed class TrayIcon : IDisposable
         if (_disposed) return;
         _disposed = true;
         Loc.LanguageChanged -= OnLanguageChanged;
+        try { _connectScanCts?.Cancel(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();
     }

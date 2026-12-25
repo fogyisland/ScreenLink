@@ -55,22 +55,43 @@ public static class CaptureTargetFactory
 
         DisplayInfo? picked = null;
 
+        // ① 先按**配置里的名字**认 —— 这才是"用户选的那块屏"。
+        //
+        // ⚠️ 顺序很重要（2026-12-24 修）：以前 DeviceId 排在最前面，
+        //    而 DeviceId 是**副屏（虚拟显示器）**的稳定标识 ——
+        //    用户在平板上换成主屏后，配置里的 DisplayId 仍指着副屏，
+        //    于是"按配置重新解析"每次都解析回副屏 → 用户选的屏被吃掉。
+        //    现在名字 / 序号优先，DeviceId 退成兜底
+        //    （虚拟屏设备节点重启后名字和序号都会变，只有 DeviceId 稳）。
         if (!string.IsNullOrWhiteSpace(options.DisplayName))
         {
-            picked = displays.FirstOrDefault(d =>
+            var byName = displays.Where(d =>
                 d.DeviceName.Contains(options.DisplayName, StringComparison.OrdinalIgnoreCase) ||
                 d.DeviceString.Contains(options.DisplayName, StringComparison.OrdinalIgnoreCase) ||
-                d.DeviceId.Contains(options.DisplayName, StringComparison.OrdinalIgnoreCase));
+                d.DeviceId.Contains(options.DisplayName, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            // 优先"已接桌面 + 尺寸有效"的那块（同名可能留着历史节点）
+            picked = byName.FirstOrDefault(d => d.IsAttached && d.Width > 0 && d.Height > 0)
+                 ?? byName.FirstOrDefault();
 
             if (picked is null)
-                log?.Invoke($"没找到名字包含「{options.DisplayName}」的显示器，回退到第一块已连接的");
+                log?.Invoke($"没找到名字包含「{options.DisplayName}」的显示器，改按序号找");
         }
 
         if (picked is null && options.DisplayIndex >= 0)
         {
             picked = displays.FirstOrDefault(d => d.Index == options.DisplayIndex);
             if (picked is null)
-                log?.Invoke($"没有序号为 {options.DisplayIndex} 的显示器，回退到第一块已连接的");
+                log?.Invoke($"没有序号为 {options.DisplayIndex} 的显示器，改按副屏标识找");
+        }
+
+        // ② 兜底：副屏（虚拟显示器）的稳定标识。
+        //    名字和序号都失效时才用（虚拟屏设备节点重启后 \\.\DISPLAY10 → \\.\DISPLAY11）。
+        if (picked is null && !string.IsNullOrWhiteSpace(options.DisplayId))
+        {
+            picked = DisplayTopologyManager.PickVirtualDisplay(displays, options.DisplayId);
+            if (picked is null)
+                log?.Invoke($"没找到 ID 包含「{options.DisplayId}」的显示器，回退到第一块已连接的");
         }
 
         picked ??= displays.FirstOrDefault(d => d.IsAttached && d.Width > 0 && d.Height > 0)

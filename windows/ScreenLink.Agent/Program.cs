@@ -18,7 +18,7 @@ namespace ScreenLink.Agent;
 /// 代理职责：采集 → H.264 编码 → 经 ADB 隧道推给安卓平板，
 /// 并把平板回传的触摸注入到 Windows。
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private static LogFileWriter? _logWriter;
 
@@ -175,9 +175,18 @@ internal static class Program
             }
             else
             {
-                Log("找不到 adb.exe，无法建立 USB 隧道。请把 platform-tools 放到程序目录 tools\\platform-tools 下，" +
-                    "或在设置里把链路模式改成「WiFi」。");
-                return 2;
+                // ⚠️⚠️ **没有 adb ≠ 不能工作**。
+                //
+                // 以前这里直接 return 2 → 代理退出 → 服务 5 秒后重启 → 再退出 →
+                // 无限重启循环，用户看到的现象是"装完就坏，服务一直闪退"。
+                //
+                // 「auto」的语义本来就是"USB 优先，没有 USB 就走 WiFi" ——
+                // 平板主动连电脑（电脑监听 50000 端口）根本不需要 adb。
+                // → 现在明确落到 WiFi，并把原因记下来。
+                Log("找不到 adb.exe，无法建立 USB 隧道 —— 改用 WiFi。" +
+                    "（把 platform-tools 放到程序目录 tools\\platform-tools 下即可启用 USB 模式；" +
+                    "或在设置里把链路模式显式改成「WiFi」以免每次都提示）");
+                options.LinkMode = "wifi";
             }
         }
         else
@@ -209,13 +218,18 @@ internal static class Program
             CaptureThreads = options.CaptureThreads,
             LinkMode = options.LinkMode,
             WifiHost = options.WifiHost,
-            WifiPort = options.WifiPort,
+            // ⚠️ 协议端口**一个值管三个方向**：平板 listen、电脑 listen、电脑拨号。
+            //    少传一个方向就会出现"连得上但没画面"（隧道还指着老端口）。
+            WifiPort = options.Port,
+            IncomingPort = options.Port,
+            DevicePort = options.Port,
             DiscoveryPort = options.DiscoveryPort,
             DiscoveryTimeoutMs = options.DiscoveryTimeoutMs,
             BroadcastMode = options.BroadcastMode,
             BroadcastMaxPeers = options.BroadcastMaxPeers,
             AndroidPackage = options.AndroidPackage,
             AndroidActivity = options.AndroidActivity,
+            Serial = options.AndroidSerial,
 
             // 配对认证（协议 v2）：runner 需要 deviceId + 配对码才能算握手 MAC。
             // 这两个值由 OptionsStore.Load() 保证非空（缺了就生成并写回磁盘）。
@@ -224,6 +238,52 @@ internal static class Program
         };
 
         runner.Log += Log;
+
+        // 平板上换了投屏源 → **落盘**。
+        //
+        // ⚠️ 不落盘的后果（2026-12-24 实测）：看门狗每 3 秒查一次
+        //    "采集目标是不是过期了"，过期就**按配置重新解析** ——
+        //    而配置里还写着旧的那块屏 → 用户刚选的主屏被弹回副屏。
+        //    配置是唯一数据源（服务 / 代理 / 设置窗口读的都是同一个文件），
+        //    所以平板上的选择必须也写进去。
+        runner.SelectDisplayRequested += index =>
+        {
+            try
+            {
+                var cfg = OptionsStore.Load();
+                if (index < 0)
+                {
+                    // 整个虚拟桌面
+                    cfg.Source = "screen";
+                    cfg.DisplayIndex = -1;
+                    cfg.DisplayName = "";
+                }
+                else
+                {
+                    var d = ScreenCapture.ListDisplays().FirstOrDefault(x => x.Index == index);
+                    if (d is null)
+                    {
+                        Log($"平板要切换的显示器（序号 {index}）不存在，忽略");
+                        return;
+                    }
+                    cfg.Source = "display";
+                    cfg.DisplayIndex = d.Index;
+                    cfg.DisplayName = d.DeviceName;
+                }
+                OptionsStore.TrySave(cfg);
+
+                Log($"平板切换了投屏源，已保存：{cfg.Source}（{cfg.DisplayName}）");
+
+                // 同步"上一次的值" —— 否则下一轮 ApplyConfigChanges 会把采集目标重建一遍
+                options.Source = cfg.Source;
+                options.DisplayIndex = cfg.DisplayIndex;
+                options.DisplayName = cfg.DisplayName;
+            }
+            catch (Exception ex)
+            {
+                Log($"保存平板选择的投屏源失败: {ex.Message}");
+            }
+        };
 
         // ⚠️ 显示器列表必须由**代理自己**枚举 —— 采集就发生在代理的会话里。
         //    Windows 设置窗口在别的会话（常见是 RDP），它自己枚举到的是
@@ -427,7 +487,12 @@ internal static class Program
                     // ⚠️ 还必须回一条**空路径**的 FileAck。
                     //    协议里 savedPath 为空 = 没保存成功。不回的话平板那边要等到
                     //    120 秒超时才复位传输状态（期间它发不了任何文件）。
-                    try { await runner.SendFileAckAsync("", "", sourceId); } catch { }
+                    try { await runner.SendFileAckAsync("", "", sourceId); }
+                    catch (Exception ackEx)
+                    {
+                        // 不回 Ack 的话平板要等 120 秒超时才能再发文件 —— 这一步失败必须留痕
+                        Log($"回「未保存」FileAck 也失败了（平板会等到 120 秒超时）: {ackEx.Message}");
+                    }
                 }
             });
         };
@@ -468,11 +533,48 @@ internal static class Program
                     // 界面控制信号（每 1 秒响应一次，不必干等 10 秒统计周期）：
                     //   rescan-displays.flag  → 重新扫描显示器并立刻刷健康文件
                     //   extend-display.flag   → 一键切换到扩展副屏模式并自动选中副屏
-                    if (TryRescanDisplays(runner))
+                    //   internal-display.flag → 反过来：收回扩展，只用主屏
+                    if (await TryRescanDisplays(runner))
                         WriteAgentHealth(runner);
 
                     if (await TryExtendDisplayAsync(runner, options))
                         WriteAgentHealth(runner);
+
+                    if (TrySwitchToInternalDisplay())
+                    {
+                        // 收回扩展后采集目标要跟着回到主屏，
+                        // 否则目标还指着那块已经不存在的虚拟屏 → 画面会一直黑。
+                        ApplyConfigChanges(runner, options);
+                        WriteAgentHealth(runner);
+                    }
+
+                    if (await TryWatchDisplaysAsync(runner, options))
+                        WriteAgentHealth(runner);
+
+                    // 托盘「连接到」：界面已经把选择写进配置，这里立刻套用并重连
+                    // （不等 10 秒那一轮），顺便把结果刷进健康文件。
+                    // 副屏分辨率（可能要重启虚拟屏设备节点 → 那几秒会短暂采不到画面）
+                    if (await TryApplySecondaryResolutionAsync(runner, options))
+                    {
+                        ApplyConfigChanges(runner, options);
+                    }
+
+                    // 保持副屏分辨率与配置一致（auto = 跟随平板；固定值 = 配置里的那个）
+                    if (await TrySyncSecondaryResolutionAsync(runner, options))
+                    {
+                        ApplyConfigChanges(runner, options);
+                        WriteAgentHealth(runner);
+                    }
+
+                    if (await TryConnectNowAsync(options, adb))
+                    {
+                        ApplyConfigChanges(runner, options);
+                        runner.RestartLink();
+                        WriteAgentHealth(runner);
+                    }
+
+                    // 链路真的连上了（USB 免认证 / 网络已过配对）才记进"已配对 / 连过的平板"
+                    TryRecordPairedTablet(runner);
 
                     // 浏览平板文件（列目录 / 下载）：也要在这里轮询，
                     // 因为只有代理持有链路。
@@ -574,7 +676,7 @@ internal static class Program
 
                 // ⓪ Windows 界面点「扫描」后会写这个 flag —— 先处理它，
                 //    这样同一轮健康上报就能把新列表带出去（不用再等 10 秒）。
-                try { TryRescanDisplays(runner); }
+                try { await TryRescanDisplays(runner); }
                 catch (Exception ex) { Log($"扫描显示器失败: {ex.Message}"); }
 
                 // ① 性能统计：纯读 + 打日志，失败不影响任何东西。
@@ -677,6 +779,13 @@ internal static class Program
                 runner.MaxHeight = now.MaxHeight;
                 Log($"配置变化：分辨率上限 → {now.MaxWidth}×{now.MaxHeight}");
             }
+
+            // 选了副屏分辨率 → **锁住自适应缩放**。
+            //
+            // ⚠️ 必须由**配置**驱动（而不是"执行切换时"才锁）：分辨率本来就对得上时
+            //    不会触发切换，自适应缩放就会为了凑帧率把分辨率降回去
+            //    （实测 2880×1800 被压到 2304×1440 = 80%，清晰度白提）。
+            runner.AdaptiveScaleEnabled = string.IsNullOrWhiteSpace(now.SecondaryResolution);
             if (Math.Abs(now.Sharpen - last.Sharpen) > 0.001)
             {
                 runner.Sharpen = now.Sharpen;
@@ -759,17 +868,20 @@ internal static class Program
             bool linkChanged =
                 !string.Equals(now.LinkMode, last.LinkMode, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(now.WifiHost, last.WifiHost, StringComparison.OrdinalIgnoreCase) ||
-                now.WifiPort != last.WifiPort;
+                now.Port != last.Port;
 
             if (linkChanged)
             {
                 runner.LinkMode = now.LinkMode;
                 runner.WifiHost = now.WifiHost;
-                runner.WifiPort = now.WifiPort;
+                runner.WifiPort = now.Port;
+                runner.IncomingPort = now.Port;
+                runner.DevicePort = now.Port;
                 runner.DiscoveryPort = now.DiscoveryPort;
                 runner.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
                 Log($"配置变化：连接方式 → {now.LinkMode}" +
-                    (string.IsNullOrWhiteSpace(now.WifiHost) ? "（自动发现）" : $"（{now.WifiHost}）"));
+                    (string.IsNullOrWhiteSpace(now.WifiHost) ? "（自动发现）" : $"（{now.WifiHost}）") +
+                    $"（端口 {now.Port}）");
                 runner.RestartLink();
             }
 
@@ -803,6 +915,19 @@ internal static class Program
             }
 
             // 把"当前生效值"记下来，下一轮好比较
+            // USB 设备序列号（托盘「连接到」里点了某台 USB 平板会写它）
+            if (!string.Equals(now.AndroidSerial, last.AndroidSerial, StringComparison.OrdinalIgnoreCase))
+            {
+                runner.Serial = now.AndroidSerial;
+                Log($"配置变化：USB 设备 → " +
+                    (string.IsNullOrWhiteSpace(now.AndroidSerial) ? "（自动选第一台）" : now.AndroidSerial));
+                last.AndroidSerial = now.AndroidSerial;
+
+                // 监督循环每轮都读 runner.Serial，但**正在连着的时候**它卡在推流上，
+                // 必须主动掐一下才会换设备重连。
+                runner.RestartLink();
+            }
+
             last.Fps = now.Fps;
             last.Bitrate = now.Bitrate;
             last.MaxWidth = now.MaxWidth;
@@ -830,7 +955,7 @@ internal static class Program
             last.CaptureThreads = now.CaptureThreads;
             last.LinkMode = now.LinkMode;
             last.WifiHost = now.WifiHost;
-            last.WifiPort = now.WifiPort;
+            last.Port = now.Port;
             last.DiscoveryPort = now.DiscoveryPort;
             last.DiscoveryTimeoutMs = now.DiscoveryTimeoutMs;
             last.DisplayMode = now.DisplayMode;
@@ -1276,7 +1401,7 @@ internal static class Program
     /// 代理做完会：①把新列表推给平板（协议 DisplayList）；
     /// ②通过 DisplaysChanged 事件更新缓存，下一轮健康上报就把新列表带给界面。
     /// </summary>
-    private static bool TryRescanDisplays(LinkSessionRunner runner)
+    private static async Task<bool> TryRescanDisplays(LinkSessionRunner runner)
     {
         string flag = Path.Combine(OptionsStore.ConfigDirectory, "rescan-displays.flag");
         try
@@ -1284,7 +1409,9 @@ internal static class Program
             if (!File.Exists(flag)) return false;
             File.Delete(flag);        // 一次性请求，先删再干（干失败了也不重复触发）
             Log("收到界面请求：重新扫描显示器");
-            runner.RefreshDisplaysAsync().GetAwaiter().GetResult();
+            // ⚠️ 以前是 .GetAwaiter().GetResult()：现在跑在无线程上下文的轮询线程上不死锁，
+            //    但只要哪天有人从 UI 线程调到这儿就会卡死；改成 await 不花任何代价。
+            await runner.RefreshDisplaysAsync();
             return true;
         }
         catch (Exception ex)
@@ -1308,6 +1435,10 @@ internal static class Program
             File.Delete(flag);
             Log("收到界面请求：一键启用扩展副屏模式");
 
+            // 先按配置把副屏分辨率调好（改分辨率可能要重启虚拟屏设备节点）——
+            // 顺序很重要：先定分辨率 → 再切扩展模式 → 最后把采集源指向副屏。
+            await ApplySecondaryResolutionAsync(runner, lastOptions);
+
             var (ok, secondary, detail) = await runner.EnableExtendedSecondaryDisplayAsync();
             if (ok && secondary is not null)
             {
@@ -1315,12 +1446,14 @@ internal static class Program
                 cfg.Source = "display";
                 cfg.DisplayIndex = secondary.Index;
                 cfg.DisplayName = secondary.DeviceName;
+                cfg.DisplayId = secondary.DeviceId;
                 OptionsStore.TrySave(cfg);
 
                 // 同步更新 lastOptions，避免下一轮 ApplyConfigChanges 重复重建目标
                 lastOptions.Source = cfg.Source;
                 lastOptions.DisplayIndex = cfg.DisplayIndex;
                 lastOptions.DisplayName = cfg.DisplayName;
+                lastOptions.DisplayId = cfg.DisplayId;
                 Log($"扩展副屏配置已保存：{secondary.DeviceName} ({secondary.Width}×{secondary.Height})");
             }
             else

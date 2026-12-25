@@ -30,7 +30,7 @@ public static class HostPort
         string s = (input ?? "").Trim();
         if (s.Length == 0) return null;
 
-        int fallback = defaultPort > 0 ? defaultPort : 5000;
+        int fallback = defaultPort > 0 ? defaultPort : 50000;
 
         // IPv6 带方括号：[::1]:6000  或  [::1]
         if (s.StartsWith('['))

@@ -1,7 +1,7 @@
 # ScreenLink Android 端（副屏投屏接收端）
 
 Windows 端采集屏幕/窗口 → H.264 编码 → 通过 USB (ADB) 隧道以 **TCP 客户端** 连接平板；
-平板端是 **TCP 服务端**，在 `127.0.0.1:5000` 监听，收到码流后用 `MediaCodec` 硬解码并全屏显示，
+平板端是 **TCP 服务端**，在 `127.0.0.1:50000` 监听，收到码流后用 `MediaCodec` 硬解码并全屏显示，
 同时把触摸事件回传给 Windows 端做鼠标注入。
 
 * 协议契约：[`../docs/PROTOCOL.md`](../docs/PROTOCOL.md)（唯一权威，本文所有细节都按它实现）
@@ -88,12 +88,12 @@ adb install -r -t D:\Screen\android\app\build\outputs\apk\debug\app-debug.apk
 ### 3.1 建立 USB 隧道（Windows 端执行）
 
 ```bat
-adb forward tcp:5000 tcp:5000
+adb forward tcp:5000 tcp:50000
 ```
 
 * 左边 `5000` 是 Windows 本机端口（可换成任意空闲端口，例如 `tcp:55000`）；
 * 右边 `5000` 是平板上 Android 端监听的端口（协议规定，不可改）；
-* 之后 Windows 端用 TCP 客户端连接 `127.0.0.1:5000`（或 `127.0.0.1:55000`）即可，
+* 之后 Windows 端用 TCP 客户端连接 `127.0.0.1:50000`（或 `127.0.0.1:55000`）即可，
   流量会被 ADB 转发到平板的 `5000` 端口。
 
 Windows 端连上后，平板端**自动**开始接收视频，不需要平板侧再点任何按钮。
@@ -118,7 +118,7 @@ Windows                                       Android
 Windows 端还没写好时，可以用仓库里的模拟客户端验证平板端协议链路：
 
 ```bat
-adb forward tcp:5000 tcp:5000
+adb forward tcp:5000 tcp:50000
 python D:\Screen\android\tools\mock_client.py --host 127.0.0.1 --port 5000
 ```
 
@@ -270,7 +270,7 @@ android/
 
 | 现象 | 排查 |
 |------|------|
-| 平板一直显示"等待连接" | Windows 端是否执行了 `adb forward tcp:5000 tcp:5000`；端口是否被占用；`adb shell netstat -ltnp \| grep 5000` |
+| 平板一直显示"等待连接" | Windows 端是否执行了 `adb forward tcp:5000 tcp:50000`；端口是否被占用；`adb shell netstat -ltnp \| grep 5000` |
 | 连上了但黑屏 | 看 `adb logcat -s ScreenLinkService H264Decoder`：多半是码流不是 Annex-B（MF 默认输出 AVCC），或 SPS/PPS 没带上 |
 | 画面被拉伸变形 | 说明 Windows 端送来的 `StreamConfig` 宽高与实际码流不一致，检查 Windows 端编码尺寸 |
 | 触摸位置偏移 | 检查 Windows 端是否用 `regionW/regionH` 做比例映射；Android 端归一化基于视频内容矩形 |

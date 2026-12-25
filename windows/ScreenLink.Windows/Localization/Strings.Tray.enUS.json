@@ -5,10 +5,37 @@
   "Tray_Status_Starting": "Starting…",
 
   "Tray_Menu_ShowMain": "Show main window (settings + logs)",
+  "Tray_Menu_Extend": "Switch to secondary screen (USB-C)",
+  "Tray_Menu_Connect": "Connect to",
   "Tray_Menu_OpenLogs": "Open log folder",
   "Tray_Menu_AutoStart": "Start with Windows (stay in the tray after sign-in)",
   "Tray_Menu_Install": "Install service…",
   "Tray_Menu_StartSvc": "Start service",
   "Tray_Menu_StopSvc": "Stop service",
-  "Tray_Menu_Exit": "Exit"
+  "Tray_Menu_Exit": "Exit",
+
+  "Tray_Balloon_Title": "ScreenLink",
+
+  "Tray_Connect_Scanning": "Scanning…",
+  "Tray_Connect_None": "No tablets found",
+  "Tray_Connect_Section_Paired": "Paired / previously connected",
+  "Tray_Connect_Section_Usb": "USB devices",
+  "Tray_Connect_Section_Lan": "Tablets on the LAN",
+  "Tray_Connect_Detail_Usb": "USB · serial {0}",
+  "Tray_Connect_Detail_Wifi": "WiFi · {0}:{1}",
+  "Tray_Connect_Working": "Connecting to {0}…",
+  "Tray_Connect_Ok": "Connected to {0}",
+  "Tray_Connect_Fail": "Could not connect to {0} yet — check the logs",
+
+  "Tray_Extend_InstallingVdd": "Installing the bundled virtual display driver…",
+  "Tray_Extend_Working": "Switching to extended secondary screen…",
+  "Tray_Extend_Ok": "Extended secondary screen enabled: {0}",
+  "Tray_Extend_Fail": "Could not switch to extended secondary screen: {0}",
+  "Tray_Extend_NoAgent": "the capture agent is not running yet",
+  "Tray_Extend_NoSecondary": "Windows still reports only one screen",
+
+  "Tray_Service_NotInstalled": "The service is not installed yet — install it from the main window",
+
+  "Tray_Log_ConnectTargetSaved": "Tray \"Connect to\": target changed to {0} (auto-connect now uses it)",
+  "Tray_Log_ConnectFailed": "Tray \"Connect to\" failed: {0}"
 }

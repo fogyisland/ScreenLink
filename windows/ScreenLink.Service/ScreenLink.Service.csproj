@@ -6,7 +6,6 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <RootNamespace>ScreenLink.Service</RootNamespace>
     <AssemblyName>ScreenLink.Service</AssemblyName>
     <InvariantGlobalization>false</InvariantGlobalization>

@@ -79,6 +79,7 @@
 
     <!-- ================= Toast ================= -->
     <string name="toast_native_on">已按 1:1 原始像素显示（文字最清晰，画面较小）</string>
+    <string name="toast_native_auto">自动：源比屏幕小时按 1:1 原始像素显示（文字最清晰）</string>
     <string name="toast_native_off">已铺满显示（画面更大，文字会因放大而发虚）</string>
     <string name="toast_cad_sent">已发送 Ctrl+Alt+Del</string>
     <string name="toast_cad_delivered">已向目标会话发送 Ctrl+Alt+Del</string>
@@ -319,6 +320,7 @@
     <string name="auth_dialog_ok">配对</string>
     <string name="auth_dialog_cancel">取消</string>
     <string name="auth_code_invalid">配对码必须是 6 位数字</string>
+    <string name="auth_service_unavailable">投屏服务还没就绪，请稍后重试</string>
     <string name="auth_pairing_progress">正在校验配对码…</string>
     <string name="auth_pairing_ok">配对成功</string>
 

@@ -1,0 +1,1002 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ============================================================================
+  ScreenLink - MSI installer authoring (WiX v6, v4 schema).
+
+  Architecture & key invariants
+  .............................
+  1. Dual-purpose package (`Scope="perUserOrMachine"`):
+     WiX writes `ALLUSERS=2` + `MSIINSTALLPERUSER=1` into the Property table
+     and clears the UAC-limited WordCount bit (WordCount = 2).
+       - Per-user (default): no upfront UAC prompt, installs into
+         `%LOCALAPPDATA%\Programs\ScreenLink\`, registers under HKCU,
+         uninstall needs no admin privileges.
+       - Per-machine ("for everyone"): UI sets `ALLUSERS=1` and clears
+         `MSIINSTALLPERUSER=""`, sets `INSTALLFOLDER` to
+         `[MACHINEPROGRAMFILES]\ScreenLink\` (`C:\Program Files\ScreenLink\`),
+         and shows a native UAC elevation shield on the Install button.
+         When `ExecuteAction` launches the server session, MSI prompts UAC,
+         elevates into per-machine context, resolves shared Start Menu and
+         Public Desktop natively, and writes HKLM markers.
+
+  2. Why `MACHINEPROGRAMFILES` + `Secure="yes"` are both mandatory:
+     - During the non-elevated UI session, Windows Installer starts in
+       per-user mode, deletes `ALLUSERS`, and redirects `ProgramFiles64Folder`
+       to `%LOCALAPPDATA%\Programs\`. Reading 64-bit
+       `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\ProgramFilesDir` via
+       `AppSearch` gives the real `C:\Program Files` path in UI and execute.
+     - Every property that must survive the UI -> elevated Execute boundary
+       (`INSTALLSCOPE`, `INSTALLFOLDER`, `DESKTOPSHORTCUT`,
+       `MACHINEPROGRAMFILES`, `MAINTENANCEACTION`,
+       `EULAACCEPTED`) MUST be marked `Secure="yes"`. Without it, UAC
+       elevation drops `INSTALLSCOPE` back to `"2"` and silently redirects
+       the install back into `%LOCALAPPDATA%\Programs\ScreenLink\`.
+
+  3. Single wizard dialog chain (`NewDialog` + full Back/Next):
+     `InstallUISequence` runs `Show` ONCE for the wizard entry (either
+     Maintenance or Welcome), then navigates between Welcome <-> License <->
+     Options <-> VerifyReady via `NewDialog`, ending with `EndDialog Return`
+     into the `Modeless="yes"` Progress dialog (1299) and `ExecuteAction` (1300).
+
+  4. Codepage="936" (GBK):
+     Payload contains Chinese documentation file names (`docs\使用说明.md`),
+     and MSI stores file names in the package code page. License text is
+     embedded as pure-ASCII RTF (`\uXXXX?` escapes) so RichEdit renders
+     crisp Chinese/English regardless of code page.
+  ============================================================================
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!--
+    Preprocessor variables injected by installer\build-msi.ps1:
+      $(ProductVersion)   - synced from <Version> in ScreenLink.csproj
+      $(ProductCode)      - deterministic GUID derived from version
+      $(PayloadDir)       - pruned dotnet publish output directory
+      $(IconFile)         - ScreenLink\Assets\app.ico
+      $(AssetsDir)        - installer\assets (generated BMPs)
+      $(LicenseRtf)       - installer\assets\License.<lang>.rtf
+      $(PackageLanguage)  - 1033 (en-US) or 2052 (zh-CN)
+  -->
+  <Package Name="ScreenLink"
+           Manufacturer="ScreenLink Project"
+           Version="$(ProductVersion)"
+           ProductCode="$(ProductCode)"
+           UpgradeCode="{3F2A7C64-9B1D-4E52-A7C3-5D8E1F0A7B64}"
+           Scope="perUserOrMachine"
+           Language="$(PackageLanguage)"
+           Codepage="936"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <!-- Upgrade support: a newer version cleanly replaces an older one. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="[!DowngradeError]" />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- ================= Add/Remove Programs (ARP) entries ================= -->
+    <Icon Id="AppIcon" SourceFile="$(IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPCOMMENTS" Value="[!ProductDescription]" />
+
+    <!-- ======================== Branded UI Bitmaps ========================= -->
+    <Binary Id="WizardHeroBmp" SourceFile="$(AssetsDir)/wizard-hero.bmp" />
+    <Binary Id="WizardBannerBmp" SourceFile="$(AssetsDir)/wizard-banner.bmp" />
+    <Binary Id="WizardCardHeroBmp" SourceFile="$(AssetsDir)/wizard-card-hero.bmp" />
+    <Binary Id="WizardCardInteriorBmp" SourceFile="$(AssetsDir)/wizard-card-interior.bmp" />
+
+    <!-- ========================== Directory layout ======================== -->
+    <!--
+        ProgramFiles64Folder automatically resolves to:
+          - per-machine (ALLUSERS=1) -> C:\Program Files\
+          - per-user    (MSIINSTALLPERUSER=1) -> %LOCALAPPDATA%\Programs\
+        ProgramMenuFolder and DesktopFolder likewise follow the server context.
+    -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ScreenLink" />
+    </StandardDirectory>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="FALLBACKDATAFOLDER" Name="ScreenLink" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="WindowsFolder" />
+
+    <!-- ===================== Registry Searches (AppSearch) ================= -->
+    <Property Id="ALREADYINSTALLED_USER" Secure="yes">
+      <RegistrySearch Id="SearchUserInstallMarker"
+                      Root="HKCU"
+                      Key="Software\ScreenLink"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="ALREADYINSTALLED_MACHINE" Secure="yes">
+      <RegistrySearch Id="SearchMachineInstallMarker"
+                      Root="HKLM"
+                      Key="Software\ScreenLink"
+                      Name="InstallFolder"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="INSTALLEDVERSION_USER" Secure="yes">
+      <RegistrySearch Id="SearchUserInstallVersion"
+                      Root="HKCU"
+                      Key="Software\ScreenLink"
+                      Name="Version"
+                      Type="raw" />
+    </Property>
+
+    <Property Id="INSTALLEDVERSION_MACHINE" Secure="yes">
+      <RegistrySearch Id="SearchMachineInstallVersion"
+                      Root="HKLM"
+                      Key="Software\ScreenLink"
+                      Name="Version"
+                      Type="raw" />
+    </Property>
+
+    <!--
+        Real machine Program Files directory from 64-bit registry.
+        Required because during the non-elevated UI phase, Windows Installer
+        redirects [ProgramFiles64Folder] to %LOCALAPPDATA%\Programs\.
+    -->
+    <Property Id="MACHINEPROGRAMFILES" Secure="yes">
+      <RegistrySearch Id="SearchMachineProgramFiles"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows\CurrentVersion"
+                      Name="ProgramFilesDir"
+                      Type="raw" />
+    </Property>
+
+    <!-- =================== Secure Public UI Properties ===================== -->
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="INSTALLSCOPE" Value="2" Secure="yes" />
+    <Property Id="DESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- 可选驱动：虚拟显示器（默认装，和 Inno 安装器一致）/ 虚拟 HID（默认不装）。只在"为整台计算机安装"时有意义 -->
+    <Property Id="INSTALLVDD" Value="1" Secure="yes" />
+    <Property Id="INSTALLHID" Value="0" Secure="yes" />
+    <Property Id="MAINTENANCEACTION" Value="1" Secure="yes" />
+    <Property Id="EULAACCEPTED" Secure="yes" />
+    <Property Id="LAUNCHAPPONEXIT" Value="1" />
+    <Property Id="DefaultUIFont" Value="DlgBody" />
+
+    <!-- =================== Repair / Uninstall Actions ====================== -->
+    <!--
+        REINSTALL must ONLY run when this exact ProductCode is already
+        installed (`Installed`), user chose Repair (`MAINTENANCEACTION = "1"`),
+        and this is NOT an uninstall (`NOT REMOVE = "ALL"`).
+        Using `Installed` (instead of `ALREADYINSTALLED_*`) also ensures a
+        MajorUpgrade from an older version never triggers REINSTALL.
+    -->
+    <SetProperty Id="REINSTALL"
+                 Action="SetREINSTALL"
+                 Value="ALL"
+                 Before="CostFinalize"
+                 Sequence="both"
+                 Condition="Installed AND MAINTENANCEACTION = &quot;1&quot; AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="REINSTALLMODE"
+                 Action="SetREINSTALLMODE"
+                 Value="omus"
+                 Before="CostFinalize"
+                 Sequence="both"
+                 Condition="Installed AND MAINTENANCEACTION = &quot;1&quot; AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="REMOVE"
+                 Action="SetREMOVE"
+                 Value="ALL"
+                 Before="CostFinalize"
+                 Sequence="both"
+                 Condition="Installed AND MAINTENANCEACTION = &quot;2&quot;" />
+
+    <!-- =================== Scope & Target Folder Actions =================== -->
+    <!--
+        Fresh interactive install (`UILevel = "5"`):
+        - OptionsDlg Next sets ALLUSERS / MSIINSTALLPERUSER and invokes
+          SetInstallFolderMachine or SetInstallFolderUser via DoAction so
+          VerifyReadyDlg displays the exact resolved target directory and
+          ExecuteAction elevates when ALLUSERS=1.
+        - The same actions also run in InstallExecuteSequence before
+          CostInitialize so the elevated server locks INSTALLFOLDER to
+          C:\Program Files\ScreenLink\ (for Everyone) or
+          %LOCALAPPDATA%\Programs\ScreenLink\ (for Just Me).
+        - Silent installs (UILevel <> "5") are untouched: command-line
+          `ALLUSERS=1` or `MSIINSTALLPERUSER=` resolves ProgramFiles64Folder
+          natively without UI interference.
+    -->
+    <SetProperty Id="MSIINSTALLPERUSER"
+                 Action="ClearInstallPerUser"
+                 Value=""
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;1&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="ALLUSERS"
+                 Action="SetAllUsersPerMachine"
+                 Value="1"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;1&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderMachine"
+                 Value="[MACHINEPROGRAMFILES]\ScreenLink\"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;1&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+
+    <SetProperty Id="MSIINSTALLPERUSER"
+                 Action="SetInstallPerUser"
+                 Value="1"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;2&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="ALLUSERS"
+                 Action="ClearAllUsersPerUser"
+                 Value=""
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;2&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderUser"
+                 Value="[LocalAppDataFolder]Programs\ScreenLink\"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;2&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+
+    <!--
+        Existing installation preservation (Repair / Upgrade / UI Uninstall):
+        Keep the scope and directory of the existing installation so a
+        per-machine install is never downgraded to per-user (error 1638/1730).
+    -->
+    <SetProperty Id="MSIINSTALLPERUSER"
+                 Action="ClearInstallPerUserExistingMachine"
+                 Value=""
+                 Before="CostInitialize"
+                 Sequence="both"
+                 Condition="ALREADYINSTALLED_MACHINE AND NOT ALREADYINSTALLED_USER" />
+    <SetProperty Id="ALLUSERS"
+                 Action="SetAllUsersExistingMachine"
+                 Value="1"
+                 Before="CostInitialize"
+                 Sequence="both"
+                 Condition="ALREADYINSTALLED_MACHINE AND NOT ALREADYINSTALLED_USER" />
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderExistingMachine"
+                 Value="[ALREADYINSTALLED_MACHINE]"
+                 Before="CostInitialize"
+                 Sequence="both"
+                 Condition="ALREADYINSTALLED_MACHINE AND NOT ALREADYINSTALLED_USER AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="INSTALLSCOPE"
+                 Action="SetScopeExistingMachine"
+                 Value="1"
+                 Before="CostInitialize"
+                 Sequence="ui"
+                 Condition="ALREADYINSTALLED_MACHINE AND NOT ALREADYINSTALLED_USER" />
+
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderExistingUser"
+                 Value="[ALREADYINSTALLED_USER]"
+                 Before="CostInitialize"
+                 Sequence="both"
+                 Condition="ALREADYINSTALLED_USER AND NOT ALREADYINSTALLED_MACHINE AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="INSTALLSCOPE"
+                 Action="SetScopeExistingUser"
+                 Value="2"
+                 Before="CostInitialize"
+                 Sequence="ui"
+                 Condition="ALREADYINSTALLED_USER AND NOT ALREADYINSTALLED_MACHINE" />
+
+    <!-- =================== Exit Launch ================== -->
+    <!--
+        Optional launch on ExitDlg Finish. Runs inside the non-elevated client
+        UI process so ScreenLink always starts with standard user privileges.
+    -->
+
+    <!--
+        Optional launch on ExitDlg Finish. Runs inside the non-elevated client
+        UI process so ScreenLink always starts with standard user privileges.
+        Uses WindowsFolder as working directory so CreateProcess never fails
+        if UI CostFinalize had resolved INSTALLFOLDER to a different scope.
+    -->
+    <CustomAction Id="LaunchApplication"
+                  Directory="WindowsFolder"
+                  ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot;'
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <!--
+        ==================== 顶掉旧版留下的同名服务 ====================
+
+        ⚠️ 为什么需要这一步：
+           MSI 的 ServiceInstall 遇到**同名服务**会直接失败（1073）。
+           而旧版（Inno Setup / 手工 `sc create`）装出来的服务 MSI 接管不了 ——
+           它的注册表项不是 MSI 写的，MSI 只会说"服务已存在"然后罢工。
+           所以装之前先把同名服务删掉（stop + sc delete），让 MSI 建一个新的。
+
+        ⚠️ 用**程序自己**的 service-control remove 动作（命令行参数见
+           ServiceInstaller.ServiceControlWorkerArg），而不是 cmd.exe：
+           - 复用 RemoveService 的完整逻辑（先清失败恢复动作 → 停 → 等停稳 →
+             sc delete → 等真正消失）；
+           - 不用 cmd.exe（少一层 shell，少一个被引号坑到的机会）。
+
+        ⚠️ 必须是 **deferred + Impersonate="no"**：
+           deferred 保证跑在提权后的服务端会话里（才有管理员权限），
+           Impersonate="no" 保证以 SYSTEM 身份执行。
+        ⚠️ Return="ignore"：老服务删不掉时**不要**让整个安装失败 ——
+           顶多后面 ServiceInstall 报 1073，比整个安装崩掉好。
+
+        ⚠️ 排在 InstallFiles 之后：那时 ScreenLink.exe 已经落到 INSTALLFOLDER 了。
+    -->
+    <CustomAction Id="RemoveLegacyService"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot; --service-control remove'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RemoveLegacyService" Before="InstallServices" Condition="ALLUSERS = &quot;1&quot;" />
+      <!-- 可选驱动：程序自己的 worker（和界面里「安装驱动」按钮走同一条代码），装完文件就装。
+           Return="ignore"：驱动装不上（比如 HVCI 拒绝签名）不该让整个安装失败，用户还能在界面里再试。 -->
+      <Custom Action="InstallVirtualDisplayDriver" After="InstallFiles" Condition="ALLUSERS = &quot;1&quot; AND INSTALLVDD = &quot;1&quot;" />
+      <Custom Action="InstallVirtualHidDriver" After="InstallVirtualDisplayDriver" Condition="ALLUSERS = &quot;1&quot; AND INSTALLHID = &quot;1&quot;" />
+    </InstallExecuteSequence>
+
+    <!--
+        可选驱动的安装动作。复用程序自带的两个 worker（命令行参数见
+        VirtualDisplayDriverInstaller.WorkerArg / VirtualHidDriverInstaller.WorkerArg）：
+          虚拟显示器（IddCx，平板当副屏要靠它）
+          虚拟 HID（在登录界面也能打字）
+        两个 worker 都在创建任何窗口之前就把活干完然后退出（App.xaml.cs 里分发），
+        所以在 Session 0 的安装会话里跑也不会卡住。
+    -->
+    <CustomAction Id="InstallVirtualDisplayDriver"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot; --install-vdd-worker'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <CustomAction Id="InstallVirtualHidDriver"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot; --install-hid-worker'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+
+
+    <!-- ============================== Feature ============================= -->
+    <Feature Id="ScreenLinkApplication"
+             Title="ScreenLink"
+             Level="1"
+             AllowAbsent="no"
+             Display="expand"
+             Description="[!ProductDescription]">
+      <ComponentGroupRef Id="PayloadFiles" />
+      <ComponentGroupRef Id="ServiceComponentGroup" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+      <ComponentGroupRef Id="DesktopShortcutComponents" />
+    </Feature>
+
+    <!-- ======================== Installer UI (540 x 390) ================== -->
+    <UI Id="ScreenLinkUI">
+
+      <!--
+          Brand-aligned typography (matching ScreenLink\Themes\Tokens.xaml):
+            DlgHeaderTitle  13pt Bold White      (#FFFFFF) on navy top banner
+            DlgHeaderSub     9pt Reg  Ice Blue   (#BAD3EE) on navy top banner
+            DlgHeroTitle    16pt Bold Deep Navy  (#0F2740) on hero white canvas
+            DlgHeroSub      10pt Bold Primary    (#1E3A5F) on hero white canvas
+            DlgSection      10pt Bold Primary    (#1E3A5F) section headings
+            DlgBody          9pt Reg  Slate Dark (#0F172A) primary copy
+            DlgBodyBold      9pt Bold Slate Dark (#0F172A) emphasized labels
+            DlgMuted         8pt Reg  Slate Mid  (#526277) secondary notes
+            DlgAccent        9pt Bold Navy Light (#1E4E84) install paths
+            DlgWarning       8pt Bold Amber      (#A85A14) caution notes
+      -->
+      <TextStyle Id="DlgHeaderTitle" FaceName="[!DlgFont]" Size="13" Bold="yes" Red="255" Green="255" Blue="255" />
+      <TextStyle Id="DlgHeaderSub"   FaceName="[!DlgFont]" Size="9"  Bold="no"  Red="186" Green="211" Blue="238" />
+      <TextStyle Id="DlgHeroTitle"   FaceName="[!DlgFont]" Size="16" Bold="yes" Red="15"  Green="39"  Blue="64" />
+      <TextStyle Id="DlgHeroSub"     FaceName="[!DlgFont]" Size="10" Bold="yes" Red="30"  Green="58"  Blue="95" />
+      <TextStyle Id="DlgSection"     FaceName="[!DlgFont]" Size="10" Bold="yes" Red="30"  Green="58"  Blue="95" />
+      <TextStyle Id="DlgBody"        FaceName="[!DlgFont]" Size="9"  Bold="no"  Red="15"  Green="23"  Blue="42" />
+      <TextStyle Id="DlgBodyBold"    FaceName="[!DlgFont]" Size="9"  Bold="yes" Red="15"  Green="23"  Blue="42" />
+      <TextStyle Id="DlgMuted"       FaceName="[!DlgFont]" Size="8"  Bold="no"  Red="82"  Green="98"  Blue="119" />
+      <TextStyle Id="DlgAccent"      FaceName="[!DlgFont]" Size="9"  Bold="yes" Red="30"  Green="78"  Blue="132" />
+      <!--
+          路径专用：颜色同 DlgAccent，但不加粗、字号小一号。
+
+          两个原因：
+            - 加粗会让每个半角字符宽出两成左右，安装路径（最长的就是
+              %LOCALAPPDATA%\Programs\...）就会顶出控件右边被切掉；
+            - MSI 的 Text 控件**不会自动折行**，顶出去的部分直接没了，
+              用户看到的是半个路径。
+          实测：9 号加粗会被切，8 号常规字重能完整显示。
+      -->
+      <TextStyle Id="DlgPath"        FaceName="[!DlgFont]" Size="8"  Bold="no"  Red="30"  Green="78"  Blue="132" />
+      <TextStyle Id="DlgWarning"     FaceName="[!DlgFont]" Size="8"  Bold="yes" Red="168" Green="90"  Blue="20" />
+
+      <!-- Live status messages shown in ProgressDlg via ActionText subscription -->
+      <ProgressText Action="CostInitialize" Message="[!ProgressActCost]" />
+      <ProgressText Action="CostFinalize" Message="[!ProgressActCost]" />
+      <ProgressText Action="InstallValidate" Message="[!ProgressActValidate]" />
+      <ProgressText Action="RemoveExistingProducts" Message="[!ProgressActUpgrade]" />
+      <ProgressText Action="RemoveFiles" Message="[!ProgressActRemoveFiles]" />
+      <ProgressText Action="InstallFiles" Message="[!ProgressActCopyFiles]" />
+      <ProgressText Action="CreateShortcuts" Message="[!ProgressActShortcuts]" />
+      <ProgressText Action="RemoveShortcuts" Message="[!ProgressActRemoveShortcuts]" />
+      <ProgressText Action="WriteRegistryValues" Message="[!ProgressActRegistry]" />
+      <ProgressText Action="RemoveRegistryValues" Message="[!ProgressActRemoveRegistry]" />
+      <ProgressText Action="RegisterProduct" Message="[!ProgressActRegister]" />
+      <ProgressText Action="PublishFeatures" Message="[!ProgressActPublish]" />
+      <ProgressText Action="PublishProduct" Message="[!ProgressActPublish]" />
+
+      <!--
+          Single-entry wizard sequence:
+            1290 MaintenanceDlg (same version installed)
+            1291 WelcomeDlg     (fresh install or upgrade from older version)
+            1299 ProgressDlg    (Modeless="yes" — stays live during ExecuteAction)
+            1300 ExecuteAction  (standard action; elevates when ALLUSERS=1)
+      -->
+      <InstallUISequence>
+        <Show Dialog="ScreenLinkMaintenanceDlg" Sequence="1290" Condition="INSTALLEDVERSION_USER = &quot;$(ProductVersion)&quot; OR INSTALLEDVERSION_MACHINE = &quot;$(ProductVersion)&quot;" />
+        <Show Dialog="ScreenLinkWelcomeDlg" Sequence="1291" Condition="NOT (INSTALLEDVERSION_USER = &quot;$(ProductVersion)&quot; OR INSTALLEDVERSION_MACHINE = &quot;$(ProductVersion)&quot;)" />
+        <Show Dialog="ScreenLinkProgressDlg" Sequence="1299" />
+
+        <Show Dialog="ScreenLinkExitDlg" OnExit="success" />
+        <Show Dialog="ScreenLinkUserExitDlg" OnExit="cancel" />
+        <Show Dialog="ScreenLinkFatalErrorDlg" OnExit="error" />
+      </InstallUISequence>
+
+      <!-- ======================== Wizard Navigation ========================= -->
+      <!-- Welcome -> License -->
+      <Publish Dialog="ScreenLinkWelcomeDlg" Control="Next" Event="NewDialog" Value="ScreenLinkLicenseDlg" Order="1" />
+      <Publish Dialog="ScreenLinkWelcomeDlg" Control="Cancel" Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="2" />
+
+      <!-- License <-> Welcome / Options / VerifyReady -->
+      <Publish Dialog="ScreenLinkLicenseDlg" Control="Back" Event="NewDialog" Value="ScreenLinkWelcomeDlg" Order="1" />
+      <Publish Dialog="ScreenLinkLicenseDlg" Control="Next" Event="NewDialog" Value="ScreenLinkOptionsDlg" Order="1" Condition="EULAACCEPTED = &quot;1&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE)" />
+      <Publish Dialog="ScreenLinkLicenseDlg" Control="Next" Event="NewDialog" Value="ScreenLinkVerifyReadyDlg" Order="2" Condition="EULAACCEPTED = &quot;1&quot; AND (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE)" />
+      <Publish Dialog="ScreenLinkLicenseDlg" Control="Cancel" Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="3" />
+
+      <!-- Options <-> License / VerifyReady (switches scope & INSTALLFOLDER immediately) -->
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Back" Event="NewDialog" Value="ScreenLinkLicenseDlg" Order="1" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="{}" Order="1" Condition="INSTALLSCOPE = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Property="ALLUSERS" Value="1" Order="2" Condition="INSTALLSCOPE = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Event="DoAction" Value="SetInstallFolderMachine" Order="3" Condition="INSTALLSCOPE = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Property="MSIINSTALLPERUSER" Value="1" Order="4" Condition="INSTALLSCOPE = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Property="ALLUSERS" Value="{}" Order="5" Condition="INSTALLSCOPE = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Event="DoAction" Value="SetInstallFolderUser" Order="6" Condition="INSTALLSCOPE = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Next" Event="NewDialog" Value="ScreenLinkVerifyReadyDlg" Order="7" />
+      <Publish Dialog="ScreenLinkOptionsDlg" Control="Cancel" Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="8" />
+
+      <!-- VerifyReady <-> Options/License -> Execute -->
+      <Publish Dialog="ScreenLinkVerifyReadyDlg" Control="Back" Event="NewDialog" Value="ScreenLinkOptionsDlg" Order="1" Condition="NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE)" />
+      <Publish Dialog="ScreenLinkVerifyReadyDlg" Control="Back" Event="NewDialog" Value="ScreenLinkLicenseDlg" Order="2" Condition="ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE" />
+      <Publish Dialog="ScreenLinkVerifyReadyDlg" Control="InstallStandard" Event="EndDialog" Value="Return" Order="1" />
+      <Publish Dialog="ScreenLinkVerifyReadyDlg" Control="InstallElevated" Event="EndDialog" Value="Return" Order="1" />
+      <Publish Dialog="ScreenLinkVerifyReadyDlg" Control="Cancel" Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="2" />
+
+      <!-- Maintenance -> Execute (mutually exclusive REINSTALL vs REMOVE) -->
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REMOVE" Value="{}" Order="1" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REINSTALL" Value="ALL" Order="2" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REINSTALLMODE" Value="omus" Order="3" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REINSTALL" Value="{}" Order="4" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REINSTALLMODE" Value="{}" Order="5" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Property="REMOVE" Value="ALL" Order="6" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextStandard" Event="EndDialog" Value="Return" Order="7" />
+
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REMOVE" Value="{}" Order="1" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REINSTALL" Value="ALL" Order="2" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REINSTALLMODE" Value="omus" Order="3" Condition="MAINTENANCEACTION = &quot;1&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REINSTALL" Value="{}" Order="4" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REINSTALLMODE" Value="{}" Order="5" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Property="REMOVE" Value="ALL" Order="6" Condition="MAINTENANCEACTION = &quot;2&quot;" />
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="NextElevated" Event="EndDialog" Value="Return" Order="7" />
+
+      <Publish Dialog="ScreenLinkMaintenanceDlg" Control="Cancel" Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="8" />
+
+      <!-- Cancel confirmation -->
+      <Publish Dialog="ScreenLinkCancelDlg" Control="Yes" Event="EndDialog" Value="Exit" Order="1" />
+      <Publish Dialog="ScreenLinkCancelDlg" Control="No" Event="EndDialog" Value="Return" Order="2" />
+
+      <!-- Exit / UserExit / FatalError -->
+      <Publish Dialog="ScreenLinkExitDlg" Control="Finish" Event="DoAction" Value="LaunchApplication" Order="1" Condition="LAUNCHAPPONEXIT = &quot;1&quot; AND NOT REMOVE = &quot;ALL&quot;" />
+      <Publish Dialog="ScreenLinkExitDlg" Control="Finish" Event="EndDialog" Value="Return" Order="2" />
+      <Publish Dialog="ScreenLinkUserExitDlg" Control="Finish" Event="EndDialog" Value="Exit" Order="1" />
+      <Publish Dialog="ScreenLinkFatalErrorDlg" Control="Finish" Event="EndDialog" Value="Exit" Order="1" />
+
+      <!-- ==================================================================
+           1. Welcome Dialog (Hero Split Layout: 540 x 390)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkWelcomeDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="HeroBg" Type="Bitmap" X="0" Y="0" Width="540" Height="340" TabSkip="yes" FixedSize="no" Text="WizardHeroBmp" />
+
+        <Control Id="WelcomeTitle" Type="Text" X="206" Y="24" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!WelcomeTitle]" />
+        <Control Id="WelcomeSubtitle" Type="Text" X="206" Y="54" Width="314" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroSub}[!WelcomeSubtitle]" />
+
+        <Control Id="WelcomeBody" Type="Text" X="206" Y="82" Width="314" Height="38" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!WelcomeBody]" />
+
+        <!-- Branded highlights card -->
+        <Control Id="WelcomeCardBg" Type="Bitmap" X="206" Y="128" Width="314" Height="132" TabSkip="yes" FixedSize="no" Text="WizardCardHeroBmp" />
+        <Control Id="WelcomeCardTitle" Type="Text" X="220" Y="138" Width="288" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!WelcomeCardTitle]" />
+        <Control Id="WelcomeFeatures" Type="Text" X="220" Y="160" Width="288" Height="94" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!WelcomeFeatures]" />
+
+        <Control Id="WelcomeNote" Type="Text" X="206" Y="272" Width="314" Height="44" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!WelcomeNote]" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="240" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Next" Type="PushButton" X="368" Y="354" Width="74" Height="23" Default="yes" Text="[!BtnNext]" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           2. License Agreement Dialog (Branded Banner + ScrollableText RTF)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkLicenseDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="BannerBg" Type="Bitmap" X="0" Y="0" Width="540" Height="62" TabSkip="yes" FixedSize="no" Text="WizardBannerBmp" />
+        <Control Id="LicenseTitle" Type="Text" X="22" Y="12" Width="430" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderTitle}[!LicenseTitle]" />
+        <Control Id="LicenseSubtitle" Type="Text" X="22" Y="36" Width="430" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderSub}[!LicenseSubtitle]" />
+
+        <Control Id="LicenseText" Type="ScrollableText" X="22" Y="74" Width="496" Height="214" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(LicenseRtf)" />
+        </Control>
+
+        <Control Id="LicenseAccept" Type="CheckBox" X="22" Y="296" Width="496" Height="18"
+                 Property="EULAACCEPTED" CheckBoxValue="1" Text="[!LicenseAccept]" />
+        <Control Id="LicenseHint" Type="Text" X="36" Y="316" Width="482" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!LicenseHint]" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="220" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Back" Type="PushButton" X="286" Y="354" Width="74" Height="23" Text="[!BtnBack]" />
+        <Control Id="Next" Type="PushButton" X="368" Y="354" Width="74" Height="23" Default="yes" Text="[!BtnNext]"
+                 DisableCondition="EULAACCEPTED &lt;&gt; &quot;1&quot;"
+                 EnableCondition="EULAACCEPTED = &quot;1&quot;" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           3. Setup Options Dialog (Install Scope + Real Paths + Shortcuts)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkOptionsDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="BannerBg" Type="Bitmap" X="0" Y="0" Width="540" Height="62" TabSkip="yes" FixedSize="no" Text="WizardBannerBmp" />
+        <Control Id="OptionsTitle" Type="Text" X="22" Y="12" Width="430" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderTitle}[!OptionsTitle]" />
+        <Control Id="OptionsSubtitle" Type="Text" X="22" Y="36" Width="430" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderSub}[!OptionsSubtitle]" />
+
+        <Control Id="ScopeHeading" Type="Text" X="22" Y="74" Width="496" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!ScopeHeading]" />
+
+        <!--
+            Radio options spaced so each option's real target path and
+            explanation sit directly beneath its radio button.
+            INSTALLSCOPE defaults to "2" (Just Me).
+        -->
+        <Control Id="ScopeGroup" Type="RadioButtonGroup" Property="INSTALLSCOPE" X="24" Y="96" Width="492" Height="116">
+          <RadioButtonGroup>
+            <RadioButton Value="2" Text="[!ScopeJustMe]" X="0" Y="0" Width="490" Height="18" />
+            <RadioButton Value="1" Text="[!ScopeEveryone]" X="0" Y="60" Width="490" Height="18" />
+          </RadioButtonGroup>
+        </Control>
+
+        <!-- Path & explanation for "Just Me" -->
+        <Control Id="ScopePathJustMe" Type="Text" X="40" Y="116" Width="476" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{&amp;DlgPath}[!ScopePathJustMe] [LocalAppDataFolder]Programs\ScreenLink\" />
+        <Control Id="ScopeDescJustMe" Type="Text" X="40" Y="132" Width="476" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{&amp;DlgMuted}[!ScopeDescJustMe]" />
+
+        <!-- Path & explanation for "Everyone" -->
+        <Control Id="ScopePathEveryone" Type="Text" X="40" Y="176" Width="476" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{&amp;DlgPath}[!ScopePathEveryone] [MACHINEPROGRAMFILES]\ScreenLink\" />
+        <Control Id="ScopeDescEveryone" Type="Text" X="40" Y="192" Width="476" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{&amp;DlgMuted}[!ScopeDescEveryone]" />
+
+        <Control Id="OptionsMidRule" Type="Line" X="22" Y="220" Width="496" Height="0" />
+
+        <!-- Additional options -->
+        <Control Id="ExtraHeading" Type="Text" X="22" Y="230" Width="496" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!ExtraHeading]" />
+        <Control Id="DesktopShortcut" Type="CheckBox" X="24" Y="252" Width="492" Height="18"
+                 Property="DESKTOPSHORTCUT" CheckBoxValue="1" Text="[!DesktopShortcut]" />
+
+        <!-- 可选驱动：只在"为整台计算机安装"时可选（装驱动要管理员） -->
+        <Control Id="InstallVdd" Type="CheckBox" X="24" Y="274" Width="492" Height="18"
+                 Property="INSTALLVDD" CheckBoxValue="1" Text="[!Options_InstallVdd]"
+                 EnableCondition="INSTALLSCOPE = &quot;1&quot;" DisableCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot;" />
+        <Control Id="InstallHid" Type="CheckBox" X="24" Y="296" Width="492" Height="18"
+                 Property="INSTALLHID" CheckBoxValue="1" Text="[!Options_InstallHid]"
+                 EnableCondition="INSTALLSCOPE = &quot;1&quot;" DisableCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot;" />
+
+        <!-- Concise data-storage note -->
+        <Control Id="OptionsNote" Type="Text" X="22" Y="320" Width="496" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ScopeNote]" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="220" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Back" Type="PushButton" X="286" Y="354" Width="74" Height="23" Text="[!BtnBack]" />
+        <Control Id="Next" Type="PushButton" X="368" Y="354" Width="74" Height="23" Default="yes" Text="[!BtnNext]" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           4. Verify Ready Dialog (Structured Summary Card + UAC Shield)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkVerifyReadyDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="BannerBg" Type="Bitmap" X="0" Y="0" Width="540" Height="62" TabSkip="yes" FixedSize="no" Text="WizardBannerBmp" />
+        <Control Id="ReadyTitle" Type="Text" X="22" Y="12" Width="430" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderTitle}[!ReadyTitle]" />
+        <Control Id="ReadySubtitle" Type="Text" X="22" Y="36" Width="430" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderSub}[!ReadySubtitle]" />
+
+        <Control Id="ReadyBody" Type="Text" X="22" Y="74" Width="496" Height="26" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyBody]" />
+
+        <!-- White summary card -->
+        <Control Id="ReadyCardBg" Type="Bitmap" X="22" Y="106" Width="496" Height="156" TabSkip="yes" FixedSize="no" Text="WizardCardInteriorBmp" />
+        <Control Id="ReadyCardTitle" Type="Text" X="38" Y="118" Width="464" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!ReadyCardTitle]" />
+
+        <!-- Row 1: Install Scope -->
+        <Control Id="ReadyScopeLabel" Type="Text" X="38" Y="144" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyScopeLabel]" />
+        <Control Id="ReadyScopeValueUser" Type="Text" X="148" Y="144" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyScopeUser]"
+                 ShowCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE" />
+        <Control Id="ReadyScopeValueMachine" Type="Text" X="148" Y="144" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgAccent}[!ReadyScopeMachine]"
+                 ShowCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE" />
+
+        <!-- Row 2: Install Folder -->
+        <Control Id="ReadyPathLabel" Type="Text" X="38" Y="168" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyPathLabel]" />
+        <Control Id="ReadyPathValue" Type="Text" X="148" Y="168" Width="356" Height="26" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgPath}[INSTALLFOLDER]" />
+
+        <!-- Row 3: Data Location -->
+        <Control Id="ReadyDataLabel" Type="Text" X="38" Y="198" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyDataLabel]" />
+        <Control Id="ReadyDataValueUser" Type="Text" X="148" Y="198" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyDataUser]"
+                 ShowCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE" />
+        <Control Id="ReadyDataValueMachine" Type="Text" X="148" Y="198" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyDataMachine]"
+                 ShowCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE" />
+
+        <!-- Row 4: Shortcuts -->
+        <Control Id="ReadyShortcutLabel" Type="Text" X="38" Y="222" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyShortcutLabel]" />
+        <Control Id="ReadyShortcutYes" Type="Text" X="148" Y="222" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyShortcutWithDesktop]"
+                 ShowCondition="DESKTOPSHORTCUT = &quot;1&quot;"
+                 HideCondition="DESKTOPSHORTCUT &lt;&gt; &quot;1&quot;" />
+        <Control Id="ReadyShortcutNo" Type="Text" X="148" Y="222" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ReadyShortcutStartOnly]"
+                 ShowCondition="DESKTOPSHORTCUT &lt;&gt; &quot;1&quot;"
+                 HideCondition="DESKTOPSHORTCUT = &quot;1&quot;" />
+
+        <!-- Note & UAC notice -->
+        <Control Id="ReadyNote" Type="Text" X="22" Y="274" Width="496" Height="32" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ReadyNote]" />
+        <Control Id="ReadyUacNote" Type="Text" X="22" Y="308" Width="496" Height="20" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgWarning}[!ReadyUacNote]"
+                 ShowCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="210" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Back" Type="PushButton" X="276" Y="354" Width="74" Height="23" Text="[!BtnBack]" />
+        <Control Id="InstallStandard" Type="PushButton" X="358" Y="354" Width="84" Height="23" Default="yes" Text="[!BtnInstall]"
+                 ShowCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE" />
+        <Control Id="InstallElevated" Type="PushButton" X="358" Y="354" Width="84" Height="23" Default="yes" ElevationShield="yes" Text="[!BtnInstall]"
+                 ShowCondition="INSTALLSCOPE = &quot;1&quot; OR ALREADYINSTALLED_MACHINE"
+                 HideCondition="INSTALLSCOPE &lt;&gt; &quot;1&quot; AND NOT ALREADYINSTALLED_MACHINE" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           5. Maintenance Dialog (Same version already installed: Repair/Uninstall)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkMaintenanceDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="BannerBg" Type="Bitmap" X="0" Y="0" Width="540" Height="62" TabSkip="yes" FixedSize="no" Text="WizardBannerBmp" />
+        <Control Id="MaintenanceTitle" Type="Text" X="22" Y="12" Width="430" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderTitle}[!MaintenanceTitle]" />
+        <Control Id="MaintenanceSubtitle" Type="Text" X="22" Y="36" Width="430" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderSub}[!MaintenanceSubtitle]" />
+
+        <Control Id="MaintenanceBody" Type="Text" X="22" Y="74" Width="496" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!MaintenanceBody]" />
+
+        <!-- Current installation info card -->
+        <Control Id="MaintCardBg" Type="Bitmap" X="22" Y="100" Width="496" Height="56" TabSkip="yes" FixedSize="no" Text="WizardCardInteriorBmp" />
+        <Control Id="MaintPathLabel" Type="Text" X="38" Y="110" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyPathLabel]" />
+        <Control Id="MaintPathUser" Type="Text" X="148" Y="110" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgAccent}[ALREADYINSTALLED_USER]"
+                 ShowCondition="ALREADYINSTALLED_USER AND NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="ALREADYINSTALLED_MACHINE" />
+        <Control Id="MaintPathMachine" Type="Text" X="148" Y="110" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgAccent}[ALREADYINSTALLED_MACHINE]"
+                 ShowCondition="ALREADYINSTALLED_MACHINE"
+                 HideCondition="NOT ALREADYINSTALLED_MACHINE" />
+        <Control Id="MaintScopeLabel" Type="Text" X="38" Y="130" Width="108" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ReadyScopeLabel]" />
+        <Control Id="MaintScopeUser" Type="Text" X="148" Y="130" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ReadyScopeUser]"
+                 ShowCondition="ALREADYINSTALLED_USER AND NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="ALREADYINSTALLED_MACHINE" />
+        <Control Id="MaintScopeMachine" Type="Text" X="148" Y="130" Width="356" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ReadyScopeMachine]"
+                 ShowCondition="ALREADYINSTALLED_MACHINE"
+                 HideCondition="NOT ALREADYINSTALLED_MACHINE" />
+
+        <Control Id="MaintenanceGroup" Type="RadioButtonGroup" Property="MAINTENANCEACTION" X="24" Y="170" Width="492" Height="54">
+          <RadioButtonGroup>
+            <RadioButton Value="1" Text="[!RepairOption]" X="0" Y="0" Width="490" Height="22" />
+            <RadioButton Value="2" Text="[!UninstallOption]" X="0" Y="28" Width="490" Height="22" />
+          </RadioButtonGroup>
+        </Control>
+
+        <Control Id="MaintenanceNote" Type="Text" X="22" Y="230" Width="496" Height="64" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!MaintenanceNote]" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="220" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="NextStandard" Type="PushButton" X="358" Y="354" Width="84" Height="23" Default="yes" Text="[!BtnNext]"
+                 ShowCondition="NOT ALREADYINSTALLED_MACHINE"
+                 HideCondition="ALREADYINSTALLED_MACHINE" />
+        <Control Id="NextElevated" Type="PushButton" X="358" Y="354" Width="84" Height="23" Default="yes" ElevationShield="yes" Text="[!BtnNext]"
+                 ShowCondition="ALREADYINSTALLED_MACHINE"
+                 HideCondition="NOT ALREADYINSTALLED_MACHINE" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           6. Progress Dialog (Modeless="yes" + Live ProgressBar + ActionText)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkProgressDlg" Width="540" Height="390" Title="[!DialogTitle]" Modeless="yes">
+        <Control Id="BannerBg" Type="Bitmap" X="0" Y="0" Width="540" Height="62" TabSkip="yes" FixedSize="no" Text="WizardBannerBmp" />
+        <Control Id="ProgressTitle" Type="Text" X="22" Y="12" Width="430" Height="22" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderTitle}[!ProgressTitle]" />
+        <Control Id="ProgressSubtitle" Type="Text" X="22" Y="36" Width="430" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeaderSub}[!ProgressSubtitle]" />
+
+        <Control Id="ProgressBody" Type="Text" X="22" Y="80" Width="496" Height="30" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ProgressBody]" />
+
+        <!-- Live progress card -->
+        <Control Id="ProgressCardBg" Type="Bitmap" X="22" Y="118" Width="496" Height="124" TabSkip="yes" FixedSize="no" Text="WizardCardInteriorBmp" />
+        <Control Id="StatusLabel" Type="Text" X="38" Y="132" Width="64" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBodyBold}[!ProgressStatusLabel]" />
+        <Control Id="ActionText" Type="Text" X="104" Y="132" Width="396" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgAccent}[!ProgressActInit]">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+
+        <Control Id="ProgressBar" Type="ProgressBar" X="38" Y="162" Width="464" Height="14" ProgressBlocks="yes" Text="[!ProgressTitle]">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+
+        <Control Id="ActionData" Type="Text" X="38" Y="186" Width="464" Height="36" Transparent="yes" NoPrefix="yes">
+          <Subscribe Event="ActionData" Attribute="Text" />
+        </Control>
+
+        <Control Id="ProgressNote" Type="Text" X="22" Y="258" Width="496" Height="42" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ProgressNote]" />
+
+        <!-- Footer -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="240" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Cancel" Type="PushButton" X="450" Y="354" Width="74" Height="23" Cancel="yes" Text="[!BtnCancel]">
+          <Publish Event="SpawnDialog" Value="ScreenLinkCancelDlg" Order="1" />
+        </Control>
+      </Dialog>
+
+      <!-- ==================================================================
+           7. Exit Dialog (Hero Split Layout, Context-Aware Install/Repair/Uninstall)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkExitDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="HeroBg" Type="Bitmap" X="0" Y="0" Width="540" Height="340" TabSkip="yes" FixedSize="no" Text="WizardHeroBmp" />
+
+        <!-- Dynamic titles: Install / Repair / Uninstall -->
+        <Control Id="ExitTitleInstall" Type="Text" X="206" Y="26" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!ExitTitle]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot; AND NOT REINSTALL = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot; OR REINSTALL = &quot;ALL&quot;" />
+        <Control Id="ExitTitleRepair" Type="Text" X="206" Y="26" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!ExitTitleRepair]"
+                 ShowCondition="REINSTALL = &quot;ALL&quot; AND NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="NOT REINSTALL = &quot;ALL&quot; OR REMOVE = &quot;ALL&quot;" />
+        <Control Id="ExitTitleUninstall" Type="Text" X="206" Y="26" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!ExitTitleUninstall]"
+                 ShowCondition="REMOVE = &quot;ALL&quot;"
+                 HideCondition="NOT REMOVE = &quot;ALL&quot;" />
+
+        <Control Id="ExitSubtitle" Type="Text" X="206" Y="56" Width="314" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroSub}[!WelcomeSubtitle]" />
+
+        <Control Id="ExitBodyInstall" Type="Text" X="206" Y="86" Width="314" Height="54" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ExitDescription]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+        <Control Id="ExitBodyUninstall" Type="Text" X="206" Y="86" Width="314" Height="64" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!ExitDescriptionUninstall]"
+                 ShowCondition="REMOVE = &quot;ALL&quot;"
+                 HideCondition="NOT REMOVE = &quot;ALL&quot;" />
+
+        <!-- Summary / next-steps card -->
+        <Control Id="ExitCardBg" Type="Bitmap" X="206" Y="154" Width="314" Height="116" TabSkip="yes" FixedSize="no" Text="WizardCardHeroBmp"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+        <Control Id="ExitCardTitle" Type="Text" X="220" Y="164" Width="288" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!ExitCardTitle]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+        <Control Id="ExitCardPath" Type="Text" X="220" Y="186" Width="288" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgPath}[INSTALLFOLDER]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+        <Control Id="ExitCardNote" Type="Text" X="220" Y="218" Width="288" Height="44" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}[!ExitCardNote]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+
+        <!-- Footer (checkbox sits on native #F0F0F0 footer so zero grey-box seam) -->
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="LaunchCheckBox" Type="CheckBox" X="22" Y="356" Width="340" Height="18"
+                 Property="LAUNCHAPPONEXIT" CheckBoxValue="1" Text="[!ExitLaunchApp]"
+                 ShowCondition="NOT REMOVE = &quot;ALL&quot;"
+                 HideCondition="REMOVE = &quot;ALL&quot;" />
+        <Control Id="Finish" Type="PushButton" X="440" Y="354" Width="84" Height="23" Default="yes" Text="[!BtnFinish]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           8. Cancel Confirmation Dialog (Compact Modal: 320 x 124)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkCancelDlg" Width="320" Height="124" Title="[!DialogTitle]">
+        <Control Id="CancelTitle" Type="Text" X="20" Y="18" Width="280" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgSection}[!CancelTitle]" />
+        <Control Id="CancelText" Type="Text" X="20" Y="40" Width="280" Height="34" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!CancelText]" />
+        <Control Id="CancelLine" Type="Line" X="0" Y="82" Width="320" Height="0" />
+        <Control Id="Yes" Type="PushButton" X="124" Y="92" Width="86" Height="22" Text="[!BtnYes]" />
+        <Control Id="No" Type="PushButton" X="218" Y="92" Width="86" Height="22" Default="yes" Cancel="yes" Text="[!BtnNo]" />
+      </Dialog>
+
+      <!-- ==================================================================
+           9. User Exit & Fatal Error Dialogs (Hero Split Layout)
+           ================================================================== -->
+      <Dialog Id="ScreenLinkUserExitDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="HeroBg" Type="Bitmap" X="0" Y="0" Width="540" Height="340" TabSkip="yes" FixedSize="no" Text="WizardHeroBmp" />
+        <Control Id="UserExitTitle" Type="Text" X="206" Y="26" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!UserExitTitle]" />
+        <Control Id="UserExitSubtitle" Type="Text" X="206" Y="56" Width="314" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroSub}[!WelcomeSubtitle]" />
+        <Control Id="UserExitDescription" Type="Text" X="206" Y="90" Width="314" Height="90" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!UserExitDescription]" />
+
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="240" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Finish" Type="PushButton" X="440" Y="354" Width="84" Height="23" Default="yes" Text="[!BtnFinish]" />
+      </Dialog>
+
+      <Dialog Id="ScreenLinkFatalErrorDlg" Width="540" Height="390" Title="[!DialogTitle]">
+        <Control Id="HeroBg" Type="Bitmap" X="0" Y="0" Width="540" Height="340" TabSkip="yes" FixedSize="no" Text="WizardHeroBmp" />
+        <Control Id="FatalTitle" Type="Text" X="206" Y="26" Width="314" Height="28" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroTitle}[!FatalTitle]" />
+        <Control Id="FatalSubtitle" Type="Text" X="206" Y="56" Width="314" Height="18" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgHeroSub}[!WelcomeSubtitle]" />
+        <Control Id="FatalDescription" Type="Text" X="206" Y="90" Width="314" Height="120" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgBody}[!FatalDescription]" />
+
+        <Control Id="FooterLine" Type="Line" X="0" Y="340" Width="540" Height="0" />
+        <Control Id="FooterBrand" Type="Text" X="18" Y="358" Width="240" Height="16" Transparent="yes" NoPrefix="yes" Text="{&amp;DlgMuted}ScreenLink v[ProductVersion]" />
+        <Control Id="Finish" Type="PushButton" X="440" Y="354" Width="84" Height="23" Default="yes" Text="[!BtnFinish]" />
+      </Dialog>
+
+    </UI>
+  </Package>
+
+  <!-- ====================== Payload / shortcuts ========================== -->
+  <Fragment>
+
+    <!--
+        通用负载：程序文件、图标、adb、vdd\ / vhf\ 驱动包。
+
+        ⚠️ ScreenLink.Service.exe **不在这里** —— 它由下面的 ServiceInstall
+           组件自己声明（服务组件必须和它的二进制在同一个组件里，
+           否则 MSI 没法算出 ImagePath）。它的源文件路径单独用
+           $(ServiceExePath) 传进来（构建脚本把 publish 目录里的那个
+           exe 挪到 payload 外面），所以这里的通配符 harvest 不会
+           把它装两遍（装两遍 MSI 直接报 1913）。
+    -->
+    <ComponentGroup Id="PayloadFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(PayloadDir)\**" />
+    </ComponentGroup>
+    <!--
+        Windows 服务（"为整台计算机安装"时才有）。
+
+        ⚠️ per-user 装法**不能**注册 Windows 服务 —— 服务要以 SYSTEM 身份跑，
+           才能在交互式会话里采集桌面、注入输入。per-user 装法走"窗口模式"：
+           界面进程自己推流（见 MainWindow 的本地 runner）。
+           所以注册服务的条件是 ALLUSERS = "1"。
+
+        ⚠️ 但**服务程序本体两种装法都要装上**：
+           - per-machine：文件 + 注册服务（ServiceInstall 必须和它的二进制
+             在同一个组件里，MSI 才知道 ImagePath 指向哪个文件）；
+           - per-user：只放文件，不注册 —— 用户随时可以在界面里
+             「安装服务」（ServiceInstaller 会 sc create 指向同目录的那个 exe）。
+           两个组件的条件互斥，同一个源文件只会被装一次。
+
+        ⚠️ 服务的 binPath 用引号包住（路径里有空格）—— `sc create` 少了引号，
+           Windows 会按空格截断，service 会起不来。
+        ⚠️ 失败恢复动作（崩溃后自动重启）由**服务自己**在启动时装回去
+           （见 ScreenLinkWorker.ArmFailureRecovery）：停止服务时要把它们清掉，
+           否则服务被强杀后会被自动拉回来（"停不掉"）。
+    -->
+    <ComponentGroup Id="ServiceComponentGroup" Directory="INSTALLFOLDER">
+      <Component Id="ScreenLinkServiceComponent" Guid="{7C1D9A45-2E83-4B16-9F52-0A6C8D3E1B27}" Condition="ALLUSERS = &quot;1&quot;">
+        <File Id="ScreenLinkServiceExeMachine" Source="$(ServiceExePath)" KeyPath="yes" ShortName="SLSvc.exe" />
+        <ServiceInstall Id="ScreenLinkServiceInstall"
+                        Name="ScreenLink"
+                        DisplayName="[!ServiceDisplayName]"
+                        Description="[!ServiceDescription]"
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Account="LocalSystem"
+                        Vital="yes" />
+        <ServiceControl Id="ScreenLinkServiceControl"
+                        Name="ScreenLink"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <!-- per-user：只放服务程序本体，不注册服务（普通用户注册不了 SYSTEM 服务） -->
+      <Component Id="ScreenLinkServiceExeUserComponent" Guid="{7C1D9A45-2E83-4B16-9F52-0A6C8D3E1B28}" Condition="ALLUSERS &lt;&gt; &quot;1&quot;">
+        <File Id="ScreenLinkServiceExeUser" Source="$(ServiceExePath)" KeyPath="yes" ShortName="SLSvc.exe" />
+      </Component>
+    </ComponentGroup>
+
+    <!--
+        Start Menu shortcut + the install marker.
+        HKCU for per-user (`ALLUSERS <> "1"`), HKLM for per-machine (`ALLUSERS = "1"`).
+    -->
+    <ComponentGroup Id="ShortcutComponents" Directory="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutUserComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D10}" Condition="ALLUSERS &lt;&gt; &quot;1&quot;">
+        <Shortcut Id="StartMenuShortcutUser"
+                  Name="ScreenLink"
+                  Icon="AppIcon"
+                  Target="[INSTALLFOLDER]ScreenLink.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no"
+                  Description="[!ProductDescription]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ScreenLink"
+                       Name="InstallFolder"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ScreenLink"
+                       Name="Version"
+                       Type="string"
+                       Value="$(ProductVersion)" />
+      </Component>
+
+      <Component Id="StartMenuShortcutMachineComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D11}" Condition="ALLUSERS = &quot;1&quot;">
+        <Shortcut Id="StartMenuShortcutMachine"
+                  Name="ScreenLink"
+                  Icon="AppIcon"
+                  Target="[INSTALLFOLDER]ScreenLink.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no"
+                  Description="[!ProductDescription]" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\ScreenLink"
+                       Name="InstallFolder"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\ScreenLink"
+                       Name="Version"
+                       Type="string"
+                       Value="$(ProductVersion)" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Optional desktop shortcut controlled by DESKTOPSHORTCUT=1 -->
+    <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
+      <Component Id="DesktopShortcutUserComponent" Guid="{7E5D2C08-3A16-4B77-8B2E-5D0C9A4F1B62}" Condition="ALLUSERS &lt;&gt; &quot;1&quot; AND DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcutUser"
+                  Name="ScreenLink"
+                  Icon="AppIcon"
+                  Target="[INSTALLFOLDER]ScreenLink.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no"
+                  Description="[!ProductDescription]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ScreenLink"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcutMachineComponent" Guid="{7E5D2C08-3A16-4B77-8B2E-5D0C9A4F1B63}" Condition="ALLUSERS = &quot;1&quot; AND DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcutMachine"
+                  Name="ScreenLink"
+                  Icon="AppIcon"
+                  Target="[INSTALLFOLDER]ScreenLink.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no"
+                  Description="[!ProductDescription]" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\ScreenLink"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+  </Fragment>
+
+</Wix>

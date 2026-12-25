@@ -10,17 +10,17 @@ namespace ScreenLink.Windows.Core.Transport;
 ///   1. 找到 adb.exe（优先随程序附带，其次 Android SDK，最后 PATH）；
 ///   2. 执行 <c>adb devices</c> 列出已连接的设备；
 ///   3. 对目标设备执行 <c>adb forward tcp:&lt;本地端口&gt; tcp:&lt;设备端口&gt;</c>，
-///      建立一条从本机 localhost 到平板 5000 端口的 USB 隧道；
+///      建立一条从本机 localhost 到平板 50000 端口的 USB 隧道；
 ///   4. 本机作为 TCP 客户端连上 <c>127.0.0.1:&lt;本地端口&gt;</c>，
 ///      流量经 ADB 转发到平板，平板端的 TCP 服务端即可收到连接。
 ///
-/// 这样平板端启动后只要在 5000 端口 listen，Windows 端连上即自动开始推流，
+/// 这样平板端启动后只要在 50000 端口 listen，Windows 端连上即自动开始推流，
 /// 无需平板端做任何额外操作。
 /// </summary>
 public sealed class AdbTunnel : IDisposable
 {
     /// <summary>平板端固定监听的端口（与 docs/PROTOCOL.md 一致）。</summary>
-    public const int DevicePort = 5000;
+    public const int DevicePort = 50000;
 
     private readonly string _adbPath;
     private readonly List<string> _forwardedPorts = new();

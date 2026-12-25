@@ -431,6 +431,28 @@ public sealed class H264Encoder : IDisposable
             api.SetValue(ICodecApi.QualityVsSpeed, 33);
             Log($"[MF] 低延迟 → ON（0x{hrLow:X8}）, B帧=0（0x{hrB:X8}）, HighProfile（0x{hrProf:X8}）, CABAC（0x{hrCabac:X8}）");
 
+            // 把色彩信息写进 **SPS 的 VUI**（全范围 0~255 + BT.709）。
+            //
+            // ⚠️ 这是"平板上画面像蒙了一层雾 / 黑不黑白不白"的根因之一：
+            //    我们把 RGB→YUV 做成全范围（见 ScreenCapture.BgraToNv12），
+            //    但编码器默认往 VUI 里写的是 video_full_range_flag=0（有限范围 16~235），
+            //    而且不声明矩阵 → 解码端默认按 BT.601 有限范围还原。
+            //    解码器一旦信了 VUI，就会把 0~255 的数据再按 16~235 展开 —— 对比度失真。
+            //    安卓端 MediaFormat 里虽然也声明了 FULL/BT709，但 Surface 输出路径
+            //    多数芯片以**码流 VUI** 为准，两边打架时结果因机型而异。
+            //    → 让码流自己说清楚，和安卓端的声明保持一致。
+            //
+            // 值的含义（codecapi.h）：
+            //   NominalRange: 1 = 0~255（全范围）
+            //   ColorPrimaries: 1 = BT.709
+            //   ColorTransfer:  5 = BT.709（eAVEncVideoColorTransfer_709）
+            //   ColorMatrix:    1 = BT.709
+            int hrRange = api.SetValue(ICodecApi.VideoNominalRange, 1);
+            int hrPrim = api.SetValue(ICodecApi.VideoColorPrimaries, 1);
+            int hrXfer = api.SetValue(ICodecApi.VideoColorTransfer, 5);
+            int hrMat = api.SetValue(ICodecApi.VideoColorMatrix, 1);
+            Log($"[MF] VUI 色彩声明 → 全范围(0x{hrRange:X8}) BT.709 原色(0x{hrPrim:X8}) 传输(0x{hrXfer:X8}) 矩阵(0x{hrMat:X8})");
+
             var t = _tuning;
             if (t is null)
             {
@@ -821,9 +843,11 @@ public sealed class H264Encoder : IDisposable
             outType.DeleteItem(MF.MF_MT_YUV_MATRIX);
         }
 
+        // ⚠️ 媒体类型上的色彩属性**不会**进码流（微软编码器不支持对应的 ICodecAPI），
+        //    真正让解码端看到"全范围 + BT.709"的是 SpsVuiPatcher（在 Encode 输出处改 SPS）。
         Log(withColor
-            ? "[MF] 色彩信息已声明：全范围(0~255) + BT.709（解码端按同样规则还原）"
-            : "[MF] 色彩信息未能声明（编码器拒绝），解码端将按默认规则还原");
+            ? "[MF] 输入按全范围(0~255) + BT.709 解释；SPS 的 VUI 由 SpsVuiPatcher 修正为同样的值"
+            : "[MF] 编码器拒绝了媒体类型上的色彩属性（按编码器默认解释输入）；SPS 的 VUI 仍由 SpsVuiPatcher 修正");
 
         // 读回当前输入类型，验证协商结果
         if (_transform.GetInputCurrentType(0, out IntPtr pCur) == 0 && pCur != IntPtr.Zero)
@@ -890,10 +914,13 @@ public sealed class H264Encoder : IDisposable
 
         // 取出一个可用的输出（若有）
         byte[]? result = TryPopOutput();
-        if (result is not null) return result;
+
+        // ⚠️ 修正 SPS 的 VUI（全范围 + BT.709）—— 软件编码器永远写"有限范围"，
+        //    解码端照着还原就会发灰（见 SpsVuiPatcher 的注释）。
+        if (result is not null) return SpsVuiPatcher.PatchAccessUnit(result);
 
         // 本次没有输出，但队列里可能已经排了之前的帧
-        return _pending.Count > 0 ? _pending.Dequeue() : null;
+        return _pending.Count > 0 ? SpsVuiPatcher.PatchAccessUnit(_pending.Dequeue()) : null;
     }
 
     /// <summary>

@@ -78,6 +78,16 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // 提权子进程（启动 / 停止服务）：
+        // 托盘里点「停止服务」时界面往往**不是管理员**，
+        // 直接 sc stop 会「拒绝访问」—— 看起来就是点了没反应。
+        if (e.Args.Any(a => string.Equals(a, ServiceInstaller.ServiceControlWorkerArg,
+                                          StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.Exit(ServiceInstaller.RunServiceControlWorker(e.Args));
+            return;
+        }
+
         // ---- 提权子进程（装 / 卸虚拟 HID 驱动）----
         // 和上面同一个理由：必须在单实例检查之前，跑完就退出，不建窗口。
         // 界面点「安装驱动」时未提权会拉起这个分支（见 VirtualHidDriverInstaller）。

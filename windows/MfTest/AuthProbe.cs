@@ -286,6 +286,11 @@ internal static class AuthProbe
         // 正向对照：**同样的代码路径**用正确配对码必须能连上。
         // 没有这一条的话，"一律拒绝"的坏实现也能让上面两条通过 ——
         // 那样认证就退化成"永远连不上"，而测试却全绿。
+        // 平板验不过 mac_W 时回的是 **AuthFail 帧**（协议规定它不能发 HelloAck）：
+        // 电脑必须立刻失败、分类正确，而且**不能再回一条 AuthFail**
+        rc |= await VerifyPeerAuthFailFrameAsync(ProtocolCodec.AuthResultNotPaired);
+        rc |= await VerifyPeerAuthFailFrameAsync(ProtocolCodec.AuthResultKeyMismatch);
+
         rc |= await VerifyAcceptedAsync();
 
         // 认证完成之前灌进来的业务消息必须被丢掉
@@ -711,6 +716,102 @@ internal static class AuthProbe
         }
 
         try { await tabletTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        listener.Stop();
+        return rc;
+    }
+
+    /// <summary>
+    /// 平板验不过 mac_W 时回的是 **AuthFail 帧**（协议规定它不能发 HelloAck），
+    /// 电脑必须**立刻**失败、给出正确分类，而且**不能再回一条 AuthFail**。
+    ///
+    /// 这条守着 2026-12-24 修的那个缺陷：以前这条帧在 `HandleMessage` 里只被记一行日志，
+    /// 等 HelloAck 的任务永远等不到 → 白等满 5 秒、超时报成"可能版本不匹配"，
+    /// 还会顺手给平板回一条 AuthFail —— 那条走的是"当前流"，一旦监督循环已经拨了
+    /// 下一条连接，它就落到**新连接**上，把刚连上的连接掐掉并让平板再弹一次配对框。
+    /// </summary>
+    private static async Task<int> VerifyPeerAuthFailFrameAsync(byte expectResult)
+    {
+        LinkSession.ResetAuthThrottle();
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var (key, ctx) = TestPairing.Create();
+        await using var pc = new LinkSession { Pairing = ctx };
+
+        bool gotFrameAfterAuthFail = false;
+        var tabletTask = Task.Run(async () =>
+        {
+            using TcpClient t = await listener.AcceptTcpClientAsync();
+            NetworkStream s = t.GetStream();
+
+            await TestPeerIo.WriteFrameAsync(s, MessageType.Ready,
+                                            TestPeerIo.BuildReadyPayload(ProtocolCodec.AuthKindRequired,
+                                                                         TestNonce));
+
+            var hello = await TestPeerIo.ReadFrameAsync(s);
+            if (hello is null) return;
+
+            // 平板验不过 → 回 AuthFail（**不是** HelloAck），然后等着看电脑还会不会回帧
+            await TestPeerIo.WriteFrameAsync(s, MessageType.AuthFail,
+                                             ProtocolCodec.BuildAuthFail(expectResult, "还没配对"));
+
+            try
+            {
+                var extra = await TestPeerIo.ReadFrameAsync(s).WaitAsync(TimeSpan.FromSeconds(2));
+                if (extra is not null) gotFrameAfterAuthFail = true;
+            }
+            catch (Exception)
+            {
+                // 超时 / 连接被关 = 电脑没有再回帧（这是期望行为）
+            }
+        });
+
+        int rc = 0;
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            await pc.ConnectAsync(IPAddress.Loopback, port);
+            Console.WriteLine("[FAIL] 平板回 AuthFail 之后居然连上了");
+            rc = 1;
+        }
+        catch (Exception)
+        {
+            sw.Stop();
+            // HelloAck 的超时是 5 秒；能立刻失败说明 AuthFail 真的结束了等待
+            bool fast = sw.Elapsed < TimeSpan.FromSeconds(3);
+            bool kindOk = pc.LastAuthFailure == (expectResult == ProtocolCodec.AuthResultNotPaired
+                ? LinkSession.AuthFailureKind.NotPaired
+                : LinkSession.AuthFailureKind.KeyMismatch);
+            bool notAuthed = !pc.IsAuthenticated;
+
+            if (fast && kindOk && notAuthed)
+            {
+                Console.WriteLine($"[OK] 平板回 AuthFail：立刻失败（{sw.ElapsedMilliseconds} ms），" +
+                                  $"分类={pc.LastAuthFailure}");
+            }
+            else
+            {
+                Console.WriteLine($"[FAIL] 平板回 AuthFail 后的反应不对 " +
+                                  $"(fast={fast} kind={pc.LastAuthFailure} authed={pc.IsAuthenticated} " +
+                                  $"耗时={sw.ElapsedMilliseconds} ms)");
+                rc = 1;
+            }
+        }
+
+        try { await tabletTask.WaitAsync(TimeSpan.FromSeconds(8)); } catch { }
+
+        if (gotFrameAfterAuthFail)
+        {
+            Console.WriteLine("[FAIL] 平板已经报了认证失败，电脑又回了一条帧（会掐掉下一条连接）");
+            rc = 1;
+        }
+        else
+        {
+            Console.WriteLine("[OK] 电脑没有再回 AuthFail（平板已经知道原因了）");
+        }
+
         listener.Stop();
         return rc;
     }

@@ -131,12 +131,155 @@ public sealed class ScreenLinkWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// 给**当前登录用户**加上"启动 / 停止服务"的权限。
+    ///
+    /// ⚠️ 只给**这一个用户**，不给 "Authenticated Users" ——
+    ///    后者包含网络登录的用户，他们不该能控制这台机器上的服务。
+    ///
+    /// 服务是以 SYSTEM 跑的，改自己的 DACL 没问题。
+    /// （老版本装的服务没有这条 ACE，托盘里的启停会退回到"弹 UAC"。）
+    /// </summary>
+    private void GrantUserServiceControl()
+    {
+        try
+        {
+            string? user = SessionAgentManager.EnumerateSessions()
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s.UserName) &&
+                                     !s.UserName.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                ?.UserName;
+            if (string.IsNullOrWhiteSpace(user)) return;
+
+            // ⚠️ **必须用 SID，不能用账号名**：
+            //    账号名（中文）经命令行传给 sc.exe 会被按 ANSI 码页转换，
+            //    SDDL 解析直接报 1337「指定的账户不存在」。SID 是纯 ASCII，没这个问题。
+            string? sid = ResolveUserSid(user);
+            if (string.IsNullOrWhiteSpace(sid)) return;
+            string account = sid!;
+
+            var (showCode, sd) = RunSc("sdshow ScreenLink");
+            if (showCode != 0 || string.IsNullOrWhiteSpace(sd)) return;
+            if (sd.Contains(account, StringComparison.OrdinalIgnoreCase)) return;   // 已经有了
+
+            // ⚠️ 插进 **DACL 段**（D:(...)）的末尾，不是整个字符串的末尾 ——
+            //    后面还有一段 S:(...)（SACL），插到那儿会得到非法的 SD（1804）。
+            int daclStart = sd.IndexOf("D:(", StringComparison.Ordinal);
+            if (daclStart < 0) return;
+            int daclEnd = sd.IndexOf(')', daclStart);
+            if (daclEnd < 0) return;
+
+            string ace = "(A;;CCLCSWRPWPDTLOCRRC;;;" + account + ")";
+            string newSd = sd.Substring(0, daclEnd + 1) + ace + sd.Substring(daclEnd + 1);
+
+            var (setCode, setOut) = RunSc($"sdset ScreenLink \"{newSd}\"");
+            if (setCode == 0)
+                WriteLog($"已给 {user}（{account}）授予启停服务的权限（托盘菜单不再需要 UAC）");
+            else
+                WriteLog($"授予用户服务控制权限失败: {setOut}");
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"设置用户的服务控制权限失败（不影响投屏）: {ex.Message}");
+        }
+    }
+
+    /// <summary>把账号名解析成 SID（解析不了就返回 null）。</summary>
+    private static string? ResolveUserSid(string userName)
+    {
+        try
+        {
+            var account = new System.Security.Principal.NTAccount(userName);
+            var sid = account.Translate(typeof(System.Security.Principal.SecurityIdentifier))
+                as System.Security.Principal.SecurityIdentifier;
+            return sid?.Value;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>跑一条 sc.exe 命令，返回退出码和输出。</summary>
+    private static (int ExitCode, string Output) RunSc(string args)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p is null) return (-1, "");
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(8000);
+            return (p.ExitCode, (stdout + stderr).Trim());
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 装回服务的「失败恢复」动作：崩溃后 5 秒 / 10 秒 / 30 秒各重启一次。
+    ///
+    /// ⚠️ 必须**每次服务启动都装一遍**：托盘里的「停止服务」会把恢复动作清掉
+    ///    （否则服务被强杀后 SCM 会当成失败，20 秒后又把它拉回来 ——
+    ///    用户看到的就是"点了停止服务，它又自己起来了"）。
+    ///
+    /// 服务是以 SYSTEM 运行的，改自己的恢复配置不需要额外权限。
+    /// </summary>
+    private void ArmFailureRecovery()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = "failure ScreenLink reset= 86400 " +
+                            "actions= restart/5000/restart/10000/restart/30000",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            p?.WaitForExit(5000);
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"设置失败恢复动作失败（不影响功能）: {ex.Message}");
+        }
+    }
+
     private async Task RunAsync(CancellationToken stoppingToken)
     {
         SetupFileLog();
 
         WriteLog($"ScreenLink 服务启动 (Session {Environment.ProcessId})");
         WriteLog($"配置文件: {OptionsStore.ConfigPath}");
+
+        // 装回「失败恢复」动作（服务崩溃后自动拉起来）。
+        //
+        // ⚠️ 「停止服务」时我们会把恢复动作**清掉** —— 否则服务进程被 SCM 强杀后
+        //    会算成"服务失败"，20 秒后又被自动拉起来（用户看到的就是"停不掉"）。
+        //    所以每次启动都要重新装回去。
+        ArmFailureRecovery();
+
+        // 给当前登录用户「启停服务」的权限（托盘菜单要用）。
+        //
+        // ⚠️ 为什么：托盘界面是**服务用用户令牌拉起来的**（托盘图标要出现在
+        //    用户的任务栏里）→ 它没有管理员权限，`sc stop` 会拿到「拒绝访问」。
+        //    以前只能弹 UAC（用户点「否」就变成"点了没反应"）。
+        //    现在给**这一个用户**加一条 ACE（start/stop/change-config）→
+        //    托盘里的启停是秒回、不用 UAC。
+        GrantUserServiceControl();
 
         // ⚠️ 配置损坏被恢复时必须留痕：否则用户只会看到"设置全变了"，
         //    而日志里一条说明都没有（详见 ServiceOptions.Load 的注释）。
@@ -305,8 +448,32 @@ public sealed class ScreenLinkWorker : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
+        // ⚠️ 停止时**先把自己的「失败恢复」动作清掉**。
+        //
+        // 为什么：服务进程里有些常驻线程不会自己退出（会话管理器、UI 宿主……），
+        // `sc stop` 之后 SCM 会等一会儿、然后**强杀**我们 ——
+        // 强杀在 SCM 看来是"服务失败"，于是恢复动作（restart/5000…）
+        // 20 秒后又把它拉起来。用户看到的就是"点了停止服务，它又自己回来了"。
+        //
+        // ⚠️ 只能由**服务自己**清：界面进程没有改这个配置的权限
+        //    （普通用户连 SERVICE_CHANGE_CONFIG 都未必有）。
+        ClearFailureRecovery();
+
         _agents.Dispose();
         await base.StopAsync(cancellationToken);
+    }
+
+    /// <summary>清掉服务的「失败恢复」动作（停止时用，避免被自动拉回来）。</summary>
+    private void ClearFailureRecovery()
+    {
+        try
+        {
+            RunSc("failure ScreenLink reset= 86400 actions= \"\"");
+        }
+        catch (Exception ex)
+        {
+            WriteLog($"清除失败恢复动作失败（服务仍会停止）: {ex.Message}");
+        }
     }
 
     // ---------- 文件日志 ----------
@@ -460,7 +627,10 @@ public sealed class ScreenLinkWorker : BackgroundService
             Target = target,
             LinkMode = _options.LinkMode,
             WifiHost = _options.WifiHost,
-            WifiPort = _options.WifiPort,
+            // ⚠️ 协议端口**一个值管三个方向**（平板 listen / 电脑 listen / 电脑拨号）。
+            WifiPort = _options.Port,
+            IncomingPort = _options.Port,
+            DevicePort = _options.Port,
             DiscoveryPort = _options.DiscoveryPort,
             DiscoveryTimeoutMs = _options.DiscoveryTimeoutMs,
             BroadcastMode = _options.BroadcastMode,
@@ -469,6 +639,11 @@ public sealed class ScreenLinkWorker : BackgroundService
             DeviceIdHex = _options.DeviceId,
             AndroidPackage = _options.AndroidPackage,
             AndroidActivity = _options.AndroidActivity,
+
+            // ⚠️ 要认指定的 USB 设备：机器上同时插着平板和**安卓模拟器**时，
+            //    默认会挑 adb 列表里的第一个（可能是模拟器）→ 连上后发现没装我们的 App
+            //    → 每秒"连上→断开"空转（实测日志里满屏 PeerClosed）。
+            Serial = _options.AndroidSerial,
         };
 
         runner.Log += WriteLog;

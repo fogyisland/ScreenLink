@@ -71,18 +71,26 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     ///
     /// 两种路径的**协议完全相同**，只是连接目标不同：
     ///   * usb  → 走 adb forward，连 127.0.0.1:&lt;隧道端口&gt;；
-    ///   * wifi → 直接连平板在局域网里的 IP:5000（需要先发现）。
+    ///   * wifi → 直接连平板在局域网里的 IP:50000（需要先发现）。
     /// </summary>
     public string LinkMode { get; set; } = "auto";
 
     /// <summary>WiFi 模式下平板的地址；留空 = 自动发现。</summary>
     public string WifiHost { get; set; } = "";
 
-    /// <summary>WiFi 模式下平板监听的端口。</summary>
-    public int WifiPort { get; set; } = 5000;
+    /// <summary>WiFi 模式下平板监听的端口（默认 50000）。</summary>
+    public int WifiPort { get; set; } = 50000;
 
-    /// <summary>局域网自动发现用的 UDP 端口。</summary>
-    public int DiscoveryPort { get; set; } = 5001;
+    /// <summary>局域网自动发现用的 UDP 端口（默认 50001）。</summary>
+    public int DiscoveryPort { get; set; } = 50001;
+
+    /// <summary>
+    /// adb 隧道**目标**端口（平板侧 listen 的那个，必须和 <see cref="WifiPort"/> 一致）。
+    ///
+    /// ⚠️ 以前写死成 5000（<c>AdbTunnel.DevicePort</c>）；现在跟着协议端口走，
+    ///    否则平板改了监听端口、隧道还指着老端口，就成了"连得上但没画面"。
+    /// </summary>
+    public int DevicePort { get; set; } = 50000;
 
     /// <summary>WiFi 模式下最多等多久找平板（毫秒）。</summary>
     public int DiscoveryTimeoutMs { get; set; } = 3000;
@@ -133,7 +141,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public bool AcceptIncoming { get; set; } = true;
 
     /// <summary>接受平板连入的监听端口（与 <see cref="WifiPort"/> 同一个，两边不冲突）。</summary>
-    public int IncomingPort { get; set; } = 5000;
+    public int IncomingPort { get; set; } = 50000;
 
     private TcpListener? _listener;
     private Task<TcpClient?>? _pendingAccept;
@@ -147,7 +155,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     private void EnsureListener()
     {
-        int port = IncomingPort > 0 ? IncomingPort : 5000;
+        int port = IncomingPort > 0 ? IncomingPort : 50000;
 
         if (_listener is null)
         {
@@ -270,7 +278,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             //    当成"另一台"再连一次（平板只接受一条连接，第二条会被拒）。
             try
             {
-                if (client.Client.RemoteEndPoint is IPEndPoint ep) PrimaryAddress = ep.Address.ToString();
+                if (client.Client.RemoteEndPoint is IPEndPoint ep)
+                {
+                    PrimaryAddress = ep.Address.ToString();
+                    PrimaryPort = ep.Port;
+                }
             }
             catch { }
 
@@ -427,6 +439,22 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public string PrimaryAddress { get; private set; } = "";
 
     /// <summary>
+    /// 主平板当前的端口（WiFi 拨号 / 平板主动连入时有效；USB 恒为 0）。
+    ///
+    /// 给代理记「已配对 / 连过的平板」用 —— 只记 IP 不记端口的话，
+    /// 用户做了端口转发（非 5000）之后再从菜单点它就连不上了。
+    /// </summary>
+    public int PrimaryPort { get; private set; }
+
+    /// <summary>
+    /// 当前 USB 链路实际用的 adb 序列号（空 = 现在没走 USB）。
+    ///
+    /// 监督循环里选设备用的是局部变量，外面看不到；托盘「连接到」要靠它
+    /// 才知道"刚才连上的到底是哪台"。
+    /// </summary>
+    public string ActiveSerial { get; private set; } = "";
+
+    /// <summary>
     /// 主平板的 id（空串）。
     ///
     /// 文件传输靠它区分"这是主平板发来的"和"这是某台副屏发来的"。
@@ -548,6 +576,56 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
     /// <summary>主链路最近一次配对认证失败的分类（None = 没失败过）。</summary>
     public LinkSession.AuthFailureKind LastAuthFailure { get; private set; } = LinkSession.AuthFailureKind.None;
+
+    /// <summary>
+    /// 认证失败之后的重连等待（毫秒）。
+    ///
+    /// ⚠️ 为什么单独给这么长的等待：认证失败（平板还没配对 / 配对码不对）时，
+    /// **每 1~5 秒去戳一次平板，平板那边就可能弹一次「配对这台电脑」**。
+    /// 用户看到的不是"这台电脑在重连"，而是"这台电脑一直骚扰我"。
+    /// （2026-12-24 实测：局域网里另一台没配对的电脑每 9 秒拨一次，
+    ///  平板上的配对框就没停过。）
+    ///
+    /// 30 秒：既能让用户输完码很快连上，又不会把平板的弹窗刷成噪音。
+    /// </summary>
+    private const int AuthFailureBackoffMs = 30_000;
+
+    /// <summary>
+    /// 上一轮是不是**因为认证失败**而没连上（而不是网络不通 / 设备不在）。
+    ///
+    /// ⚠️ 读的是 <see cref="LinkSession.LastAuthFailure"/>（**当前这条**），
+    /// 不是本类缓存的 <see cref="LastAuthFailure"/> ——
+    /// 缓存那份只在下一次认证失败时才会更新，会一直"过期"着。
+    /// <see cref="LinkSession"/> 每次 attach 都会把它复位成 None，
+    /// 所以这里读到的就是"最近这轮"的结论。
+    /// </summary>
+    private bool LastAttemptFailedAuth =>
+        _link.LastAuthFailure is LinkSession.AuthFailureKind.NotPaired
+            or LinkSession.AuthFailureKind.KeyMismatch
+            or LinkSession.AuthFailureKind.TooManyAttempts
+            or LinkSession.AuthFailureKind.NotConfigured;
+
+    /// <summary>
+    /// 重连前的等待，**返回下一次该用的退避值**。
+    ///
+    /// 认证失败 → 等 <see cref="AuthFailureBackoffMs"/>（别去骚扰平板）；
+    /// 其它失败 → 原来的退避（500ms → 5s 封顶）。
+    ///
+    /// ⚠️ 不能用 <c>ref</c> 参数：异步方法不允许 ref/in/out 参数。
+    /// </summary>
+    private async Task<int> DelayBeforeRetryAsync(CancellationToken ct, int backoffMs)
+    {
+        if (LastAttemptFailedAuth)
+        {
+            Log?.Invoke("配对认证未通过（平板还没配对 / 配对码不对），" +
+                        $"{AuthFailureBackoffMs / 1000} 秒后再试（不反复去打扰平板）");
+            await Task.Delay(AuthFailureBackoffMs, ct);
+            return backoffMs;
+        }
+
+        await Task.Delay(backoffMs, ct);
+        return Math.Min(backoffMs * 2, 5000);
+    }
 
     /// <summary>
     /// 当前是否有文件传输在进行（我们在发，或者在收）。
@@ -681,6 +759,14 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             // 之前的"坏窗口"记录不再作废。
             if (value.Kind == SourceKind.Window)
                 _badWindows.Remove(value.WindowHandle);
+
+            // 外部（配置 / 平板端 / 一键扩展副屏）换了采集目标 →
+            // "窗口兜底之前投的是哪儿"必须作废，否则 <see cref="TryRecoverToOrigin"/>
+            // 会把用户刚选的屏又换成兜底之前那块。
+            //
+            // 兜底自己切窗口时用 <see cref="_keepFallbackOrigin"/> 保住原目标
+            // （它必须先记住原目标，才能在窗口也抓不到时退回去）。
+            if (!_keepFallbackOrigin) ResetFallbackState();
         }
     }
     private CaptureTarget _target = CaptureTarget.VirtualScreen();
@@ -720,6 +806,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     public event Action<string>? CaptureStalled;
 
+    /// <summary>
+    /// 采集停滞退出（代理自杀让服务重拉）的**宽限截止时刻**。
+    ///
+    /// 改显示分辨率要**重启虚拟屏设备节点** → 那几秒采集必然失败（设备被重置）。
+    /// 不放宽限的话，代理会在切换过程中自杀重启（实测连着重启 3 次）。
+    ///
+    /// 用法：改动显示相关状态之前先把它设成"现在 + 30 秒"。
+    /// </summary>
+    public DateTime CaptureStallGraceUntil { get; set; } = DateTime.MinValue;
+
     /// <summary>"跳过登录界面窗口"这条提示是否已经打过（避免每帧刷屏）。</summary>
     private bool _logonWindowSkippedLogged;
 
@@ -752,8 +848,113 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// <summary>自动退回窗口采集前的原始屏幕/显示器目标，窗口不可用时还原回来。</summary>
     private CaptureTarget? _fallbackOriginTarget;
 
+    /// <summary>
+    /// 兜底切窗口时置 true：别让 <see cref="Target"/> 的 setter 把原目标清掉。
+    ///
+    /// 只在"屏幕全黑 → 改抓前台窗口"那一条路径上、赋值 <see cref="Target"/> 的
+    /// 那一瞬间为 true（try/finally 包住）。
+    /// </summary>
+    private bool _keepFallbackOrigin;
+
+    /// <summary>兜底期间"原目标已经有画面"连续确认了几次。</summary>
+    private int _originRecoverStreak;
+
+    /// <summary>下次探测"原目标有没有画面"的时刻。</summary>
+    private DateTime _nextOriginProbeAt = DateTime.MinValue;
+
+    /// <summary>兜底期间多久探测一次原目标（秒）。</summary>
+    private const int OriginProbeIntervalSeconds = 5;
+
+    /// <summary>
+    /// 连续几次确认原目标有画面才切回去。
+    ///
+    /// 2 次 = 至少隔 <see cref="OriginProbeIntervalSeconds"/> 秒 —— 单次探测可能被
+    /// 冷启动、锁屏动画、切分辨率那一瞬间骗过去，切回去马上又全黑就会来回抖
+    /// （每次切换都要重建编码器 + 平板重建解码器）。
+    /// </summary>
+    private const int OriginRecoverConfirmations = 2;
+
+    /// <summary>"明确选中的屏 / 区域持续全黑"这条提示是否已经打过。</summary>
+    private bool _displayBlankLogged;
+
     /// <summary>采集目标切换的冷却时间（秒）。</summary>
     private const int WindowFallbackCooldownSeconds = 10;
+
+    /// <summary>
+    /// 清掉"窗口兜底"的全部状态。
+    ///
+    /// 采集目标被外部换掉时必须清 —— 否则"回到原目标"的恢复逻辑会把用户刚选的屏
+    /// 又换成兜底之前那块（2026-12-24 实测：副屏黑屏 → 兜底抓窗口 → 用户在平板上
+    /// 重选副屏 → 恢复逻辑又切回旧目标）。
+    /// </summary>
+    private void ResetFallbackState()
+    {
+        _fallbackOriginTarget = null;
+        _originRecoverStreak = 0;
+        _nextOriginProbeAt = DateTime.MinValue;
+        _screenBlankCount = 0;
+        _windowFailCount = 0;
+        _windowBlankCount = 0;
+        _displayBlankLogged = false;
+        _screenCaptureWarned = false;
+        _logonWindowSkippedLogged = false;
+    }
+
+    private static bool IsConsoleSession()
+    {
+        // 只有控制台会话里"某块显示器全黑"才可能是合法内容（空的第二块屏 / 黑壁纸）；
+        // RDP 会话里屏幕 DC 本身可能就是空的，那种情况要保留"改抓窗口"的兜底。
+        //
+        // 判不出来（API 抛异常）一律当"不是控制台会话" —— 保守：宁可多兜底一次，
+        // 也不要因为判错而把一块黑屏当成正常内容一直投着。
+        try
+        {
+            return ScreenCapture.GetCurrentSessionId() == (int)Win32.WTSGetActiveConsoleSessionId();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 窗口兜底期间定期问一句：原来投的那块屏现在有画面了吗？有就切回去。
+    ///
+    /// 为什么需要：退回抓窗口是为了应对"RDP 会话里屏幕 DC 是空的"。
+    /// 但用户随后可能把 RDP 断了 / 屏幕重新亮起来 —— 这时应该切回屏幕，
+    /// 否则会一直停在窗口采集：帧率低（实测 7~8 fps）、投的也不是用户选的那块屏，
+    /// 而且窗口一关就彻底没画面。
+    ///
+    /// 探测用一次性的 GDI 取样（<see cref="ScreenCapture.ProbeRegionLuma"/>），
+    /// **不碰正在跑的采集流水线**；连续 <see cref="OriginRecoverConfirmations"/> 次
+    /// 都有画面才切，避免来回抖。
+    /// </summary>
+    private void TryRecoverToOrigin()
+    {
+        CaptureTarget? origin = _fallbackOriginTarget;
+        if (origin is null) return;
+
+        // 只可能从"屏幕 / 显示器 / 区域"退回窗口；窗口目标没法用屏幕 DC 探测
+        if (origin.Kind == SourceKind.Window) return;
+
+        if (DateTime.UtcNow < _nextOriginProbeAt) return;
+        _nextOriginProbeAt = DateTime.UtcNow.AddSeconds(OriginProbeIntervalSeconds);
+
+        if (ScreenCapture.IsRegionBlank(origin.X, origin.Y, origin.Width, origin.Height))
+        {
+            _originRecoverStreak = 0;
+            return;
+        }
+
+        if (++_originRecoverStreak < OriginRecoverConfirmations) return;
+
+        Log?.Invoke($"屏幕画面已恢复，切回「{origin.Title}」");
+        _originRecoverStreak = 0;
+        _windowFallbackCooldownUntil = DateTime.UtcNow.AddSeconds(WindowFallbackCooldownSeconds);
+
+        // setter 会顺手清掉兜底状态（_keepFallbackOrigin 为 false）
+        Target = origin;
+    }
 
     /// <summary>最后一次成功发出画面的时刻（用于看门狗）。</summary>
     private DateTime? _lastFrameSentAt;
@@ -974,6 +1175,15 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     private double _frameMsEma;
 
     /// <summary>
+    /// 是否允许**自适应降采集分辨率**。
+    ///
+    /// ⚠️ 默认开着（为了凑目标帧率）。但用户明确选了"副屏分辨率"之后**必须关掉** ——
+    ///    否则自适应缩放会为了凑 60fps 把分辨率降回去（实测 100% → 90%），
+    ///    清晰度刚提上来又被压回去，等于白干。
+    /// </summary>
+    public bool AdaptiveScaleEnabled { get; set; } = true;
+
+    /// <summary>
     /// 根据**实测帧率**调整采集分辨率。
     ///
     /// ⚠️ 以前是按"单帧耗时"（采集+编码+发送）判断的 —— 那个值**极不稳定**：
@@ -993,6 +1203,17 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     private void AdjustCaptureScale(double frameMs)
     {
         _frameMsEma = _frameMsEma <= 0 ? frameMs : _frameMsEma * 0.7 + frameMs * 0.3;
+
+        // 用户锁定了采集分辨率（选了副屏分辨率）→ 不许自适应缩放把它降回去
+        if (!AdaptiveScaleEnabled)
+        {
+            if (_captureScale < MaxCaptureScale)
+            {
+                _captureScale = MaxCaptureScale;
+                Log?.Invoke("已锁定采集分辨率（用户选了副屏分辨率），恢复 100% 缩放");
+            }
+            return;
+        }
 
         // 预热期不调整：刚连上时前几帧特别慢（建编码器、分配位图）
         if (_warmupFrames < 30)
@@ -1206,6 +1427,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     public LinkSessionRunner(AdbTunnel adb)
     {
         _adb = adb;
+        // DXGI 复制的诊断（原生崩溃前最后一行日志就靠它定位是哪个输出）
+        DxgiCapture.Trace = msg => Log?.Invoke(msg);
         // 链路级诊断转发到本对象的日志通道 —— Agent 是 WinExe、Service 是 Windows 服务，
         // 两者都没有控制台，以前 LinkSession 里的 Console.WriteLine 全是白写。
         _link.Log += msg => Log?.Invoke(msg);
@@ -1379,7 +1602,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         // ⚠️ **必须关掉监听器**。
         //
         // 以前 StopAsync / DisposeAsync 都不关它 → 停掉自动连接后，
-        // 监听 socket 仍然占着 0.0.0.0:5000：
+        // 监听 socket 仍然占着 0.0.0.0:50000：
         //   * 端口不释放 → 别的实例起不来；
         //   * 进来的连接会被 AcceptAsync 接走，但**没人消费也不释放**
         //     → socket 句柄泄漏。
@@ -1404,7 +1627,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     ///   * <c>wifi</c> —— 只走局域网（UDP 发现 → TCP 直连）；
     ///   * <c>auto</c> —— 插着 USB 就用 USB，没插就找 WiFi。
     ///
-    /// 三条路最后都收敛到"连上平板 5000 端口的 TCP 服务端"，
+    /// 三条路最后都收敛到"连上平板 50000 端口的 TCP 服务端"，
     /// 所以握手、推流、输入回注全部共用一套代码。
     /// </summary>
     private async Task SuperviseAsync(CancellationToken ct)
@@ -1465,8 +1688,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                         continue;   // 推流循环退出后重来
                     }
 
-                    await Task.Delay(backoffMs, ct);
-                    backoffMs = Math.Min(backoffMs * 2, 5000);
+                    backoffMs = await DelayBeforeRetryAsync(ct, backoffMs);
                     continue;
                 }
 
@@ -1477,6 +1699,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 if (string.IsNullOrEmpty(serial))
                 {
                     List<string> devices = await _adb.ListDevicesAsync();
+
+                    // ⚠️ **跳过安卓模拟器**（序列号形如 emulator-5554）：
+                    //    机器上同时插着平板和模拟器时，adb 列表第一个可能是模拟器 ——
+                    //    它上面通常没装我们的 App，连上以后只会"连上→断开"空转
+                    //    （实测日志里满屏 PeerClosed，每秒一轮）。
+                    List<string> physical = devices
+                        .Where(d => !d.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    if (physical.Count > 0) devices = physical;
+
                     if (devices.Count == 0)
                     {
                         // 设备（USB）掉线了 —— 记下来。
@@ -1484,6 +1716,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                         // 拔插 USB 是用户明确表达的"重新开始"。
                         _deviceDisappeared = true;
                         AdbDeviceName = "";
+                        ActiveSerial = "";
 
                         // auto 模式：USB 没有就看 WiFi 有没有。
                         // 这正是"拔了线画面还在"的实现（用户最先问的就是这个）。
@@ -1503,7 +1736,17 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                                 : "等待安卓设备接入 USB…（插上后自动投屏）");
                             loggedNoDevice = true;
                         }
-                        await Task.Delay(1000, ct);
+                        // ⚠️ 这里是 auto 模式"USB 不在 → 试 WiFi"那条路：
+                        //    认证失败时同样要等 30 秒（每 1 秒去戳一次，
+                        //    平板那边就可能弹一次「配对这台电脑」）。
+                        if (LastAttemptFailedAuth)
+                        {
+                            backoffMs = await DelayBeforeRetryAsync(ct, backoffMs);
+                        }
+                        else
+                        {
+                            await Task.Delay(1000, ct);
+                        }
                         continue;
                     }
                     loggedNoDevice = false;
@@ -1519,7 +1762,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     }
                 }
 
-                // 2. 启动平板端应用（若未运行），保证 5000 端口有人监听
+                // 2. 启动平板端应用（若未运行），保证 50000 端口有人监听
                 //
                 // ⚠️ 但用户**在平板上点了「完全退出」**的话就不能再拉起来了 ——
                 // 否则"退出"会被立刻撤销（用户反馈：退出后又被自动拉起来）。
@@ -1565,8 +1808,9 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 try { await _adb.LaunchAndroidAppAsync(serial, AndroidPackage, AndroidActivity); } catch { /* 忽略 */ }
 
                 // 3. 建立 USB 隧道
-                int localPort = await _adb.CreateForwardAsync(serial);
+                int localPort = await _adb.CreateForwardAsync(serial, DevicePort);
                 ActiveTransport = "usb";
+                ActiveSerial = serial ?? "";
 
                 // ⚠️ **这是唯一**把 IsUsbTransport 置 true 的地方。
                 //    adb forward 的本地端是 127.0.0.1，局域网里谁也连不进来，
@@ -1627,8 +1871,8 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     Log?.Invoke($"连接中断: {ex.Message}，等待设备或自动重连…");
             }
 
-            try { await Task.Delay(backoffMs, ct); } catch (OperationCanceledException) { break; }
-            backoffMs = Math.Min(backoffMs * 2, 5000);
+            try { backoffMs = await DelayBeforeRetryAsync(ct, backoffMs); }
+            catch (OperationCanceledException) { break; }
         }
     }
 
@@ -1662,7 +1906,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
         // 地址允许写成 `host:port` —— 跨网段时用户常常做端口转发，
         // 目标端口不是 5000（见 HostPort.Parse 的注释）。
         string host = (WifiHost ?? "").Trim();
-        int port = WifiPort > 0 ? WifiPort : 5000;
+        int port = WifiPort > 0 ? WifiPort : 50000;
 
         if (!string.IsNullOrEmpty(host))
         {
@@ -1680,7 +1924,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             // 广播发现期间也要盯着监听 socket —— 否则平板主动连进来
             // 要等发现超时（3 秒）才被接住，用户会觉得"点了没反应"。
             Task<LanDiscovery.FoundTablet?> discover = LanDiscovery.DiscoverAsync(
-                DiscoveryPort > 0 ? DiscoveryPort : 5001,
+                DiscoveryPort > 0 ? DiscoveryPort : 50001,
                 DiscoveryTimeoutMs > 0 ? DiscoveryTimeoutMs : 3000,
                 null, ct);
 
@@ -1769,7 +2013,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 Log?.Invoke($"WiFi 连接 {addr}:{port} 失败（{firstEx.Message}），尝试局域网自动发现…");
                 _link.Disconnect();
                 var fallback = await LanDiscovery.DiscoverAsync(
-                    DiscoveryPort > 0 ? DiscoveryPort : 5001,
+                    DiscoveryPort > 0 ? DiscoveryPort : 50001,
                     DiscoveryTimeoutMs > 0 ? DiscoveryTimeoutMs : 3000,
                     null, ct);
                 if (fallback is null || string.IsNullOrEmpty(fallback.Address))
@@ -1792,6 +2036,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
             connectedOnce = true;
             // 记下主平板的地址 —— 广播时要把它从副屏名单里排除掉
             PrimaryAddress = addr.ToString();
+            PrimaryPort = port;
             Log?.Invoke($"已连接平板端，开始推流（WiFi {addr}:{port}）");
             // WiFi 模式下不一定有 adb，平板分辨率靠平板端自己上报（Ready 消息）
             await SendSessionListAsync(ct);
@@ -1928,6 +2173,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
                 if (Target.Kind == SourceKind.Window)
                 {
+                    // 兜底期间定期看看原目标有没有恢复（有画面就切回去）。
+                    // 切回去了就下一轮再采 —— 这一轮还按窗口采会白发一帧旧画面。
+                    TryRecoverToOrigin();
+                    if (Target.Kind != SourceKind.Window) continue;
+
                     nv12 = _capture.CaptureWindow(Target.WindowHandle, out w, out h, limW, limH, _captureScale);
 
                     // ⚠️ 窗口采集失败时**必须能退回去**（这是本次断链的根因）。
@@ -2018,10 +2268,32 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     if (frameIsBlank)
                         _screenBlankCount++;
                     else if (nv12 is not null && w > 0 && h > 0)
+                    {
                         _screenBlankCount = 0;
+                        // 画面恢复了 → 下次再遇到"屏幕全黑"时允许再提示一次
+                        _screenCaptureWarned = false;
+                    }
 
                     // 必须连续多帧真的全黑才判定为远程桌面会话限制（避免切屏/冷启动偶发 1 帧全黑误切换）
-                    bool treatAsBlank = _screenBlankCount >= 15 || SimulateBlankCapture;
+                    bool mightBeBlank = _screenBlankCount >= 15 || SimulateBlankCapture;
+
+                    // 采集目标是**明确选中的某块显示器 / 自定义区域**、而且我们跑在**控制台会话**里时，
+                    // 全黑是**合法内容**：空的第二块屏、黑壁纸、全屏黑的应用、熄屏后还没重绘的虚拟屏……
+                    //
+                    // ⚠️ 这时绝不能当成"远程桌面会话抓不到画面"改抓前台窗口 ——
+                    // 那是"平板上的副屏凭空消失"的直接原因（2026-12-24 实测）：
+                    //   副屏黑 → 采集目标被换成窗口 → StreamConfig.displayIndex 变成 -1
+                    //   → 平板把副屏勾选"纠正"回整个桌面 → 用户看到的就是副屏没了，
+                    //     而且再也回不来（窗口一直能抓到，兜底没有回头路）。
+                    //
+                    // ⚠️ 只在控制台会话里放宽：RDP 会话里屏幕 DC 本身可能就是空的，
+                    //    那种情况下"改抓窗口"是必要的兜底，不能一起禁掉。
+                    //    （IsConsoleSession 有两次 P/Invoke，所以只在真的连续全黑时才问。）
+                    bool explicitArea = mightBeBlank
+                                        && (Target.Kind == SourceKind.Monitor || Target.Kind == SourceKind.Region)
+                                        && IsConsoleSession();
+
+                    bool treatAsBlank = !explicitArea && mightBeBlank;
 
                     // 安全桌面（锁屏/登录界面）上画面偏黑是**正常内容**，不能退回抓窗口。
                     //
@@ -2074,18 +2346,36 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                             if (pick is not null)
                             {
                                 Log?.Invoke($"采集目标改为: {pick.Title} ({pick.Width}×{pick.Height})");
+
+                                // 记住兜底之前投的是哪儿：窗口也抓不到时退回去，
+                                // 屏幕恢复有画面了也切回去（TryRecoverToOrigin）。
                                 _fallbackOriginTarget = Target;
+                                _originRecoverStreak = 0;
+                                _nextOriginProbeAt =
+                                    DateTime.UtcNow.AddSeconds(OriginProbeIntervalSeconds);
                                 _screenBlankCount = 0;
-                                Target = new CaptureTarget
+
+                                // ⚠️ 必须让 setter 知道"这是兜底自己切的"——
+                                // 否则它会把刚记住的原目标清掉（见 Target 的 setter）。
+                                _keepFallbackOrigin = true;
+                                try
                                 {
-                                    Kind = SourceKind.Window,
-                                    WindowHandle = pick.Handle,
-                                    X = pick.Left,
-                                    Y = pick.Top,
-                                    Width = pick.Width,
-                                    Height = pick.Height,
-                                    Title = pick.Title,
-                                };
+                                    Target = new CaptureTarget
+                                    {
+                                        Kind = SourceKind.Window,
+                                        WindowHandle = pick.Handle,
+                                        X = pick.Left,
+                                        Y = pick.Top,
+                                        Width = pick.Width,
+                                        Height = pick.Height,
+                                        Title = pick.Title,
+                                    };
+                                }
+                                finally
+                                {
+                                    _keepFallbackOrigin = false;
+                                }
+
                                 _targetChanged = true;
                                 _windowFallbackCooldownUntil =
                                     DateTime.UtcNow.AddSeconds(WindowFallbackCooldownSeconds);
@@ -2096,6 +2386,23 @@ public sealed class LinkSessionRunner : IAsyncDisposable
 
                     // 画面恢复正常 → 下次再遇到登录界面窗口时允许再提示一次
                     if (!treatAsBlank) _logonWindowSkippedLogged = false;
+
+                    // 明确选中的屏 / 区域持续全黑：只提示一次，**不换采集目标**
+                    // （换了就等于"副屏消失"，见上面 explicitArea 的说明）。
+                    if (explicitArea && _screenBlankCount >= 15)
+                    {
+                        if (!_displayBlankLogged)
+                        {
+                            _displayBlankLogged = true;
+                            Log?.Invoke($"「{Target.Title}」画面持续全黑" +
+                                        "（空的第二块屏 / 黑壁纸 / 熄屏后还没重绘的虚拟屏都算正常），" +
+                                        "保持投这块屏，不改抓窗口");
+                        }
+                    }
+                    else if (_screenBlankCount == 0)
+                    {
+                        _displayBlankLogged = false;
+                    }
                 }
             }
             catch (Exception ex)
@@ -2134,7 +2441,11 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 // 自己修不了 —— 退出，让服务在**当前**的控制台会话里重新拉起我们。
                 if (_captureFailStreak == 0) _captureFailSince = DateTime.UtcNow;
                 _captureFailStreak++;
-                if ((DateTime.UtcNow - _captureFailSince).TotalSeconds >= CaptureStallExitSeconds)
+
+                // 维护窗口内不自杀（见 CaptureStallGraceUntil 的说明）
+                bool inGrace = DateTime.UtcNow < CaptureStallGraceUntil;
+
+                if (!inGrace && (DateTime.UtcNow - _captureFailSince).TotalSeconds >= CaptureStallExitSeconds)
                 {
                     Log?.Invoke($"采集连续失败 {(DateTime.UtcNow - _captureFailSince).TotalSeconds:F0} 秒，" +
                                 $"退出代理让服务在当前控制台会话里重新拉起" +
@@ -2601,7 +2912,7 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                 }
 
                 var found = await LanDiscovery.DiscoverAllAsync(
-                    DiscoveryPort > 0 ? DiscoveryPort : 5001,
+                    DiscoveryPort > 0 ? DiscoveryPort : 50001,
                     1500, null, ct);
 
                 if (found.Count > 0)
@@ -2750,23 +3061,26 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// 判据：这一轮发现里没有它了，而且它当前也是断开的 —— 那就是
     /// 「平板关机 / 离开 WiFi 了」，留着只会让列表里挂一个僵尸。
     /// </summary>
-    private Task PruneDeadPeersAsync(List<LanDiscovery.FoundTablet> found)
+    private async Task PruneDeadPeersAsync(List<LanDiscovery.FoundTablet> found)
     {
+        List<TabletPeer> dead;
         lock (_peersLock)
         {
-            var dead = _peers.Where(p =>
+            // ⚠️ 锁里只做"挑出来 + 移出列表"；释放要放到锁外面 await
+            //   （以前在 lock 里 .GetAwaiter().GetResult() —— 跑在无线程上下文的线程上才没死锁）
+            dead = _peers.Where(p =>
                 !p.Connected &&
                 p.ConnectCts is null &&
                 !found.Any(f => string.Equals(f.Address, p.Address, StringComparison.OrdinalIgnoreCase))
             ).ToList();
 
             foreach (var p in dead) _peers.Remove(p);
-            foreach (var p in dead)
-            {
-                try { p.Link.DisposeAsync().GetAwaiter().GetResult(); } catch { }
-            }
         }
-        return Task.CompletedTask;
+
+        foreach (var p in dead)
+        {
+            try { await p.Link.DisposeAsync(); } catch { }
+        }
     }
 
     /// <summary>

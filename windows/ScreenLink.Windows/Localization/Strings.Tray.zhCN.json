@@ -5,10 +5,37 @@
   "Tray_Status_Starting": "正在启动…",
 
   "Tray_Menu_ShowMain": "显示主窗口（设置 + 日志）",
+  "Tray_Menu_Extend": "转换为辅助屏幕（USB-C）",
+  "Tray_Menu_Connect": "连接到",
   "Tray_Menu_OpenLogs": "打开日志目录",
   "Tray_Menu_AutoStart": "开机自启（登录后自动驻留托盘）",
   "Tray_Menu_Install": "安装服务…",
   "Tray_Menu_StartSvc": "启动服务",
   "Tray_Menu_StopSvc": "停止服务",
-  "Tray_Menu_Exit": "退出"
+  "Tray_Menu_Exit": "退出",
+
+  "Tray_Balloon_Title": "ScreenLink",
+
+  "Tray_Connect_Scanning": "正在扫描…",
+  "Tray_Connect_None": "没有找到平板",
+  "Tray_Connect_Section_Paired": "已配对 / 连过的平板",
+  "Tray_Connect_Section_Usb": "USB 设备",
+  "Tray_Connect_Section_Lan": "局域网里的平板",
+  "Tray_Connect_Detail_Usb": "USB · 序列号 {0}",
+  "Tray_Connect_Detail_Wifi": "WiFi · {0}:{1}",
+  "Tray_Connect_Working": "正在连接 {0}…",
+  "Tray_Connect_Ok": "已连接 {0}",
+  "Tray_Connect_Fail": "暂未连上 {0}，请查看日志",
+
+  "Tray_Extend_InstallingVdd": "正在安装内置虚拟显示器驱动…",
+  "Tray_Extend_Working": "正在切换为扩展副屏…",
+  "Tray_Extend_Ok": "已切换为扩展副屏：{0}",
+  "Tray_Extend_Fail": "未能切换为扩展副屏：{0}",
+  "Tray_Extend_NoAgent": "代理还没起来",
+  "Tray_Extend_NoSecondary": "系统里仍然只有 1 块屏",
+
+  "Tray_Service_NotInstalled": "还没安装服务，先在主窗口里安装",
+
+  "Tray_Log_ConnectTargetSaved": "托盘「连接到」：连接目标已改为 {0}（以后自动连接都走它）",
+  "Tray_Log_ConnectFailed": "托盘「连接到」失败：{0}"
 }

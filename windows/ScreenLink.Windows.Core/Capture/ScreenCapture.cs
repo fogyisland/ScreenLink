@@ -361,6 +361,18 @@ public sealed class ScreenCapture : IDisposable
         return IsBlankLuma(nv12, ySize);
     }
 
+    /// <summary>
+    /// 判定"全黑"的平均亮度阈值（0~255）。
+    ///
+    /// ⚠️ 帧判定（<see cref="IsBlankLuma"/>）和区域探测（<see cref="IsRegionBlank"/>）
+    /// 必须用**同一个**阈值，否则会出现"探针说这块屏有画面、采集循环说全黑"
+    /// 这种自相矛盾的状态（那会让恢复逻辑来回切）。
+    /// </summary>
+    private const int BlankLumaThreshold = 4;
+
+    /// <summary>区域探测的取样块边长（像素）。</summary>
+    private const int ProbePatch = 32;
+
     private static bool IsBlankLuma(byte[] nv12, int ySize)
     {
         if (ySize <= 0) return true;
@@ -371,7 +383,106 @@ public sealed class ScreenCapture : IDisposable
             sum += nv12[i];
             n++;
         }
-        return n == 0 || sum / n < 4;
+        return n == 0 || sum / n < BlankLumaThreshold;
+    }
+
+    /// <summary>
+    /// 一次性探测某块桌面区域的平均亮度（0~255），**不走采集流水线**。
+    ///
+    /// 用途：窗口兜底期间每隔几秒问一次"原来投的那块屏现在有画面了吗"，
+    /// 有就切回去（见 <c>LinkSessionRunner.TryRecoverToOrigin</c>）。
+    ///
+    /// ⚠️ 为什么必须是一次性的 GDI BitBlt、而不是复用 <see cref="ScreenCapture"/> 实例：
+    /// 实例背后是 DXGI 桌面复制 + 多线程流水线，采一次别的区域/尺寸会把它整个重置，
+    /// 正在推流的画面会卡一下。五个 32×32 的取样块只要 ~1 ms，代价可以忽略。
+    ///
+    /// 取样点：中心 + 四象限中心。返回 -1 = 探测失败（拿不到屏幕 DC / 区域无效）。
+    /// </summary>
+    public static int ProbeRegionLuma(int x, int y, int width, int height)
+    {
+        if (width <= 0 || height <= 0) return -1;
+
+        IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero) return -1;
+
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr bmp = IntPtr.Zero;
+        IntPtr old = IntPtr.Zero;
+        try
+        {
+            memDc = Win32.CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) return -1;
+
+            int patchW = Math.Min(ProbePatch, width);
+            int patchH = Math.Min(ProbePatch, height);
+
+            bmp = Win32.CreateCompatibleBitmap(screenDc, patchW, patchH);
+            if (bmp == IntPtr.Zero) return -1;
+            old = Win32.SelectObject(memDc, bmp);
+
+            var info = new Win32.BITMAPINFO
+            {
+                biSize = Marshal.SizeOf<Win32.BITMAPINFO>(),
+                biWidth = patchW,
+                biHeight = -patchH,      // 负数 = 自上而下（和采集路径一致）
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,
+            };
+            var buf = new byte[patchW * patchH * 4];
+
+            long sum = 0;
+            long count = 0;
+
+            for (int i = 0; i < 5; i++)
+            {
+                double fx = i switch { 0 => 0.5, 1 => 0.25, 2 => 0.75, 3 => 0.25, _ => 0.75 };
+                double fy = i switch { 0 => 0.5, 1 => 0.25, 2 => 0.25, 3 => 0.75, _ => 0.75 };
+
+                int px = x + (int)((width - patchW) * fx);
+                int py = y + (int)((height - patchH) * fy);
+
+                if (!Win32.BitBlt(memDc, 0, 0, patchW, patchH, screenDc, px, py, Win32.SRCCOPY))
+                    continue;
+
+                int lines = Win32.GetDIBits(memDc, bmp, 0, (uint)patchH, buf, ref info,
+                                            (uint)Win32.DIB_RGB_COLORS);
+                if (lines <= 0) continue;
+
+                for (int p = 0; p < patchW * patchH * 4; p += 4)
+                {
+                    sum += buf[p] + buf[p + 1] + buf[p + 2];
+                    count += 3;
+                }
+            }
+
+            return count == 0 ? -1 : (int)(sum / count);
+        }
+        catch
+        {
+            // 探测只是辅助手段：失败一律当"没探到"，绝不能让它把推流打断。
+            return -1;
+        }
+        finally
+        {
+            if (old != IntPtr.Zero) Win32.SelectObject(memDc, old);
+            if (bmp != IntPtr.Zero) Win32.DeleteObject(bmp);
+            if (memDc != IntPtr.Zero) Win32.DeleteDC(memDc);
+            Win32.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    /// <summary>
+    /// 某块桌面区域现在是不是"全黑"（阈值与帧判定一致）。
+    ///
+    /// ⚠️ 探测失败（<see cref="ProbeRegionLuma"/> 返回 -1）按"没有画面"处理 ——
+    /// 绝不能因为探测失败就认为画面恢复了，那会把用户从能看的窗口采集
+    /// 切回一块抓不到画面的屏。
+    /// </summary>
+    public static bool IsRegionBlank(int x, int y, int width, int height)
+    {
+        int luma = ProbeRegionLuma(x, y, width, height);
+        return luma < 0 || luma < BlankLumaThreshold;
     }
 
     /// <summary>

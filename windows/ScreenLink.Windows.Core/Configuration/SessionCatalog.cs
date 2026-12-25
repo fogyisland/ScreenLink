@@ -379,9 +379,16 @@ public static class SessionCatalog
                 HasInactiveDisplay = hasInactiveDisplay,
                 VirtualDisplayName = virtualDisplayName ?? "",
             };
-            File.WriteAllText(HealthPath, JsonSerializer.Serialize(h, JsonOptions));
+            // ⚠️ **原子写**：代理每秒写一次、界面每秒读一次。直接 WriteAllText 的话，
+            //    界面有概率读到写了一半的 JSON → 反序列化失败 → _lastHealth 瞬时为 null
+            //    → 副屏按钮状态闪一下、"切换超时"误判。先写 .tmp 再改名，改名是原子的。
+            string tmp = HealthPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(h, JsonOptions));
+            // overwrite:true = MoveFileEx(REPLACE_EXISTING)。目标正被界面读着（没给 share-delete）
+            // 时会失败 → 抛到外层 catch，下一秒再写，不会留下坏文件。
+            File.Move(tmp, HealthPath, overwrite: true);
         }
-        catch { /* 忽略 */ }
+        catch { /* 健康文件只是诊断/界面状态，写失败不影响投屏 */ }
     }
 
     /// <summary>读健康状态；没有或已过期返回 null。</summary>

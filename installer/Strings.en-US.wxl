@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  English UI strings for the ScreenLink installer.
+
+  Every string the wizard shows lives here; the authoring refers to them
+  with [!StringId].  Localizable="yes" is required.
+-->
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US">
+  <String Id="BtnBack" Value="&lt; &amp;Back" Localizable="yes" />
+  <String Id="BtnCancel" Value="Cancel" Localizable="yes" />
+  <String Id="BtnFinish" Value="&amp;Finish" Localizable="yes" />
+  <String Id="BtnInstall" Value="&amp;Install" Localizable="yes" />
+  <String Id="BtnNext" Value="&amp;Next &gt;" Localizable="yes" />
+  <String Id="BtnNo" Value="&amp;Continue" Localizable="yes" />
+  <String Id="BtnYes" Value="&amp;Cancel Setup" Localizable="yes" />
+  <String Id="CancelText" Value="Are you sure you want to cancel ScreenLink Setup&#x0A;? No partial installation will remain." Localizable="yes" />
+  <String Id="CancelTitle" Value="Cancel Setup?" Localizable="yes" />
+  <String Id="DesktopShortcut" Value="Create a desktop shortcut" Localizable="yes" />
+  <String Id="Options_InstallVdd" Value="Install the virtual display driver (use the tablet as an extended Windows display — recommended)" Localizable="yes" />
+  <String Id="Options_InstallHid" Value="Install the virtual HID driver (allows typing on the Windows sign-in screen; otherwise simulated keys are used)" Localizable="yes" />
+  <String Id="DialogTitle" Value="ScreenLink Setup" Localizable="yes" />
+  <String Id="DlgFont" Value="Segoe UI" Localizable="yes" />
+  <String Id="DowngradeError" Value="A newer version of ScreenLink is already installed. Uninstall the newer version before installing this one." Localizable="yes" />
+  <String Id="ExitCardNote" Value="Tip: check Connection Mode in Settings to confirm&#x0A;pairing and port, then enter the pairing code&#x0A;on the tablet to start streaming." Localizable="yes" />
+  <String Id="ExitCardTitle" Value="Installed Location" Localizable="yes" />
+  <String Id="ExitDescription" Value="ScreenLink has been installed and is ready to use from&#x0A;the Start Menu or Desktop shortcut." Localizable="yes" />
+  <String Id="ExitDescriptionUninstall" Value="ScreenLink has been removed from this computer. Your settings,&#x0A;logs and pairing records are kept, so a reinstall&#x0A;continues where you left off." Localizable="yes" />
+  <String Id="ExitLaunchApp" Value="Launch ScreenLink when setup exits" Localizable="yes" />
+  <String Id="ExitTitle" Value="Installation Complete" Localizable="yes" />
+  <String Id="ExitTitleRepair" Value="Repair Complete" Localizable="yes" />
+  <String Id="ExitTitleUninstall" Value="Uninstall Complete" Localizable="yes" />
+  <String Id="ExtraHeading" Value="Additional tasks" Localizable="yes" />
+  <String Id="FatalDescription" Value="ScreenLink Setup ended prematurely due to an error.&#x0A;Your system has not been modified. Run the installer&#x0A;again to retry." Localizable="yes" />
+  <String Id="FatalTitle" Value="Setup Ended Prematurely" Localizable="yes" />
+  <String Id="LicenseAccept" Value="I have read and accept the terms of the License Agreement" Localizable="yes" />
+  <String Id="LicenseHint" Value="Accept the license agreement above to enable the Next button." Localizable="yes" />
+  <String Id="LicenseSubtitle" Value="Step 1 of 3  ·  Please review the terms before installing ScreenLink" Localizable="yes" />
+  <String Id="LicenseTitle" Value="License Agreement" Localizable="yes" />
+  <String Id="MaintenanceBody" Value="Choose whether to repair the existing installation or remove ScreenLink." Localizable="yes" />
+  <String Id="MaintenanceNote" Value="Repair revalidates program files and rebuilds shortcuts. It does not&#x0A;touch your settings, pairing records or logs. Uninstall also keeps&#x0A;them by default, so a reinstall continues where you left off." Localizable="yes" />
+  <String Id="MaintenanceSubtitle" Value="Version [ProductVersion] is already installed on this computer" Localizable="yes" />
+  <String Id="MaintenanceTitle" Value="Maintain ScreenLink" Localizable="yes" />
+  <String Id="OptionsSubtitle" Value="Step 2 of 3  ·  Choose the install scope (current user or whole computer) and shortcuts" Localizable="yes" />
+  <String Id="OptionsTitle" Value="Installation Options" Localizable="yes" />
+  <String Id="ProductDescription" Value="ScreenLink - cast your Windows desktop to an Android tablet and use it as a touch-enabled second screen." Localizable="yes" />
+  <String Id="ProgressActCopyFiles" Value="Copying new program files..." Localizable="yes" />
+  <String Id="ProgressActCost" Value="Computing space requirements..." Localizable="yes" />
+  <String Id="ProgressActInit" Value="Preparing installation..." Localizable="yes" />
+  <String Id="ProgressActPublish" Value="Finalizing setup..." Localizable="yes" />
+  <String Id="ProgressActRegister" Value="Registering ScreenLink..." Localizable="yes" />
+  <String Id="ProgressActRegistry" Value="Writing configuration entries..." Localizable="yes" />
+  <String Id="ProgressActRemoveFiles" Value="Removing program files..." Localizable="yes" />
+  <String Id="ProgressActRemoveRegistry" Value="Removing configuration entries..." Localizable="yes" />
+  <String Id="ProgressActRemoveShortcuts" Value="Removing shortcuts..." Localizable="yes" />
+  <String Id="ProgressActShortcuts" Value="Creating shortcuts..." Localizable="yes" />
+  <String Id="ProgressActUpgrade" Value="Replacing previous version..." Localizable="yes" />
+  <String Id="ProgressActValidate" Value="Validating installation settings..." Localizable="yes" />
+  <String Id="ProgressBody" Value="Copying application files and configuring shortcuts. This usually takes 1-2 minutes." Localizable="yes" />
+  <String Id="ProgressNote" Value="Please do not close this window until the operation finishes." Localizable="yes" />
+  <String Id="ProgressStatusLabel" Value="Status:" Localizable="yes" />
+  <String Id="ProgressSubtitle" Value="Please wait while Windows Installer applies your changes" Localizable="yes" />
+  <String Id="ProgressTitle" Value="Installing ScreenLink" Localizable="yes" />
+  <String Id="ReadyBody" Value="Review the installation summary below. Click Back to change any option, or click Install&#x0A;to begin." Localizable="yes" />
+  <String Id="ReadyCardTitle" Value="Installation Summary" Localizable="yes" />
+  <String Id="ReadyDataLabel" Value="Data folder:" Localizable="yes" />
+  <String Id="ReadyDataMachine" Value="%ProgramData%\ScreenLink (shared by all users)" Localizable="yes" />
+  <String Id="ReadyDataUser" Value="Inside install folder (portable backup)" Localizable="yes" />
+  <String Id="ReadyNote" Value="Installation typically completes in 1-2 minutes. Existing settings and pairing records are not overwritten." Localizable="yes" />
+  <String Id="ReadyPathLabel" Value="Install folder:" Localizable="yes" />
+  <String Id="ReadyScopeLabel" Value="Install scope:" Localizable="yes" />
+  <String Id="ReadyScopeMachine" Value="For this whole computer (registers a Windows service)" Localizable="yes" />
+  <String Id="ReadyScopeUser" Value="Current user only (no elevation needed)" Localizable="yes" />
+  <String Id="ReadyShortcutLabel" Value="Shortcuts:" Localizable="yes" />
+  <String Id="ReadyShortcutStartOnly" Value="Start Menu only" Localizable="yes" />
+  <String Id="ReadyShortcutWithDesktop" Value="Start Menu and Desktop" Localizable="yes" />
+  <String Id="ReadySubtitle" Value="Step 3 of 3  ·  Review your settings before copying files" Localizable="yes" />
+  <String Id="ReadyTitle" Value="Ready to Install" Localizable="yes" />
+  <String Id="ReadyUacNote" Value="Administrator confirmation (UAC) will appear when you pick &quot;for this whole computer&quot; and click Install." Localizable="yes" />
+  <String Id="RepairOption" Value="Repair existing installation — reinstall missing files and shortcuts (keeps settings and pairing records)" Localizable="yes" />
+  <String Id="ScopeDescEveryone" Value="Registers a Windows service that starts with the machine; settings and pairing records are shared." Localizable="yes" />
+  <String Id="ScopeDescJustMe" Value="Portable: settings and logs stay inside the install folder; no system service." Localizable="yes" />
+  <String Id="ScopeEveryone" Value="Install for this whole computer (Program Files, registers a service, Administrator rights required)" Localizable="yes" />
+  <String Id="ScopeHeading" Value="Install scope" Localizable="yes" />
+  <String Id="ScopeJustMe" Value="Install just for me (Recommended — no administrator rights required)" Localizable="yes" />
+  <String Id="ScopeNote" Value="Same app either way; &quot;this whole computer&quot; asks for admin rights (UAC) and registers a Windows service." Localizable="yes" />
+  <String Id="ScopePathEveryone" Value="Folder:" Localizable="yes" />
+  <String Id="ScopePathJustMe" Value="Folder:" Localizable="yes" />
+  <String Id="ServiceDescription" Value="Casts the Windows desktop to an Android tablet, which acts as a touch-enabled second screen." Localizable="yes" />
+  <String Id="ServiceDisplayName" Value="ScreenLink Secondary Display Service" Localizable="yes" />
+  <String Id="UninstallOption" Value="Uninstall ScreenLink — remove the application, service and shortcuts" Localizable="yes" />
+  <String Id="UserExitDescription" Value="ScreenLink Setup was cancelled before completion. Your&#x0A;system has not been modified. Run the installer again&#x0A;whenever you are ready." Localizable="yes" />
+  <String Id="UserExitTitle" Value="Setup Interrupted" Localizable="yes" />
+  <String Id="WelcomeBody" Value="Cast your Windows desktop to an Android tablet: it becomes a&#x0A;second screen with touch and keyboard input, and files&#x0A;move both ways." Localizable="yes" />
+  <String Id="WelcomeCardTitle" Value="What ScreenLink includes" Localizable="yes" />
+  <String Id="WelcomeFeatures" Value="·  USB or WiFi, with automatic discovery on the LAN&#x0A;·  H.264 hardware-accelerated streaming, 1:1 native pixels on the tablet&#x0A;·  Touch and keyboard return, optional virtual HID driver to bypass UIPI&#x0A;·  The tablet becomes an extended secondary display for your desktop" Localizable="yes" />
+  <String Id="WelcomeNote" Value="Setup takes about one minute. Pairing codes, settings and logs&#x0A;stay strictly on this machine." Localizable="yes" />
+  <String Id="WelcomeSubtitle" Value="Setup Wizard  ·  Version [ProductVersion]" Localizable="yes" />
+  <String Id="WelcomeTitle" Value="ScreenLink" Localizable="yes" />
+
+</WixLocalization>
