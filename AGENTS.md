@@ -395,6 +395,56 @@ foreach($b in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$btn
 - **`Storyboard.SetTargetProperty` 要 `PropertyPath`，不是 `DependencyProperty`** ——
   `new System.Windows.PropertyPath(UIElement.OpacityProperty)`。
 
+### 4.5 设置锁 + 配置加密（2026-12-25 新增）
+
+**要解决的问题**：任何本机登录用户双击 `ScreenLink.exe` 都能打开界面改配置；
+配置目录对**所有登录用户**是 Modify（原来 ACL 里那条 Modify 是给每个人的），
+绕过界面直接改配置文件也行。而 `screenlink.json` 里**明文**躺着配对码、deviceId、
+共享目录、auto-logon 相关项 —— 拿到这个文件就能连上这台电脑。
+
+**做了两层**：
+
+#### 一、配置目录权限（根治）
+
+| 谁 | 权限 |
+|---|---|
+| SYSTEM / Administrators | 完全控制 |
+| **拥有者**（第一个登录的用户） | 读 + 写 |
+| 其他登录用户 | **只读** |
+
+拥有者 SID 记在 `HKLM\Software\ScreenLink\OwnerSid`：
+普通用户要能**读到**（界面判断自己是不是拥有者），但只有服务（SYSTEM）能**写** ——
+否则任何人都能把自己改成拥有者。服务启动时若还没有，就定给第一个登录的用户。
+
+#### 二、设置锁 + 配置加密
+
+- **双击打开界面先要密码**（`App.OnStartup` 里在建窗口之前拦掉，密码不对 → 界面都不给看）。
+- 改了设置也要密码才能落盘（`SaveOptionsToDisk` → `EnsureUnlockedForWrite`）。
+- **配置文件用密码派生的密钥加密**：`AES-256-GCM`（带认证标签 —— 篡改配对码会被直接发现），
+  文件格式：`"SCFG1\0"` + salt(16) + nonce(12) + tag(16) + 密文。
+- **密码怎么存**：`PBKDF2-HMAC-SHA256` 21 万次 → KEK；
+  锁文件（`ui-lock.dat`）再用 `DPAPI(CurrentUser)` 加密 —— 别的账户读到也解不开。
+- **服务/代理怎么读加密配置**（它们是 SYSTEM，拿不到用户密码）：
+  界面设锁/改密码时，把同一把密钥用**机器密钥**（`DPAPI LocalMachine`）包一份，
+  放在 `svc\key.dat`（**只有 SYSTEM 能读**的目录）；
+  交接文件放用户自己的 AppData（`%LOCALAPPDATA%\ScreenLink\key-share.dat`），
+  服务每 5 秒捡一次 → 存进 `svc\` → **交接文件删掉**（明文密钥不在盘上久留）。
+- 入口：托盘「设置锁…」，或命令行 `ScreenLink.exe --ui-lock`（排障用，不走单实例）。
+
+**没上锁时行为完全不变**（明文配置、路径照旧）—— 不影响现有用户。
+
+> ⚠️ 相关的坑：
+> - `System.Security.Cryptography.ProtectedData` 在 .NET Core 里被拆出去了（要额外引 NuGet），
+>   这里直接 P/Invoke `CryptProtectData`/`CryptUnprotectData`，零依赖（见 `ServiceKeyStore.cs`）。
+> - `MessageBox` 在这个项目里是**二义的**（WPF / WinForms 都叫这个名字，`UseWindowsForms=true`）——
+>   一律写全 `System.Windows.MessageBox`。
+> - 「已加密但当前进程没有密钥」时**不能**当成"配置损坏"去重置 —— 那会把用户设置全清了
+>   （`OptionsStore.Load` 里专门为这种情况返回默认值 + `LoadWarning`，不走损坏恢复分支）。
+> - **`HMAC.TransformBlock(..., null, 0)` 会抛 ArgumentNullException**（输出缓冲不能传 null）。
+>   `ConfigCrypto.DeriveKey` 一开始就踩了这个：锁文件写出来了、配置却没加密，
+>   而且只在"装完 + 点一次设锁"之后才暴露 → 现在有自测守着：
+>   **`MfTest.exe locktest`**（5 个用例：往返 / 认文件头 / 错密钥 / 篡改 / 换密钥）。
+
 ### 5. ANSI 工具读的文件必须是纯 ASCII（2026-12-05 踩到）
 
 `makecat` / `inf2cat` / `signtool` 这类老工具按**系统 ANSI 代码页（936）**读文件。

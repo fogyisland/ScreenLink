@@ -239,6 +239,12 @@ internal static class Program
         }
 
         // 配对认证（协议 v2）：密码学自测 + 跨语言十六进制导出
+        // 配置加密 / 设置锁 的自测（见 ConfigCryptoTest 的说明）
+        if (args.Length > 0 && args[0] == "locktest")
+        {
+            return ConfigCryptoTest.Run();
+        }
+
         if (args.Length > 0 && args[0] == "auth")
         {
             bool dumpHex = args.Skip(1).Any(a => a is "-hex" or "--hex");

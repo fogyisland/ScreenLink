@@ -99,13 +99,18 @@ namespace ScreenLink.Windows.Core.Configuration
             return plain;
         }
 
-        /// <summary>用盐 + 主密钥派生实际用的 AES 密钥（HKDF 风格的一步 SHA-256）。</summary>
+        /// <summary>用盐 + 主密钥派生实际用的 AES 密钥（HMAC-SHA256 一步到位）。</summary>
         private static byte[] DeriveKey(byte[] masterKey, byte[] salt)
         {
+            // ⚠️ 不要用 HMAC.TransformBlock(salt, 0, len, null, 0) ——
+            //    输出缓冲传 null 会抛 ArgumentNullException（整个加密流程直接失败）。
+            byte[] info = Encoding.ASCII.GetBytes("ScreenLink-Config-v1");
+            var input = new byte[salt.Length + info.Length];
+            Buffer.BlockCopy(salt, 0, input, 0, salt.Length);
+            Buffer.BlockCopy(info, 0, input, salt.Length, info.Length);
+
             using var hmac = new HMACSHA256(masterKey);
-            hmac.TransformBlock(salt, 0, salt.Length, null, 0);
-            hmac.TransformFinalBlock(Encoding.ASCII.GetBytes("ScreenLink-Config-v1"), 0, 25);
-            return hmac.Hash!;
+            return hmac.ComputeHash(input);
         }
     }
 }
