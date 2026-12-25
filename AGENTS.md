@@ -2545,6 +2545,25 @@ P 帧的残差是相对**编码器的参考帧**算的。解码器把它当参�
 | `CreateDC("DISPLAY", 设备名)` 读虚拟屏 | 130.9 ms vs 屏幕 DC 120.9 ms（一样慢），内容完全一致 |
 | 步长采样哈希代替逐字节比对 | 逐字节 memcmp 只要 0.8 ms，比采样哈希**还快**（7.7 MB 的 memcmp 是 SIMD 的）→ 没有必要冒险漏检 |
 
+### 4.15 首个正式发布：v1.0.0（2026-12-25）
+
+* **tag** `v1.0.0` → commit `b8cc3ae`（= 当时的 origin/main）
+* **GitHub Release**：https://github.com/fogyisland/ScreenLink/releases/tag/v1.0.0
+* **资产**（都带 `.sha256`）：
+  `ScreenLink-1.0.0-win-x64.msi`（英文界面）、`ScreenLink-1.0.0-win-x64-zh-CN.msi`（中文界面）、
+  `ScreenLink-1.0.0-android.apk`（平板端，通用包）、两个 `.wixpdb`（MSI 调试符号，排障用）
+* **版本号单一来源**：`windows/ScreenLink.Windows/ScreenLink.Windows.csproj` 的 `<Version>`（1.0.0）
+  —— MSI 文件名、APK 归档名都跟着它走，**改版本号后要重新 build-msi.ps1 + package-apk.ps1**。
+
+发布前自检清单（照着做，别跳）：
+
+1. `dotnet build`（改了 Core 一定要 `--no-incremental`！见 4.13）
+2. `installer\build-msi.ps1`（含 `msiexec /a` 验证安装）
+3. `D:\packageAPK\package-apk.ps1 -BuildType release`（**不要**带 `-Install` 就发版）
+4. `git tag -a v1.0.0` + `git push origin v1.0.0`
+5. `gh release create v1.0.0 --notes-file ... <资产>`（`gh` 需要代理时设 `HTTPS_PROXY=http://127.0.0.1:10810`）
+6. 校验和自检：本地 `Get-FileHash` vs `.sha256` 文件 vs 从 GitHub 下载回来的那份，**三者一致**
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
