@@ -326,6 +326,25 @@
 
         ⚠️ 排在 InstallFiles 之后：那时 ScreenLink.exe 已经落到 INSTALLFOLDER 了。
     -->
+    <!--
+        卸载兜底：把机器范围的安装标记整个键删掉。
+
+        ⚠️ 为什么不用组件级的 RemoveRegistryValue：
+           组件的 KeyPath 在 HKLM 时，MSI 在卸载阶段并没有真的删掉那些值
+           （实测：RemoveRegistryValues 只删了 1 个值，HKLM\Software\ScreenLink
+             里的 InstallFolder / Version / DesktopShortcut 全部留着）。
+           而这个键留着会让**下一次安装**被 AppSearch 判成"已经装过"→ 走维护流程。
+
+        卸载本来就是提权进行的（整机范围），删 HKLM 没问题。
+        用 reg.exe（系统自带 exe），不用 cmd.exe。
+    -->
+    <CustomAction Id="RemoveMachineInstallMarker"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand='reg.exe delete &quot;HKLM\Software\ScreenLink&quot; /f'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <CustomAction Id="RemoveLegacyService"
                   Directory="INSTALLFOLDER"
                   ExeCommand='&quot;[INSTALLFOLDER]ScreenLink.exe&quot; --service-control remove'
@@ -335,6 +354,7 @@
 
     <InstallExecuteSequence>
       <Custom Action="RemoveLegacyService" Before="InstallServices" Condition="ALLUSERS = &quot;1&quot;" />
+      <Custom Action="RemoveMachineInstallMarker" Before="RemoveRegistryValues" Condition="REMOVE = &quot;ALL&quot; AND ALLUSERS = &quot;1&quot;" />
       <!-- 可选驱动：程序自己的 worker（和界面里「安装驱动」按钮走同一条代码），装完文件就装。
            Return="ignore"：驱动装不上（比如 HVCI 拒绝签名）不该让整个安装失败，用户还能在界面里再试。 -->
       <Custom Action="InstallVirtualDisplayDriver" After="InstallFiles" Condition="ALLUSERS = &quot;1&quot; AND INSTALLVDD = &quot;1&quot;" />
@@ -374,7 +394,9 @@
       <ComponentGroupRef Id="PayloadFiles" />
       <ComponentGroupRef Id="ServiceComponentGroup" />
       <ComponentGroupRef Id="ShortcutComponents" />
-      <ComponentGroupRef Id="DesktopShortcutComponents" />
+      <ComponentGroupRef Id="DesktopShortcutComponentGroup" />
+      <ComponentGroupRef Id="InstallMarkerComponentGroup" />
+      <ComponentGroupRef Id="CleanupResidueComponentGroup" />
     </Feature>
 
     <!-- ======================== Installer UI (540 x 390) ================== -->
@@ -918,15 +940,74 @@
         Start Menu shortcut + the install marker.
         HKCU for per-user (`ALLUSERS <> "1"`), HKLM for per-machine (`ALLUSERS = "1"`).
     -->
+    <!--
+        快捷方式：**每个只有一份**（不按"用户版 / 机器版"拆）。
+
+        ⚠️ 之前拆成了两个组件（一个 HKCU/用户目录，一个 HKLM/机器目录），
+           但它们**指向同一个 .lnk 路径**（StandardDirectory 跟着安装上下文解析，
+           同一个包里解析结果一样）→ 卸载时 MSI 认为这个路径"被另一个组件占用"，
+           两个组件的 Action 都是 Null → **快捷方式删不掉**，
+           连带 HKLM\Software\ScreenLink 的安装标记也留在原地。
+           （实测：msiexec /x 退出码 0，但 .lnk 和注册表标记都还在。）
+
+        现在：StandardDirectory 本身就按安装上下文解析
+        （每用户装 → 用户开始菜单；整机装 → 所有人开始菜单），
+        一份组件就够，卸载也干净。
+    -->
     <ComponentGroup Id="ShortcutComponents" Directory="ProgramMenuFolder">
-      <Component Id="StartMenuShortcutUserComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D10}" Condition="ALLUSERS &lt;&gt; &quot;1&quot;">
-        <Shortcut Id="StartMenuShortcutUser"
+      <Component Id="StartMenuShortcutComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D10}">
+        <Shortcut Id="StartMenuShortcut"
                   Name="ScreenLink"
                   Icon="AppIcon"
                   Target="[INSTALLFOLDER]ScreenLink.exe"
                   WorkingDirectory="INSTALLFOLDER"
                   Advertise="no"
                   Description="[!ProductDescription]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ScreenLink"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!--
+        桌面快捷方式：**条件组件**（DESKTOPSHORTCUT = "1" 时才装）。
+
+        ⚠️ 卸载时这个属性不在了 → 条件为假 → 组件不被移除 → .lnk 会留在桌面上。
+           → 用 RemoveFile 表兜底（见下面的 RemoveFile 两条）：无论条件如何，
+             卸载时都把这个 .lnk 删掉。
+
+        （曾经试过用 Feature + ADDLOCAL 做"可选功能"，但 MSI 的 SetAddLocal 动作
+          只接受**单个** Feature 名，传两个会报 2711 "Feature name not found"。）
+    -->
+    <ComponentGroup Id="DesktopShortcutComponentGroup" Directory="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="{7E5D2C08-3A16-4B77-8B2E-5D0C9A4F1B62}" Condition="DESKTOPSHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopShortcut"
+                  Name="ScreenLink"
+                  Icon="AppIcon"
+                  Target="[INSTALLFOLDER]ScreenLink.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no"
+                  Description="[!ProductDescription]" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ScreenLink"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!--
+        安装标记（"装过没有 / 装的是哪一份"）：
+        用户装 → HKCU；整机装 → HKLM。
+        ⚠️ 两个组件的 KeyPath 都在 Software\ScreenLink 下，但根不同、值名也不同，
+           互不冲突（实测条件组件在卸载时能被正常移除）。
+    -->
+    <ComponentGroup Id="InstallMarkerComponentGroup" Directory="INSTALLFOLDER">
+      <Component Id="InstallMarkerUserComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D12}" Condition="ALLUSERS &lt;&gt; &quot;1&quot;">
         <RegistryValue Root="HKCU"
                        Key="Software\ScreenLink"
                        Name="InstallFolder"
@@ -940,14 +1021,7 @@
                        Value="$(ProductVersion)" />
       </Component>
 
-      <Component Id="StartMenuShortcutMachineComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D11}" Condition="ALLUSERS = &quot;1&quot;">
-        <Shortcut Id="StartMenuShortcutMachine"
-                  Name="ScreenLink"
-                  Icon="AppIcon"
-                  Target="[INSTALLFOLDER]ScreenLink.exe"
-                  WorkingDirectory="INSTALLFOLDER"
-                  Advertise="no"
-                  Description="[!ProductDescription]" />
+      <Component Id="InstallMarkerMachineComponent" Guid="{4C3A1B22-6F0B-4E3C-9E3B-1E9F5A7C2D13}" Condition="ALLUSERS = &quot;1&quot;">
         <RegistryValue Root="HKLM"
                        Key="Software\ScreenLink"
                        Name="InstallFolder"
@@ -962,41 +1036,43 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Optional desktop shortcut controlled by DESKTOPSHORTCUT=1 -->
-    <ComponentGroup Id="DesktopShortcutComponents" Directory="DesktopFolder">
-      <Component Id="DesktopShortcutUserComponent" Guid="{7E5D2C08-3A16-4B77-8B2E-5D0C9A4F1B62}" Condition="ALLUSERS &lt;&gt; &quot;1&quot; AND DESKTOPSHORTCUT = &quot;1&quot;">
-        <Shortcut Id="DesktopShortcutUser"
-                  Name="ScreenLink"
-                  Icon="AppIcon"
-                  Target="[INSTALLFOLDER]ScreenLink.exe"
-                  WorkingDirectory="INSTALLFOLDER"
-                  Advertise="no"
-                  Description="[!ProductDescription]" />
+    <!--
+        ================= 卸载兜底：不管组件条件如何，都把这些删干净 =================
+
+        · 快捷方式：桌面那个是**条件组件**（DESKTOPSHORTCUT），卸载时条件为假
+          → MSI 不会移除它 → .lnk 留在桌面/开始菜单。RemoveFile 表不看组件条件，
+          卸载时直接删文件。
+        · 安装标记：HKLM / HKCU 两份（不同根、不同组件），同样用 RemoveRegistryValue 兜底。
+    -->
+    <ComponentGroup Id="CleanupResidueComponentGroup" Directory="INSTALLFOLDER">
+      <!--
+          卸载兜底组件：它自己只留一个"占位"注册表值（KeyPath），
+          真正的作用是让下面这些 RemoveFile / RemoveRegistryValue 跟着主 Feature 一起被卸载。
+      -->
+      <Component Id="CleanupResidueComponent" Guid="{9C3E7A41-5D82-4B16-8E37-2F4A6C8D9015}">
         <RegistryValue Root="HKCU"
                        Key="Software\ScreenLink"
-                       Name="DesktopShortcut"
+                       Name="CleanupMarker"
                        Type="integer"
                        Value="1"
                        KeyPath="yes" />
-      </Component>
 
-      <Component Id="DesktopShortcutMachineComponent" Guid="{7E5D2C08-3A16-4B77-8B2E-5D0C9A4F1B63}" Condition="ALLUSERS = &quot;1&quot; AND DESKTOPSHORTCUT = &quot;1&quot;">
-        <Shortcut Id="DesktopShortcutMachine"
-                  Name="ScreenLink"
-                  Icon="AppIcon"
-                  Target="[INSTALLFOLDER]ScreenLink.exe"
-                  WorkingDirectory="INSTALLFOLDER"
-                  Advertise="no"
-                  Description="[!ProductDescription]" />
-        <RegistryValue Root="HKLM"
-                       Key="Software\ScreenLink"
-                       Name="DesktopShortcut"
-                       Type="integer"
-                       Value="1"
-                       KeyPath="yes" />
+        <!-- 快捷方式：桌面那个是条件组件（DESKTOPSHORTCUT），卸载时条件为假
+             → MSI 不会移除它 → .lnk 留在桌面上。RemoveFile 不看组件条件，卸载时直接删。 -->
+        <RemoveFile Id="RemoveDesktopShortcut" Name="[DesktopFolder]ScreenLink.lnk" On="uninstall" />
+        <RemoveFile Id="RemoveStartMenuShortcut" Name="[ProgramMenuFolder]ScreenLink.lnk" On="uninstall" />
+
+        <!-- 安装标记：HKLM / HKCU 两份（不同根、不同组件），同样兜底删掉 -->
+        <RemoveRegistryValue Id="RemoveMarkerMachineFolder" Root="HKLM" Key="Software\ScreenLink" Name="InstallFolder" />
+        <RemoveRegistryValue Id="RemoveMarkerMachineVersion" Root="HKLM" Key="Software\ScreenLink" Name="Version" />
+        <RemoveRegistryValue Id="RemoveMarkerUserFolder" Root="HKCU" Key="Software\ScreenLink" Name="InstallFolder" />
+        <RemoveRegistryValue Id="RemoveMarkerUserVersion" Root="HKCU" Key="Software\ScreenLink" Name="Version" />
+        <RemoveRegistryValue Id="RemoveMarkerShortcutFlags" Root="HKCU" Key="Software\ScreenLink" Name="StartMenuShortcut" />
+        <RemoveRegistryValue Id="RemoveMarkerDesktopFlag" Root="HKCU" Key="Software\ScreenLink" Name="DesktopShortcut" />
+        <RemoveRegistryValue Id="RemoveCleanupMarker" Root="HKCU" Key="Software\ScreenLink" Name="CleanupMarker" />
       </Component>
     </ComponentGroup>
 
-  </Fragment>
+</Fragment>
 
 </Wix>

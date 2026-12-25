@@ -160,6 +160,29 @@ USB 模式需要 `tools\platform-tools\` 下的 **四个**文件（仓库里已�
 ⚠️ 没有 adb 时代理**以前**直接 `return 2` → 服务 5 秒重启一次 → 无限闪退循环
 （现象是"装完就坏"）。现在改成**自动落到 WiFi**（「auto」的语义本来就是 USB 优先、没有就 WiFi）。
 
+### ⚠️ 卸载必须干净（2026-12-25 实测踩了三个坑）
+
+生命周期测试（卸载 → 装 → 修复 → 升级 → 卸载 → 装回）跑下来，`msiexec /x` 退出码是 0，
+但**东西没删干净**。三个坑都在组件的"条件 + 路径"上：
+
+| 坑 | 现象 | 修法 |
+|---|---|---|
+| **同一路径被两个组件声明** | 快捷方式按"用户版/机器版"拆成两个组件 → 两者指向**同一个 .lnk**（StandardDirectory 跟着安装上下文解析，同一个包里结果一样）→ 卸载时 MSI 认为路径被占，两个组件 `Action: Null` → .lnk 删不掉 | **每个快捷方式只留一个组件**，让 StandardDirectory 自己按上下文解析 |
+| **条件组件卸载时不删** | 桌面快捷方式用 `Condition="DESKTOPSHORTCUT=1"` 控制 → 卸载时这个属性不在了 → 条件为假 → 组件不被移除 → .lnk 留在桌面上 | 条件照旧，但**加 `RemoveFile` 兜底**（不看组件条件，卸载时直接删文件） |
+| **组件级 RemoveRegistryValue 不生效** | `HKLM\Software\ScreenLink` 的 InstallFolder/Version 卸载后还在 → 下次安装被 AppSearch 判成"装过" → 走维护流程 | 加一个**延迟自定义动作**用 `reg.exe delete "HKLM\Software\ScreenLink" /f` 兜底（卸载本来就提权） |
+
+> 顺带：`SetAddLocal` 动作只接受**单个** Feature 名，传 `A;B` 会报 2711 "Feature name not found" ——
+> 想用 Feature 做"可选功能"得另想办法。（后来改用 `RemoveFile` 兜底，更简单。）
+
+### 探针/测试用的 MSI 必须换 UpgradeCode
+
+改服务名/注册表键/ProductCode 做出来的"探针包"，**只要 UpgradeCode 没换**，`MajorUpgrade` 就会
+把正式安装当成旧版本卸掉（实测：正式服务被顶掉，卸载注册项变半残）。
+`D:\Temp\opencode\msi-test\build-test-msi.ps1` 已经换了。
+
+另一个坑：**截图脚本不要在结尾强杀 msiexec** —— 会在 Windows Installer 里留下卡住的互斥体，
+之后所有安装都报 1618「另一安装正在进行」；`msiserver` 停不掉，只能提权 `taskkill` 那个服务进程。
+
 ### 安装选项页的三个复选框
 
 | 复选框 | 属性 | 默认 | 动作 |
