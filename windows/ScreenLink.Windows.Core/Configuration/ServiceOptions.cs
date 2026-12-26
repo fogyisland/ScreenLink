@@ -515,7 +515,18 @@ public static class OptionsStore
     ///   3. 写一条 <see cref="LoadWarning"/>，让服务/代理/界面都能把它记进日志；
     ///   4. 只有在**真正没有配置文件**时才用默认值（那是首次启动，正常）。
     /// </summary>
-    public static ServiceOptions Load()
+    public static ServiceOptions Load() => LoadCore(allowPairingWriteBack: true);
+
+    /// <summary>
+    /// 读配置的主体。
+    ///
+    /// <paramref name="allowPairingWriteBack"/> = 是否允许"缺配对凭据时把这两个字段写回磁盘"。
+    /// ⚠️ **TryUpdate 内部必须传 false** —— 它本来就会再调一次 Load，
+    ///    如果那次 Load 又触发写回、而写回又调 TryUpdate → **无限递归 → 爆栈**，
+    ///    症状是"全新安装后配置目录里只有 config.lock，screenlink.json 永远不出现"
+    ///    （2026-12-25 实测踩过）。
+    /// </summary>
+    private static ServiceOptions LoadCore(bool allowPairingWriteBack)
     {
         ServiceOptions result;
         bool recovered = false;
@@ -626,14 +637,24 @@ public static class OptionsStore
                 // 或刚被别的进程改过的），用户的帧率/分辨率/锐化就全被盖回去。
                 // （实测两次：代理的副屏同步、装完设好配置后 30 秒内被写回默认值。）
                 //
-                // 现在在跨进程锁内**合并**这两个字段，别的一概不碰。
-                string pc = result.PairingCode;
-                string did = result.DeviceId;
-                OptionsStore.TryUpdate(c =>
+                // ⚠️⚠️ 这里**不能走 TryUpdate** —— TryUpdate 内部会再 Load 一次，
+                //    而那次 Load 又会走到这里 → **无限递归 → 爆栈**，
+                //    症状：全新安装后 screenlink.json 永远建不出来（只剩 config.lock）。
+                //    （2026-12-25 实测踩过：审计日志里出现十几条连续写入 = 递归。）
+                //
+                // 所以：**在锁内重新读一次原始文件**（不触发回写），只合并这两个字段。
+                if (allowPairingWriteBack)
                 {
-                    c.PairingCode = pc;
-                    c.DeviceId = did;
-                }, out _);
+                    try
+                    {
+                        using var guard = AcquireConfigWriteLock();
+                        var cur = LoadCore(allowPairingWriteBack: false);
+                        cur.PairingCode = result.PairingCode;
+                        cur.DeviceId = result.DeviceId;
+                        TrySaveCore(cur);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -807,7 +828,9 @@ public static class OptionsStore
         error = "";
         using var guard = AcquireConfigWriteLock();
 
-        var cfg = Load();
+        // ⚠️ 必须用 LoadCore(false)：Load() 的"缺配对凭据就回写"会调到 TryUpdate
+        //    → TryUpdate 又调 Load → **无限递归**（2026-12-25 实测爆栈）。
+        var cfg = LoadCore(allowPairingWriteBack: false);
         if (!LastLoadSucceeded)
         {
             error = LoadWarning.Length > 0 ? LoadWarning : "读不到配置，未做任何修改（避免用默认值覆盖）";

@@ -2685,6 +2685,57 @@ msiexec /i xxx.msi /qn
 * 服务器重启后 **BoomingRouter 代理（127.0.0.1:10810）不会自动起来** →
   `git push` 会失败；**直连是通的**：`git -c http.proxy= -c https.proxy= push` ✓。
 
+### 4.18 ⭐ 收工时的最终结论：配置被覆盖的**真凶**已用审计日志锁定
+
+**审计日志（新增的诊断手段）**：每次配置写盘都记一行
+`%ProgramData%\ScreenLink\logs\config-writes.log`：
+
+```
+2026-12-26 11:32:54.482 | proc=MfTest      | Fps=20 | Max=2880x1800 | Sharpen=0.5 | Q=12 | Source=display | Sec=2880x1800
+2026-12-26 11:33:00.673 | proc=ScreenLink | Fps=60 | Max=2560x1440 | Sharpen=0.5 | Q=12 | Source=display | Sec=2880x1800
+```
+
+**读法**：第二行的写者是 **WPF 界面（`ScreenLink.exe`）**，
+它把 `Fps` / `MaxWidth` / `MaxHeight` 写成了**自己启动时的旧控件值**（60 / 2560×1440），
+而 `Sharpen` / `EncoderQuality` / `Sec` 是它**刚从磁盘读到**的（所以是对的）。
+⇒ 「只坏一部分」的签名就是这么来的：**凡是界面控件里有对应项的字段都会被旧值盖回去**。
+
+**为什么"界面发现磁盘变了就刷新控件"没拦住**：
+界面的写入发生在**刷新之前** —— 触发它的是界面启动后的
+「刷新显示器列表」那条自动路径（`SaveOptionsToDisk(Main_What_Display, announce:false)`），
+而那条路径用的是**控件当时的值**。
+
+**明天怎么修（三选一，按稳妥度排序）**：
+
+1. ⭐ **`SaveOptionsToDisk` 加"只写显示字段"的模式**：
+   刷新显示列表 / 切屏这类**自动路径**只写 `Source/DisplayIndex/DisplayName/DisplayId`，
+   其余字段保持磁盘上的值 → 最小改动、最精准。
+2. ⭐⭐ **基线比对**：界面保存时逐字段和"上次从磁盘加载的值"比，
+   **只有用户真正改过的字段才写** → 最彻底，但要给每个字段记基线。
+3. ⭐⭐⭐ **界面启动时不做那次自动保存**（延后到用户真的动过任何控件之后）→ 治标。
+
+> ⭐ **验证方法（固定套路，明天照着跑）**：
+> ```powershell
+> # 保留审计日志！不要在写配置**之前**删它（我这次删早了，把关键证据删了）
+> "" | MfTest.exe cfgtool --set Fps=20 --set MaxWidth=2880 --set MaxHeight=1800
+> # 盯 60 秒：配置必须不变；再看 config-writes.log 里有没有界面写的行
+> ```
+
+#### ⚠️ 今晚修掉的**致命 bug**：`Load()` ↔ `TryUpdate()` 无限递归
+
+我加的「配对凭据只合并这两个字段」用了 `TryUpdate`，而 `TryUpdate` 内部会再 `Load()`，
+`Load()` 发现缺凭据又去写 → **无限递归 → 爆栈**。
+
+**症状**：`%ProgramData%\ScreenLink\` 里只有 `config.lock`、**`screenlink.json` 永远建不出来**；
+进程看起来"卡住不动"（我一度以为是 cfgtool 在等密码 ⭐ —— 其实是在爆栈）。
+
+**修法**：`Load()` 的主体拆成 `LoadCore(bool allowPairingWriteBack)`：
+
+* 公开 `Load()` → `LoadCore(true)`（缺凭据时合并写回，**但不递归**）；
+* `TryUpdate()` 内部 → `LoadCore(false)`（**不回写** → 断掉递归）。
+
+> ⚠️ 教训：**给"读"加写副作用**时，一定要想清楚重入路径 —— 读→写→读→写… 很容易成环。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
