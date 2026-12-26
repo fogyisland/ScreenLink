@@ -13,7 +13,7 @@
         来填 ProductVersion / UpgradeCode 派生值 —— 改版本只需要改这一处。
         与 installer\ScreenLink.iss 里的 AppVersion 保持一致。
     -->
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <UseWPF>true</UseWPF>
     <!--
         托盘图标要用 WinForms 的 NotifyIcon。
