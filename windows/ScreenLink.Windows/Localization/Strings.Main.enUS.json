@@ -368,6 +368,7 @@
   "Main_Log_DisplayModeNone": "Display resolution: set to \"No takeover\" (keep the system's current mode)",
   "Main_Log_DisplayModeSwitch": "Display resolution: requested {0}; the agent applies it within 10 seconds",
   "Main_Log_SaveDisplayModeFailed": "Failed to save the display resolution: {0}",
+  "Main_Log_ConfigReloaded": "The configuration was changed by another program; the UI has been refreshed",
   "Main_Log_ReadConfigFailed": "Failed to read the configuration: {0}",
   "Main_Log_Saved": "Settings saved to {0} ({1})",
   "Main_Log_SaveFailed": "Failed to save the settings: {0}",

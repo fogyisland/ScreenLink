@@ -610,9 +610,31 @@ public static class OptionsStore
         // ⚠️⚠️ **加密但拿不到密钥**时**绝不能写回**：
         //    这一轮拿到的是一份"空默认值"，写回去就等于
         //    把用户的加密配置用默认值覆盖（= 清空设置 + 毁掉加密）。
-        if (!encryptedWithoutKey && (recovered || EnsurePairingCredentials(result)))
+        if (!encryptedWithoutKey)
         {
-            TrySave(result);
+            if (recovered)
+            {
+                // 配置确实损坏 → 用默认值整体恢复（**有意为之**）
+                TrySave(result);
+            }
+            else if (EnsurePairingCredentials(result))
+            {
+                // ⚠️⚠️ **只是缺配对凭据 → 只写这两个字段**（2026-12-25 修）
+                //
+                // 以前这里是 `TrySave(result)` —— 把**整份内存配置**写回磁盘。
+                // 只要这一次 Load 拿到的是一份偏旧的内容（进程启动时缓存的、
+                // 或刚被别的进程改过的），用户的帧率/分辨率/锐化就全被盖回去。
+                // （实测两次：代理的副屏同步、装完设好配置后 30 秒内被写回默认值。）
+                //
+                // 现在在跨进程锁内**合并**这两个字段，别的一概不碰。
+                string pc = result.PairingCode;
+                string did = result.DeviceId;
+                OptionsStore.TryUpdate(c =>
+                {
+                    c.PairingCode = pc;
+                    c.DeviceId = did;
+                }, out _);
+            }
         }
 
         // ⚠️ "读不到配置"的两种情况都要标出来（返回的是空默认值，不是真配置）：
@@ -758,9 +780,126 @@ public static class OptionsStore
     /// </summary>
     public static void TrySave(ServiceOptions options)
     {
+        // 跨进程写锁：服务 / 代理 / 界面 / cfgtool 会同时写这个文件
+        // （详见 TryUpdate 的说明）。锁在"读-改-写"时才有用，
+        // 这里只是保证**写本身**不和别人交错。
+        using var guard = AcquireConfigWriteLock();
+        TrySaveCore(options);
+    }
+
+    /// <summary>
+    /// 安全的「读-改-写」：**在跨进程锁内**完成 Load → 改 → 存。
+    ///
+    /// <para>为什么必须有它（2026-12-25 实测踩坑）：
+    /// 服务(Session 0) / 代理(Session 1) / 界面 / cfgtool 四个进程都写同一个
+    /// <c>screenlink.json</c>，各自「Load → 改 → TrySave」。
+    /// 谁的 Load 早、Save 晚，谁就赢 —— **用户刚改的设置会被悄悄冲掉**
+    /// （实测：用户把 Fps 改成 20、分辨率上限改成 2880×1800，
+    /// 代理启动时的「副屏分辨率同步」一写，磁盘上又变回 60 / 2560×1440）。</para>
+    ///
+    /// <para>另外：**读不到配置就绝不写** —— 否则会把一份"默认值配置"盖到磁盘上，
+    /// 把用户的配对码、共享目录、画质全冲掉（AGENTS.md 4.6 记的老坑）。</para>
+    /// </summary>
+    /// <param name="mutate">在锁内修改配置对象。</param>
+    /// <returns>true = 已写入；false = 没写（读不到 / 写失败，原因在 <paramref name="error"/>）。</returns>
+    public static bool TryUpdate(Action<ServiceOptions> mutate, out string error)
+    {
+        error = "";
+        using var guard = AcquireConfigWriteLock();
+
+        var cfg = Load();
+        if (!LastLoadSucceeded)
+        {
+            error = LoadWarning.Length > 0 ? LoadWarning : "读不到配置，未做任何修改（避免用默认值覆盖）";
+            return false;
+        }
+
+        try
+        {
+            mutate(cfg);
+        }
+        catch (Exception ex)
+        {
+            error = $"修改配置失败：{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+
+        TrySaveCore(cfg);
+        error = LastSaveWarning;
+        return error.Length == 0;
+    }
+
+    /// <summary>
+    /// 跨进程写锁（文件锁）。
+    ///
+    /// ⚠️ **不能用命名互斥量**：它是**按会话**隔离的 ——
+    ///    服务在 Session 0、代理/界面在 Session 1，根本不是同一个命名空间。
+    ///    文件锁跨会话有效 ✓。
+    /// </summary>
+    private static IDisposable? AcquireConfigWriteLock()
+    {
         try
         {
             Directory.CreateDirectory(ConfigDirectory);
+            string lockPath = Path.Combine(ConfigDirectory, "config.lock");
+            for (int attempt = 0; attempt < 40; attempt++)
+            {
+                try
+                {
+                    var fs = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    return new FileLockReleaser(fs);
+                }
+                catch (IOException) { Thread.Sleep(50); }
+                catch (UnauthorizedAccessException) { Thread.Sleep(50); }
+            }
+        }
+        catch { }
+        // 拿不到锁也别把整个应用卡死 —— 宁可冒一点覆盖风险
+        return null;
+    }
+
+    /// <summary>
+    /// 配置写入审计（诊断用）：每次写盘都记一行 —— 谁、什么时候、把什么写进去了。
+    ///
+    /// 2026-12-25 加：用户设置反复被"改回去"（Fps/分辨率上限变回默认值，
+    /// 但 Sharpen/画质这些又是对的）—— 需要知道**是哪个进程**写的。
+    /// 文件：%ProgramData%\ScreenLink\logs\config-writes.log
+    /// </summary>
+    private static void WriteConfigAudit(ServiceOptions options)
+    {
+        try
+        {
+            string dir = Path.Combine(ConfigDirectory, "logs");
+            Directory.CreateDirectory(dir);
+            string line = string.Join(" | ",
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                "proc=" + System.Diagnostics.Process.GetCurrentProcess().ProcessName,
+                $"Fps={options.Fps}",
+                $"Max={options.MaxWidth}x{options.MaxHeight}",
+                $"Sharpen={options.Sharpen}",
+                $"Q={options.EncoderQuality}",
+                $"Source={options.Source}",
+                $"Sec={options.SecondaryResolution}");
+            File.AppendAllText(Path.Combine(dir, "config-writes.log"), line + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    /// <summary>文件锁的释放器（Dispose 时关掉句柄）。</summary>
+    private sealed class FileLockReleaser : IDisposable
+    {
+        private readonly FileStream _stream;
+        public FileLockReleaser(FileStream stream) { _stream = stream; }
+        public void Dispose() { try { _stream.Dispose(); } catch { } }
+    }
+
+    /// <summary>真正的写盘（调用方已持有跨进程写锁）。</summary>
+    private static void TrySaveCore(ServiceOptions options)
+    {
+        try
+        {
+            Directory.CreateDirectory(ConfigDirectory);
+            WriteConfigAudit(options);
             string json = JsonSerializer.Serialize(options, JsonOptions);
 
             byte[]? key = _sessionKey;

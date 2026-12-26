@@ -140,16 +140,17 @@ internal static partial class Program
                 if (ok && secondary is not null)
                 {
                     // 跟「一键扩展副屏」一样落到磁盘：下次启动直接投这块屏
-                    var cfg = OptionsStore.Load();
-                    cfg.Source = "display";
-                    cfg.DisplayIndex = secondary.Index;
-                    cfg.DisplayName = secondary.DeviceName;
-                    OptionsStore.TrySave(cfg);
+                    OptionsStore.TryUpdate(cfg =>
+                    {
+                        cfg.Source = "display";
+                        cfg.DisplayIndex = secondary.Index;
+                        cfg.DisplayName = secondary.DeviceName;
+                    }, out _);
 
                     // 同步进 lastOptions，免得下一轮 ApplyConfigChanges 又重建一次目标
-                    options.Source = cfg.Source;
-                    options.DisplayIndex = cfg.DisplayIndex;
-                    options.DisplayName = cfg.DisplayName;
+                    options.Source = "display";
+                    options.DisplayIndex = secondary.Index;
+                    options.DisplayName = secondary.DeviceName;
                 }
             }
             catch (Exception ex)
@@ -209,17 +210,20 @@ internal static partial class Program
             if (needUpdate)
             {
                 if (configTargetIsVirtual)
+                OptionsStore.TryUpdate(c =>
                 {
-                    cfg.DisplayName = nowDisplay.DeviceName;
-                    cfg.DisplayIndex = nowDisplay.Index;
-                }
-                cfg.DisplayId = nowDisplay.DeviceId;
-                OptionsStore.TrySave(cfg);
+                    if (configTargetIsVirtual)
+                    {
+                        c.DisplayName = nowDisplay.DeviceName;
+                        c.DisplayIndex = nowDisplay.Index;
+                    }
+                    c.DisplayId = nowDisplay.DeviceId;
+                }, out _);
 
-                options.DisplayName = cfg.DisplayName;
-                options.DisplayIndex = cfg.DisplayIndex;
-                options.DisplayId = cfg.DisplayId;
-                Log($"配置里的副屏标识已更新：{cfg.DisplayName}（{cfg.DisplayId}）");
+                options.DisplayName = nowDisplay.DeviceName;
+                options.DisplayIndex = nowDisplay.Index;
+                options.DisplayId = nowDisplay.DeviceId;
+                Log($"配置里的副屏标识已更新：{nowDisplay.DeviceName}（{nowDisplay.DeviceId}）");
             }
         }
 

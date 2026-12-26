@@ -164,7 +164,19 @@ public static class ConfigTool
 
         if (changed > 0)
         {
-            OptionsStore.TrySave(cfg);
+            // ⭐ 用 TryUpdate：在跨进程锁内"读-改-写"，
+            //    否则和代理/服务同时写配置时会互相覆盖（2026-12-25 实测踩过）。
+            OptionsStore.TryUpdate(c =>
+            {
+                foreach (var item in sets)
+                {
+                    int eq = item.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var prop = typeof(ServiceOptions).GetProperty(item[..eq].Trim());
+                    if (prop is null) continue;
+                    prop.SetValue(c, Parse(item[(eq + 1)..].Trim(), prop.PropertyType));
+                }
+            }, out string updErr);
             if (OptionsStore.LastSaveWarning.Length > 0)
             {
                 Console.WriteLine("保存失败：" + OptionsStore.LastSaveWarning);

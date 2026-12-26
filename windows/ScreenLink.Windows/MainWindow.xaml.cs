@@ -1186,7 +1186,13 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromSeconds(2),
         };
-        timer.Tick += (_, _) => RefreshRemoteStatus();
+        timer.Tick += (_, _) =>
+        {
+            RefreshRemoteStatus();
+            // ⚠️ 别的进程（代理 / 服务 / cfgtool）改了配置 → 界面刷新控件。
+            //    否则界面会拿着旧值把用户的设置写回去（2026-12-25 实测踩过）。
+            try { ReloadIfConfigChangedOnDisk(); } catch { }
+        };
         timer.Start();
 
         // 虚拟 HID 的状态单独慢一点刷新 —— 探测一次要枚举 HID 设备，
@@ -1702,12 +1708,64 @@ public partial class MainWindow : Window
     //   * 不在界面里保存第二份副本（那样迟早会和文件对不上）。
 
     /// <summary>从磁盘读设置并刷新界面。</summary>
+    /// <summary>
+    /// 上次读盘时配置文件的"版本"（写入时间 + 长度）。
+    ///
+    /// 用来发现"别的进程改过配置"—— 界面必须知道，否则它会拿着旧值写回去
+    /// （2026-12-25 实测：用户的 Fps / 分辨率上限被界面改回旧值）。
+    /// </summary>
+    private string _configStampSeen = "";
+
+    /// <summary>取配置文件的"版本"标识（写入时间 + 长度）。</summary>
+    private static string ConfigStamp()
+    {
+        try
+        {
+            var fi = new System.IO.FileInfo(
+                ScreenLink.Windows.Core.Configuration.OptionsStore.ConfigPath);
+            if (!fi.Exists) return "";
+            return fi.LastWriteTimeUtc.Ticks.ToString() + ":" + fi.Length.ToString();
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>
+    /// 配置文件被**别的进程**改过吗？
+    ///
+    /// 变了 → 界面刷新控件（顺带把待保存的编辑丢掉：那些编辑本来也会被覆盖）。
+    /// </summary>
+    private void ReloadIfConfigChangedOnDisk()
+    {
+        string stamp = ConfigStamp();
+        if (stamp.Length == 0 || stamp == _configStampSeen) return;
+
+        // ⚠️ **必须丢弃待保存的编辑**（2026-12-25 修）
+        //
+        // 以前这里是「有待保存就先让它存完」→ 那个待保存里装的是**界面启动时的旧控件值**
+        // （比如 Fps=60 / MaxWidth=2560），一存就把用户刚改的设置盖回去
+        // （实测：用户设成 Fps=20 / 2880×1800，7 秒后被界面写回 60 / 2560×1440）。
+        //
+        // 现在：**磁盘为准** —— 磁盘变了就丢弃待保存并刷新控件。
+        // 用户正在改的东西最多丢 500 ms 的编辑窗口（可接受），
+        // 换来的是"界面永远不会拿旧值覆盖磁盘上的新值" ✓。
+        if (_pendingSaveWhat.Length > 0)
+        {
+            _pendingSaveWhat = "";
+            _saveDebounce.Stop();
+        }
+
+        _configStampSeen = stamp;
+        ReloadOptionsFromDisk();
+        AppendLog(Loc.Get("Main_Log_ConfigReloaded"));
+    }
+
     private void ReloadOptionsFromDisk()
     {
         try
         {
             var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
             ApplyOptionsToUi(o);
+            _configStampSeen = ConfigStamp();
         }
         catch (Exception ex)
         {

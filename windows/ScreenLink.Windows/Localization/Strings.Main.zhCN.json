@@ -368,6 +368,7 @@
   "Main_Log_DisplayModeNone": "显示分辨率：已设为「不接管」（保持系统当前模式）",
   "Main_Log_DisplayModeSwitch": "显示分辨率：已请求切换到 {0}，代理会在 10 秒内执行",
   "Main_Log_SaveDisplayModeFailed": "保存显示分辨率失败: {0}",
+  "Main_Log_ConfigReloaded": "检测到配置被其它程序修改，已刷新界面上的设置",
   "Main_Log_ReadConfigFailed": "读取配置失败: {0}",
   "Main_Log_Saved": "已保存设置到 {0}（{1}）",
   "Main_Log_SaveFailed": "保存设置失败: {0}",

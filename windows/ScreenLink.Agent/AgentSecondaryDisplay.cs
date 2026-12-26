@@ -69,11 +69,12 @@ internal static partial class Program
             // 采集源回到"整个桌面"（= 现在唯一还亮着的那块屏）
             try
             {
-                var cfg = OptionsStore.Load();
-                cfg.Source = "screen";
-                cfg.DisplayIndex = -1;
-                cfg.DisplayName = "";
-                OptionsStore.TrySave(cfg);
+                OptionsStore.TryUpdate(c =>
+                {
+                    c.Source = "screen";
+                    c.DisplayIndex = -1;
+                    c.DisplayName = "";
+                }, out _);
                 Log("采集源已切回整个桌面（主屏）");
             }
             catch (Exception ex)
@@ -314,16 +315,25 @@ internal static partial class Program
         //
         // 现在：只写这次操作**真的要改**的字段（副屏分辨率），
         // 其余字段保持磁盘上的值；只有用户选了「不限」(0) 才跟随副屏原生分辨率。
-        var cfg = OptionsStore.Load();
-        cfg.SecondaryResolution = want;
-        if (cfg.MaxWidth <= 0) cfg.MaxWidth = width;
-        if (cfg.MaxHeight <= 0) cfg.MaxHeight = height;
-        OptionsStore.TrySave(cfg);
+        // ⭐ 在**跨进程锁内**读-改-写（OptionsStore.TryUpdate）：
+        //    以前这里是「Load → 改 → TrySave」，和用户/服务/界面同时写时会互相覆盖
+        //    （2026-12-25 实测：用户刚改的 Fps=20 / 分辨率上限 2880×1800
+        //      被这里一写，变回 60 / 2560×1440）。
+        int effMaxW = width, effMaxH = height, effFps = 30;
+        OptionsStore.TryUpdate(c =>
+        {
+            c.SecondaryResolution = want;
+            if (c.MaxWidth <= 0) c.MaxWidth = width;
+            if (c.MaxHeight <= 0) c.MaxHeight = height;
+            effMaxW = c.MaxWidth;
+            effMaxH = c.MaxHeight;
+            effFps = c.Fps;
+        }, out _);
 
         // 采集上限/帧率用**磁盘上的最新值**同步给运行中的 runner
-        runner.MaxWidth = cfg.MaxWidth;
-        runner.MaxHeight = cfg.MaxHeight;
-        runner.Fps = cfg.Fps;
+        runner.MaxWidth = effMaxW;
+        runner.MaxHeight = effMaxH;
+        runner.Fps = effFps;
 
         // ---- 重新切一次扩展 + 把采集源指回副屏 ----
         // 改分辨率可能要让虚拟屏设备节点重启 → 它会掉出扩展拓扑；
@@ -338,11 +348,13 @@ internal static partial class Program
 
             if (extendOk && secondary is not null)
             {
-                cfg.DisplayIndex = secondary.Index;
-                cfg.DisplayName = secondary.DeviceName;
-                cfg.DisplayId = secondary.DeviceId;
-                OptionsStore.TrySave(cfg);
-                Log($"副屏标识已更新：{cfg.DisplayName}（{cfg.DisplayId}）");
+                OptionsStore.TryUpdate(c =>
+                {
+                    c.DisplayIndex = secondary.Index;
+                    c.DisplayName = secondary.DeviceName;
+                    c.DisplayId = secondary.DeviceId;
+                }, out _);
+                Log($"副屏标识已更新：{secondary.DeviceName}（{secondary.DeviceId}）");
             }
         }
         catch (Exception ex)

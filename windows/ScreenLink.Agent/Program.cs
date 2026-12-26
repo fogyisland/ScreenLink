@@ -249,73 +249,81 @@ internal static partial class Program
         //    而配置里还写着旧的那块屏 → 用户刚选的主屏被弹回副屏。
         //    配置是唯一数据源（服务 / 代理 / 设置窗口读的都是同一个文件），
         //    所以平板上的选择必须也写进去。
-        runner.SelectDisplayRequested += index =>
-        {
-            try
-            {
-                var cfg = OptionsStore.Load();
-                if (index < 0)
+                runner.SelectDisplayRequested += index =>
                 {
-                    // 整个虚拟桌面
-                    cfg.Source = "screen";
-                    cfg.DisplayIndex = -1;
-                    cfg.DisplayName = "";
-                }
-                else
-                {
-                    // ⚠️ 必须按**我们发给平板的那份列表**解析序号，**不能重新枚举**。
-                    //
-                    //    平板回的是"我看到的第 N 块屏"；虚拟屏的设备节点每次重启都会改名
-                    //    （\\.\DISPLAY53 → 57 → …，见 AGENTS.md 第十节），重新枚举后
-                    //    同样的序号可能指向另一块屏 —— 平板"没动"的选择会被悄悄改成主屏。
-                    //    （实测：13:26 平板没操作，配置里的副屏却变成了 DISPLAY1。）
-                    //
-                    //    列表还没发出去过（刚启动）时才退回本地枚举。
-                    string pickedName;
-                    int pickedIndex;
-                    var d = _agentDisplays.FirstOrDefault(x => x.Index == index);
-                    if (d is null && _agentDisplays.Count == 0)
+                    try
                     {
-                        var local = ScreenCapture.ListDisplays().FirstOrDefault(x => x.Index == index);
-                        if (local is null)
+                        string sourceKind;
+                        string pickedName;
+                        int pickedIndex;
+
+                        if (index < 0)
                         {
-                            Log($"平板要切换的显示器（序号 {index}）不存在，忽略");
-                            return;
+                            // 整个虚拟桌面
+                            sourceKind = "screen";
+                            pickedIndex = -1;
+                            pickedName = "";
                         }
-                        pickedName = local.DeviceName;
-                        pickedIndex = local.Index;
-                    }
-                    else if (d is null)
-                    {
-                        Log($"平板要切换的显示器（序号 {index}）不在我们发出的列表里，忽略");
-                        return;
-                    }
-                    else
-                    {
-                        pickedName = d.DeviceName;
-                        pickedIndex = d.Index;
-                    }
-                    cfg.Source = "display";
-                    cfg.DisplayIndex = pickedIndex;
-                    cfg.DisplayName = pickedName;
-                }
-                // 写前先确认密钥是最新的（服务侧可能刚换过密钥）
-                RefreshConfigKey();
-                OptionsStore.TrySave(cfg);
-                if (OptionsStore.LastSaveWarning.Length > 0)
-                {
-                    Log("保存配置失败：" + OptionsStore.LastSaveWarning);
-                }
+                        else
+                        {
+                            // ⚠️ 必须按**我们发给平板的那份列表**解析序号，**不能重新枚举**：
+                            //
+                            //    平板回的是"我看到的第 N 块屏"；虚拟屏的设备节点每次重启都会改名
+                            //    （\\.\DISPLAY53 → 57 → …，见 AGENTS.md 第十节），重新枚举后
+                            //    同样的序号可能指向另一块屏 —— 平板"没动"的选择会被悄悄改成主屏
+                            //    （实测：13:26 平板没操作，配置里的副屏却变成了 DISPLAY1。）
+                            //
+                            //    列表还没发出去过（刚启动）时才退回本地枚举。
+                            var d = _agentDisplays.FirstOrDefault(x => x.Index == index);
+                            if (d is null && _agentDisplays.Count == 0)
+                            {
+                                var local = ScreenCapture.ListDisplays().FirstOrDefault(x => x.Index == index);
+                                if (local is null)
+                                {
+                                    Log($"平板要切换的显示器（序号 {index}）不存在，忽略");
+                                    return;
+                                }
+                                pickedName = local.DeviceName;
+                                pickedIndex = local.Index;
+                            }
+                            else if (d is null)
+                            {
+                                Log($"平板要切换的显示器（序号 {index}）不在我们发出的列表里，忽略");
+                                return;
+                            }
+                            else
+                            {
+                                pickedName = d.DeviceName;
+                                pickedIndex = d.Index;
+                            }
+                            sourceKind = "display";
+                        }
 
-                Log($"平板切换了投屏源，已保存：{cfg.Source}（{cfg.DisplayName}）");
+                        // 写前先确认密钥是最新的（服务侧可能刚换过密钥）
+                        RefreshConfigKey();
 
-                // 同步"上一次的值" —— 否则下一轮 ApplyConfigChanges 会把采集目标重建一遍
-                options.Source = cfg.Source;
-                options.DisplayIndex = cfg.DisplayIndex;
-                options.DisplayName = cfg.DisplayName;
-            }
-            catch (Exception ex)
-            {
+                        // ⭐ 用 TryUpdate：在**跨进程锁内**重新读盘再改再存 ——
+                        //    否则这一份内存里的旧值会把用户刚改的设置盖回去。
+                        OptionsStore.TryUpdate(cfg =>
+                        {
+                            cfg.Source = sourceKind;
+                            cfg.DisplayIndex = pickedIndex;
+                            cfg.DisplayName = pickedName;
+                        }, out _);
+                        if (OptionsStore.LastSaveWarning.Length > 0)
+                        {
+                            Log("保存配置失败：" + OptionsStore.LastSaveWarning);
+                        }
+
+                        Log($"平板切换了投屏源，已保存：{sourceKind}（{pickedName}）");
+
+                        // 同步"上一次的值" —— 否则下一轮 ApplyConfigChanges 会把采集目标重建一遍
+                        options.Source = sourceKind;
+                        options.DisplayIndex = pickedIndex;
+                        options.DisplayName = pickedName;
+                    }
+                    catch (Exception ex)
+                    {
                 Log($"保存平板选择的投屏源失败: {ex.Message}");
             }
         };
@@ -1530,24 +1538,26 @@ internal static partial class Program
             var (ok, secondary, detail) = await runner.EnableExtendedSecondaryDisplayAsync();
             if (ok && secondary is not null)
             {
-                var cfg = OptionsStore.Load();
-                cfg.Source = "display";
-                cfg.DisplayIndex = secondary.Index;
-                cfg.DisplayName = secondary.DeviceName;
-                cfg.DisplayId = secondary.DeviceId;
                 // 写前先确认密钥是最新的（服务侧可能刚换过密钥）
                 RefreshConfigKey();
-                OptionsStore.TrySave(cfg);
+                string sourceKind = "display";
+                OptionsStore.TryUpdate(cfg =>
+                    {
+                    cfg.Source = "display";
+                    cfg.DisplayIndex = secondary.Index;
+                    cfg.DisplayName = secondary.DeviceName;
+                    cfg.DisplayId = secondary.DeviceId;
+                }, out _);
                 if (OptionsStore.LastSaveWarning.Length > 0)
                 {
                     Log("保存配置失败：" + OptionsStore.LastSaveWarning);
                 }
 
                 // 同步更新 lastOptions，避免下一轮 ApplyConfigChanges 重复重建目标
-                lastOptions.Source = cfg.Source;
-                lastOptions.DisplayIndex = cfg.DisplayIndex;
-                lastOptions.DisplayName = cfg.DisplayName;
-                lastOptions.DisplayId = cfg.DisplayId;
+                lastOptions.Source = "display";
+                lastOptions.DisplayIndex = secondary.Index;
+                lastOptions.DisplayName = secondary.DeviceName;
+                lastOptions.DisplayId = secondary.DeviceId;
                 Log($"扩展副屏配置已保存：{secondary.DeviceName} ({secondary.Width}×{secondary.Height})");
             }
             else

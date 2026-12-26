@@ -2564,6 +2564,92 @@ P 帧的残差是相对**编码器的参考帧**算的。解码器把它当参�
 5. `gh release create v1.0.0 --notes-file ... <资产>`（`gh` 需要代理时设 `HTTPS_PROXY=http://127.0.0.1:10810`）
 6. 校验和自检：本地 `Get-FileHash` vs `.sha256` 文件 vs 从 GitHub 下载回来的那份，**三者一致**
 
+### 4.16 全新安装验收（v1.0.0 → v1.0.1）：装完才暴露的两个 bug
+
+#### 验收流程（可复用）
+
+```powershell
+# 1) 全部删干净（PC 端连配置/驱动 + 平板 App 也卸）
+powershell -File tools\clean-uninstall.ps1 -RemoveApp
+# 2) 装刚构建的 MSI（静默）
+msiexec /i artifacts\ScreenLink-1.0.0-win-x64-zh-CN.msi /qn /norestart
+# 3) 装平板 APK
+powershell -File D:\packageAPK\package-apk.ps1 -ProjectDir ...\android -BuildType release -Install
+# 4) 设配置 → 等代理起来 → 核对流/清晰度/CPU
+```
+
+验收结论：**全新安装 → USB 自动连上（免认证）→ 投流 2880×1792 @20fps → 画面文字锐利 → 代理 CPU 静止 0.85 核 / 活跃 2.51 核** ✓
+
+#### 🐛 ① 静默安装默认装成「每用户」→ **服务不注册 → 装完完全不能用**
+
+MSI 是双向包（`Scope="perUserOrMachine"`）：交互安装有选项页让用户选范围，
+**静默安装（`/qn`）没有页面可问**，于是沿用 `INSTALLSCOPE` 的默认值 `"2"`（每用户）：
+
+```
+msiexec /i xxx.msi /qn
+→ 装到 %LOCALAPPDATA%\Programs\ScreenLink
+→ **不注册服务**（普通用户注册不了 SYSTEM 服务）→ 装完投不了屏
+```
+
+（实测 2026-12-25：`Program Files` 目录是空的、服务不存在、每用户目录 67 个文件。）
+
+**修法**（`installer/ScreenLink.Installer.wxs`）：
+
+* 静默安装（`UILevel <> "5"`）→ 强制 `ALLUSERS=1` + 清 `MSIINSTALLPERUSER` +
+  **显式把 `INSTALLFOLDER` 指到 `[MACHINEPROGRAMFILES]\ScreenLink\`**
+  （⚠️ 只翻 `ALLUSERS` 不够 —— MSI 早就把目录解析成每用户路径了，实测过）；
+* 交互安装的**默认**也改成"为整台计算机"（`INSTALLSCOPE` 默认 `"2"` → `"1"`，
+  用户明确要求：**默认就该是给所有用户装到 Program Files**）；
+* 仍可显式装每用户版：`msiexec /i ... /qn ALLUSERS=2 MSIINSTALLPERUSER=1`。
+
+> ⚠️ `tools/deploy-msi.ps1` 本来就带 `ALLUSERS=1` ✓ —— 所以这条只坑"手工静默安装"的人。
+
+#### 🐛 ② 用户的设置被**别的进程**悄悄改回去（最难查的一类 bug）
+
+**现象**：用户把 `Fps` 改成 20、`MaxWidth/MaxHeight` 改成 2880×1800，
+**几秒后**磁盘上又变回 `Fps=60` / `2560×1440`；但 `Sharpen` / `EncoderQuality` / `Source` /
+`SecondaryResolution` 都还是用户设的值 —— **只坏了一部分**。
+
+**抓法（新加的诊断手段 ⭐）**：给 `OptionsStore.TrySaveCore` 加了一条写入审计 ——
+每次写盘都往 `%ProgramData%\ScreenLink\logs\config-writes.log` 记一行：
+
+```
+2026-12-25 23:35:46.941 | proc=ScreenLink.Service | Fps=60 | Max=2560x1440 | Sharpen=0.6 | Q=22 | Source=session0 | Sec=1920x1080
+2026-12-25 23:35:48.298 | proc=ScreenLink         | Fps=60 | Max=2560x1440 | Sharpen=0.5 | Q=12 | Source=session0 | Sec=2880x1800
+```
+
+⇒ 一眼看出**两个写者**、以及各自写了什么 ⭐（没有这个日志，这个 bug 能查一整天）。
+
+**根因（两个）**：
+
+1. **WPF 界面（`ScreenLink.exe`）拿着"启动时读到的旧值"写回整份配置**：
+   `SaveOptionsToDisk` 里 `o = OptionsStore.Load()`（读盘是新的 ✓），
+   但紧接着**用界面控件的值覆盖十几个字段** —— 而控件的值是**界面启动时**加载的，
+   别的进程之后改的配置它不知道 ✗。
+   * 修法 1：界面的 2 秒轮询里发现**配置文件被外部改过**（mtime+长度变了）
+     → 重新读盘刷新控件（`ReloadIfConfigChangedOnDisk`）。
+   * 修法 2（关键）：磁盘变了就**丢弃待保存的编辑**再刷新 ——
+     以前"有待保存就先让它存完"，那个待保存里装的正是**旧控件值**，一存就盖回去。
+2. **`OptionsStore.Load()` 自己会写盘**（缺配对凭据时把**整份内存配置**写回去）——
+   任何一次拿到偏旧内容的 Load 都会把用户设置冲掉。
+   * 修法：只在**配置确实损坏**（recovered）时才用默认值整体写回；
+     「只是缺配对凭据」→ **只把这两个字段合并进去**（在跨进程锁内）。
+
+#### ⭐ 配套：配置的**跨进程写锁**（`OptionsStore.TryUpdate`）
+
+服务(Session 0) / 代理(Session 1) / 界面 / cfgtool **四个进程**都写同一个 `screenlink.json`，
+各自「Load → 改 → TrySave」→ **谁 Load 早、Save 晚谁赢**。
+
+* 加了**跨进程文件锁**（`%ProgramData%\ScreenLink\config.lock`，`FileShare.None`）：
+  ⚠️ **不能用命名互斥量** —— 它按**会话**隔离，服务在 Session 0、代理/界面在 Session 1，
+  根本不是同一个命名空间。
+* 加了 `OptionsStore.TryUpdate(mutate, out error)`：**在锁内** Load → 改 → 存，
+  而且**读不到配置就绝不写**（否则会用默认值覆盖用户的文件 —— AGENTS.md 4.6 的老坑）。
+* 所有"自动写配置"的地方（代理的副屏同步 / 显示看门狗 / 平板切屏请求 / cfgtool）都改用了它。
+
+> ⚠️ `TryUpdate` 里 mutate 是在**锁内重新读到的**对象上改 ——
+> 所以调用方拿着旧内存副本也冲不掉用户设置 ✓
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。

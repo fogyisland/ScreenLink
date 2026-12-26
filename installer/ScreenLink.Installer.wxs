@@ -151,7 +151,12 @@
 
     <!-- =================== Secure Public UI Properties ===================== -->
     <Property Id="INSTALLFOLDER" Secure="yes" />
-    <Property Id="INSTALLSCOPE" Value="2" Secure="yes" />
+    <!-- ⚠️ 默认按『为整台计算机』装（2026-12-25 改）：
+     INSTALLSCOPE: 1 = 为整台计算机（C:\Program Files\ScreenLink + 注册服务），
+                  2 = 仅为当前用户（%LOCALAPPDATA%\Programs\ScreenLink，**不注册服务**）。
+     每用户版装完是**不能投屏**的（普通用户注册不了 SYSTEM 服务），
+     所以默认必须是整台计算机；确实要每用户版可在选项页手动选。 -->
+    <Property Id="INSTALLSCOPE" Value="1" Secure="yes" />
     <Property Id="DESKTOPSHORTCUT" Value="1" Secure="yes" />
     <!-- 可选驱动：虚拟显示器（默认装，和 Inno 安装器一致）/ 虚拟 HID（默认不装）。只在"为整台计算机安装"时有意义 -->
     <Property Id="INSTALLVDD" Value="1" Secure="yes" />
@@ -243,6 +248,44 @@
                  Before="CostInitialize"
                  Sequence="execute"
                  Condition="UILevel = &quot;5&quot; AND INSTALLSCOPE = &quot;2&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+
+    <!--
+        Silent installs (UILevel <> "5") have no options page to ask the
+        user for a scope, so the package used to fall back to its default
+        INSTALLSCOPE="2" => **per-user**.
+
+        That is a trap: a per-user install does NOT register the ScreenLink
+        service (a normal user cannot create one) and does not install the
+        virtual display driver, so the product is installed but **cannot
+        project anything**. (Verified 2026-12-25: `msiexec /i ... /qn`
+        landed in %LOCALAPPDATA%\Programs\ScreenLink with no service.)
+
+        Default silent installs to **per-machine** (service + driver).
+        A per-user silent install is still possible explicitly:
+        `msiexec /i ... /qn ALLUSERS=2 MSIINSTALLPERUSER=1`.
+    -->
+    <SetProperty Id="MSIINSTALLPERUSER"
+                 Action="ClearInstallPerUserSilent"
+                 Value=""
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel &lt;&gt; &quot;5&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+    <SetProperty Id="ALLUSERS"
+                 Action="SetAllUsersPerMachineSilent"
+                 Value="1"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel &lt;&gt; &quot;5&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
+
+    <!-- INSTALLFOLDER 也要显式指到机器路径：
+         只翻 ALLUSERS 不够 —— MSI 早就把目录解析成
+         %LOCALAPPDATA%\Programs\ScreenLink\ 了（实测 2026-12-25）。 -->
+    <SetProperty Id="INSTALLFOLDER"
+                 Action="SetInstallFolderMachineSilent"
+                 Value="[MACHINEPROGRAMFILES]\ScreenLink\"
+                 Before="CostInitialize"
+                 Sequence="execute"
+                 Condition="UILevel &lt;&gt; &quot;5&quot; AND NOT (ALREADYINSTALLED_USER OR ALREADYINSTALLED_MACHINE) AND NOT REMOVE = &quot;ALL&quot;" />
 
     <!--
         Existing installation preservation (Repair / Upgrade / UI Uninstall):
