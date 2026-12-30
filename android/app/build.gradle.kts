@@ -31,8 +31,14 @@ android {
         applicationId = "com.screenlink.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        // ⚠️ **版本号要和 Windows 端对齐**（2026-12-30 改）。
+        //    以前一直写 1.0，发布出去的包却叫 ScreenLink-1.0.1-android.apk ——
+        //    平板上「关于」里显示 1.0，跟发布版本对不上。
+        //    versionCode 每次发布要**递增**（升级安装靠它）。
+        //    ⚠️ 这两个值**不参与协议握手**（协议版本是 Protocol.kt 里的 PROTOCOL_VERSION=2），
+        //    所以改它们不会影响两端连通性 ✓
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     signingConfigs {
