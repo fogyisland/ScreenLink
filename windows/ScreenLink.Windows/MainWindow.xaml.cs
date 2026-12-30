@@ -1716,6 +1716,26 @@ public partial class MainWindow : Window
     /// </summary>
     private string _configStampSeen = "";
 
+    /// <summary>
+    /// 界面上次从磁盘读到的配置（"基线"）。
+    ///
+    /// 用途：**判断用户到底改没改过某个字段** ——
+    /// 没改过就不能拿控件值覆盖磁盘（那个值可能是别的进程刚写进去的）。
+    /// 见 <see cref="SaveOptionsToDisk"/> 里的基线比对。
+    /// </summary>
+    private ScreenLink.Windows.Core.Configuration.ServiceOptions? _baseline;
+
+    /// <summary>两组共享目录是否一样（顺序也要一样）。</summary>
+    private static bool SharedFoldersEqual(List<string>? a, List<string>? b)
+    {
+        var x = a ?? new List<string>();
+        var y = b ?? new List<string>();
+        if (x.Count != y.Count) return false;
+        for (int i = 0; i < x.Count; i++)
+            if (!string.Equals(x[i], y[i], StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
     /// <summary>取配置文件的"版本"标识（写入时间 + 长度）。</summary>
     private static string ConfigStamp()
     {
@@ -1894,6 +1914,10 @@ public partial class MainWindow : Window
             _uiReady = prev;
         }
 
+        // ⚠️ **基线 = 界面刚读到的这份配置**（2026-12-30 修）。
+        //    保存时拿它比对：控件值 == 基线 → 用户没动过 → 别用控件值覆盖磁盘。
+        _baseline = o;
+
         UpdateOverviewUi();
     }
 
@@ -1972,28 +1996,63 @@ public partial class MainWindow : Window
         try
         {
             var o = ScreenLink.Windows.Core.Configuration.OptionsStore.Load();
-            o.Fps = (int)Math.Round(FpsSlider.Value);
-            o.Bitrate = (int)Math.Round(BitrateSlider.Value) * 1_000_000;
-            o.TouchReturn = TouchCheck.IsChecked == true;
-            o.MaxWidth = SelectedMaxWidth();
-            o.MaxHeight = SelectedMaxHeight();
+            var b = _baseline;
+
+            // ⚠️⚠️ **只写用户真的改过的字段**（2026-12-30 修，4.18 的方案②）
+            //
+            // 以前这里是「把十几个字段**无条件**用控件值盖掉」——
+            // 而控件值可能是**界面启动时**读到的旧值（这期间别的进程改了配置它不知道）。
+            // ⇒ 用户刚设的 Fps=20 / 2880×1800 会被盖回 60 / 2560×1440（实测，审计日志可查）。
+            //
+            // 现在用**基线比对**：`b` = 界面上次从磁盘读到的值。
+            //   * 控件值 == 基线  → 用户**没动过** → 保留**磁盘上现在的值**（可能是别人刚写的）；
+            //   * 控件值 != 基线  → 用户**真改了** → 才写控件值。
+            //
+            // ⚠️ 基线在每次从磁盘刷新控件时更新（ApplyOptionsToUi 末尾）。
+
+            int fps = (int)Math.Round(FpsSlider.Value);
+            if (b != null && b.Fps != fps) o.Fps = fps;
+
+            int bitrate = (int)Math.Round(BitrateSlider.Value) * 1_000_000;
+            if (b != null && b.Bitrate != bitrate) o.Bitrate = bitrate;
+
+            bool touch = TouchCheck.IsChecked == true;
+            if (b != null && b.TouchReturn != touch) o.TouchReturn = touch;
+
+            int maxW = SelectedMaxWidth();
+            int maxH = SelectedMaxHeight();
+            if (b != null && b.MaxWidth != maxW) o.MaxWidth = maxW;
+            if (b != null && b.MaxHeight != maxH) o.MaxHeight = maxH;
 
             // 编码器
-            o.Encoder = (EncoderCombo.SelectedItem as ComboItem)?.Value ?? "software";
-            o.RateControl = (RateControlCombo.SelectedItem as ComboItem)?.Value ?? "icq";
+            string encoder = (EncoderCombo.SelectedItem as ComboItem)?.Value ?? "software";
+            if (b != null && !string.Equals(b.Encoder ?? "", encoder, StringComparison.Ordinal))
+                o.Encoder = encoder;
+
+            string rateControl = (RateControlCombo.SelectedItem as ComboItem)?.Value ?? "icq";
+            if (b != null && !string.Equals(b.RateControl ?? "", rateControl, StringComparison.Ordinal))
+                o.RateControl = rateControl;
 
             // 链路模式（USB / WiFi / 自动）
-            o.LinkMode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
-            o.WifiHost = (WifiHostBox.Text ?? "").Trim();
+            string linkMode = (LinkModeCombo.SelectedItem as ComboItem)?.Value ?? "auto";
+            if (b != null && !string.Equals(b.LinkMode ?? "", linkMode, StringComparison.Ordinal))
+                o.LinkMode = linkMode;
+
+            string wifiHost = (WifiHostBox.Text ?? "").Trim();
+            if (b != null && !string.Equals(b.WifiHost ?? "", wifiHost, StringComparison.Ordinal))
+                o.WifiHost = wifiHost;
 
             // 协议端口（平板 listen / 电脑 listen / 电脑拨号 共用）
-            o.Port = ParsePortBox(PortBox?.Text, o.Port);
+            int port = ParsePortBox(PortBox?.Text, o.Port);
+            if (b != null && b.Port != port) o.Port = port;
 
             // 广播（只对 WiFi 有意义 —— USB 模式下界面已经把开关藏了）
-            o.BroadcastMode = BroadcastCheck?.IsChecked == true;
+            bool broadcast = BroadcastCheck?.IsChecked == true;
+            if (b != null && b.BroadcastMode != broadcast) o.BroadcastMode = broadcast;
 
             // 共享目录（平板浏览电脑文件）
-            o.SharedFolders = _shareFolders.ToList();
+            if (b != null && !SharedFoldersEqual(b.SharedFolders, _shareFolders))
+                o.SharedFolders = _shareFolders.ToList();
 
             if (RbWindow.IsChecked == true)
             {
@@ -2015,19 +2074,22 @@ public partial class MainWindow : Window
             else if (RbDisplay.IsChecked == true)
             {
                 // 某块显示器（主屏 / 副屏 / 自动副屏）
-                o.Source = "display";
                 var sel = DisplayCombo?.SelectedItem as DisplayChoice;
-                if (sel?.Index == -2)
+                int idx = sel?.Index == -2 ? -1 : (sel?.Index ?? -1);
+                string name = sel?.Index == -2 ? "" : (sel?.DeviceName ?? "");
+
+                // ⚠️ 同样走基线比对：控件里的选择和基线一样 = 用户没动过
+                //    → 保留磁盘上的值（「刷新显示器列表」那条自动路径就会在这里
+                //    把启动时的旧选择写回去 —— 4.18 抓到的真凶）。
+                bool displayTouched = b == null
+                    || b.DisplayIndex != idx
+                    || !string.Equals(b.DisplayName ?? "", name, StringComparison.Ordinal);
+
+                if (b == null || b.Source != "display") o.Source = "display";
+                if (displayTouched)
                 {
-                    // 自动副屏：不写名字/序号，让代理按 DeviceId 找虚拟显示器
-                    //（\\.\DISPLAYxx 会随设备节点重启变化，名字不可靠）
-                    o.DisplayIndex = -1;
-                    o.DisplayName = "";
-                }
-                else
-                {
-                    o.DisplayIndex = sel?.Index ?? -1;
-                    o.DisplayName = sel?.DeviceName ?? "";
+                    o.DisplayIndex = idx;
+                    o.DisplayName = name;
                 }
             }
             else if (!_sourceTouched && _loadedSource.Length > 0)
