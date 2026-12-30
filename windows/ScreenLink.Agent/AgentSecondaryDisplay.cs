@@ -128,6 +128,18 @@ internal static partial class Program
                 return false;   // 解析不出来 / 平板还没连上 → 不做任何改动
             }
 
+            // ⚠️⚠️ **自适应缩放要由配置驱动地锁住**（2026-12-30 修）。
+            //
+            //    自适应缩放会为了凑目标帧率把**采集分辨率**降回去
+            //    （实测 2880×1800 被压到 2304×1440 = 80% → 清晰度白提）。
+            //
+            //    以前这个锁写在 `ApplySecondaryResolutionAsync` 的**成功分支**里，
+            //    而"分辨率本来就对得上 / 虚拟屏还没接上桌面"时根本不会走到那里
+            //    → **锁就漏了** → 流一直是 80% 的 2304×1440。
+            //
+            //    ⇒ 只要**配置里写了副屏分辨率**，就锁住自适应缩放。
+            runner.AdaptiveScaleEnabled = false;
+
             var now = DateTime.UtcNow;
             if ((now - _lastAutoSyncAt).TotalSeconds < 30) return false;
 
@@ -154,7 +166,12 @@ internal static partial class Program
             //    那时再来同步分辨率才对。
             if (dev is not null && (!dev.IsAttached || dev.Width <= 0 || dev.Height <= 0))
             {
-                Log("副屏分辨率：虚拟屏当前没接在桌面上（0×0 未连接）→ 本轮不折腾它（等它接上桌面再同步）");
+                // ⚠️ 这条日志**要限流**：同步循环每秒跑一次，不限流的话日志会每秒长一行。
+                if ((now - _lastNotAttachedLogAt).TotalMinutes >= 2)
+                {
+                    _lastNotAttachedLogAt = now;
+                    Log("副屏分辨率：虚拟屏当前没接在桌面上（0×0 未连接）→ 本轮不折腾它（等它接上桌面再同步）");
+                }
                 return false;
             }
 
@@ -218,6 +235,9 @@ internal static partial class Program
 
     /// <summary>自动同步暂停到什么时候（连续失败太多次时用）。</summary>
     private static DateTime? _syncPauseUntil;
+
+    /// <summary>上次记「虚拟屏没接在桌面上」这条日志的时刻（限流用）。</summary>
+    private static DateTime _lastNotAttachedLogAt = DateTime.MinValue;
 
     /// <summary>连续失败多少次后暂停自动同步。</summary>
     private const int MaxSyncFailures = 3;
