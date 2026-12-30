@@ -134,9 +134,29 @@ internal static partial class Program
             // 刚应用过 → 冷却期内不再重复（设备重启后显示状态还在抖）
             if ((now - _lastAppliedAt).TotalSeconds < ApplyCooldownSeconds) return false;
 
+            // ⚠️ 连续失败太多次 → 暂停自动同步（等用户手动干预，别再自己折腾）
+            if (_syncPauseUntil.HasValue && now < _syncPauseUntil.Value) return false;
+
             DisplayInfo? dev = VirtualDisplayController.FindVirtualDisplay(options.DisplayId);
             if (dev is not null && dev.Width == targetW && dev.Height == targetH)
                 return false;   // 已经是目标分辨率 → 不用折腾
+
+            // ⚠️⚠️ 虚拟屏**当前没接在桌面上**（0×0 未连接）→ 别去改它的分辨率。
+            //
+            //    为什么：改分辨率要**重启虚拟屏设备节点**（副作用大：设备名会变、
+            //    采集被打断、留下一堆僵尸显示节点）。可一块**没接在桌面上**的屏
+            //    根本不需要什么分辨率 —— 纯副作用，没有收益。
+            //
+            //    实测（2026-12-30）：这个分支不判的话，代理每 30 秒重启一次设备节点，
+            //    设备名从 DISPLAY10 一路涨到 DISPLAY30+，每次重启都把采集打断
+            //    （日志「采集失败：没有新画面（设备被重置）」）。
+            //    等虚拟屏真正接上桌面（扩展模式）之后，拓扑那边会把它带起来，
+            //    那时再来同步分辨率才对。
+            if (dev is not null && (!dev.IsAttached || dev.Width <= 0 || dev.Height <= 0))
+            {
+                Log("副屏分辨率：虚拟屏当前没接在桌面上（0×0 未连接）→ 本轮不折腾它（等它接上桌面再同步）");
+                return false;
+            }
 
             _lastAutoSyncAt = now;
             Log($"副屏分辨率：当前 {dev?.Width}x{dev?.Height}，与配置「{want}」不一致 → 重新应用");
@@ -193,6 +213,18 @@ internal static partial class Program
     /// <summary>上次成功应用副屏分辨率的时刻。</summary>
     private static DateTime _lastAppliedAt = DateTime.MinValue;
 
+    /// <summary>自动同步连续失败次数（达到上限就暂停，别再自己折腾）。</summary>
+    private static int _syncFailStreak;
+
+    /// <summary>自动同步暂停到什么时候（连续失败太多次时用）。</summary>
+    private static DateTime? _syncPauseUntil;
+
+    /// <summary>连续失败多少次后暂停自动同步。</summary>
+    private const int MaxSyncFailures = 3;
+
+    /// <summary>暂停自动同步多久（分钟）。</summary>
+    private const int SyncPauseMinutes = 10;
+
     /// <summary>
     /// 应用完之后的冷却时间（秒）。
     ///
@@ -243,12 +275,30 @@ internal static partial class Program
 
         bool ok = VirtualDisplayController.TryApplyResolution(
             width, height, hz, options.DisplayId, out string detail);
-        Log(ok ? $"副屏分辨率：{detail}" : $"副屏分辨率：{detail}");
+        Log($"副屏分辨率：{detail}");
 
-        if (!ok) return false;
-
-        // 刚应用过 → 冷却 2 分钟，别让"保持一致"的同步马上又来一轮
+        // ⚠️⚠️ **成功失败都要记冷却时间**（2026-12-30 修）。
+        //
+        //    以前只在成功时记 `_lastAppliedAt`；可失败路径上 `TryApplyResolution`
+        //    **可能已经把设备节点重启过了**（副作用已经发生：设备名变了、采集被打断、
+        //    留下一堆僵尸显示节点）—— 不记冷却 →「保持一致」的同步每 30 秒就来一轮
+        //    → 设备名一路涨（实测 DISPLAY10 → DISPLAY30+），采集被反复打断。
         _lastAppliedAt = DateTime.UtcNow;
+
+        if (!ok)
+        {
+            _syncFailStreak++;
+            if (_syncFailStreak >= MaxSyncFailures)
+            {
+                Log($"副屏分辨率：连续 {_syncFailStreak} 次应用失败 → 暂停自动同步 {SyncPauseMinutes} 分钟" +
+                    "（等虚拟屏接上桌面，或在界面里手动改一次）");
+                _syncPauseUntil = DateTime.UtcNow.AddMinutes(SyncPauseMinutes);
+                _syncFailStreak = 0;
+            }
+            return false;
+        }
+
+        _syncFailStreak = 0;
 
         // ---- 锁定采集分辨率 ----
         // 自适应缩放会为了凑目标帧率把分辨率降回去（实测 100% → 90%），

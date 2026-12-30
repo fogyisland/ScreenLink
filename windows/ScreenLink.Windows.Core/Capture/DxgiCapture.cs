@@ -137,7 +137,18 @@ public sealed class DxgiCapture : IDisposable
             List<DisplayInfo> knownDisplays = SafeListDisplays();
             foreach (DisplayInfo d in knownDisplays)
             {
-                if (d.IsAttached && DisplayTopologyManager.IsVirtualDisplayDevice(d))
+                // ⚠️⚠️ **这里不能要求 IsAttached**（2026-12-30 修）——
+                //
+                //    原来的判据是「IsAttached && 是虚拟屏」，可虚拟屏**当前没接在桌面上**
+                //    时（0×0 未连接）IsAttached 就是 false → 守卫**不生效** →
+                //    于是照样在「挂着 IddCx 输出的那块适配器」上建桌面复制 →
+                //    **原生崩溃 0xC0000005**（coreclr.dll 偏移 0x1d45dc）→
+                //    代理进程直接死 → 服务 5/10/15 秒一轮地重启它 →
+                //    每次重启都重新连平板 → 用户看到「连接时反复弹提示」。
+                //
+                //    本机只要**装了** IddCx 虚拟显示器（接不接在桌面上都一样）
+                //    就整块不用 DXGI —— 与 AGENTS.md 4.10 的结论一致。
+                if (DisplayTopologyManager.IsVirtualDisplayDevice(d))
                 {
                     LastCreateError = "本机有虚拟显示器（原生崩溃风险，整块不走 DXGI）";
                     Trace?.Invoke("DXGI: 本机有虚拟显示器 → 整块不走 DXGI（原生崩溃风险；GDI 反而更快）");
