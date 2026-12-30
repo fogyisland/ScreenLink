@@ -3115,6 +3115,60 @@ APP: upscale: container=3048x1695 rect=2724x1695 video=2880x1792 windowScale=1.0
 >   以前一直写 1.0，发布出去的包却叫 1.0.1，平板上「关于」显示的版本对不上。
 >   这两个值**不参与协议握手**（协议版本是 `Protocol.kt` 的 `PROTOCOL_VERSION = 2`），改它不影响连通性。
 
+### 4.25 🔍 v1.0.1 发布后全面体检（2026-12-30 17:14–17:32）
+
+**结论：核心链路全绿；揪出 1 条待查线索（返回键收起界面后帧冻结）。体检中途用户停掉服务，线索留到下次。**
+
+#### ✅ 体检清单（全部实测，不是推断）
+
+| 项 | 结果 |
+|---|---|
+| 服务 / 代理 / 界面 | Running / 代理 1 个（PID 34560，**16:43:45 起没重启过**）/ 界面 1 个 |
+| 崩溃 | **0 次**（Id=1000）。16:28 那批 16 条 Id=1001 是 `LiveKernelEvent(WATCHDOG 显卡)` + `AppTermFailureEvent(带 atk.*)`，**与 ScreenLink 无关** |
+| 流 | **2880×1792**，Link=True，Transport=usb，静止 5 fps |
+| 副屏 | **DISPLAY97 稳定不再重启**（修复前 DISPLAY10→97 每 30 秒死循环）|
+| 配置 | Fps=20 / 2880×1800 / Sharpen=0.5 / Q=12 / 16M / Source=display / DisplayId=Root\MttVDD ✓ |
+| 界面不再偷写配置 | `config-writes.log` 最后一条 **16:42:19**，之后 0 次（基线比对生效）✓ |
+| 平板端 | versionName=1.0.1(versionCode=2)、服务=1（**前台服务**）、quit.flag **不存在** |
+| 返回键回归 | 按后：服务在、Link 不断、帧继续涨、不写标记 ✓ |
+| CPU | 活跃 1.07 核；静止发帧 ≈0.8 核；（帧冻结后 0 核——见下面线索）|
+| 外网 222.79.121.141:50000 | 16 条**全是历史 TIME_WAIT，45 秒 0 新增**；代码里只有 Loopback 与 LAN 发现会 Connect → 与当前会话无关 |
+| 部署一致性 | 16:11 部署的 7 文件 vs 16:52 MSI 重编译**哈希不同但语义一致**（16:11 之后只改了 Android/MfTest/文档，Windows 运行时源码没动）|
+
+#### ⚠️ 待查线索（下次第一件事）：返回键收起界面后，帧冻结
+
+**现象链**（17:24 BACK → 17:29 起冻结）：
+
+```
+BACK → MainActivity finish（closingByBack，服务保持前台）
+→ ~2 分钟后代理 FramesSent 冻结 11980、fps=0.0（采集 0.1ms = 循环根本没跑）
+→ 平板 socket Recv-Q 堆 4 MB 不消费 → 画面必然冻在最后一帧
+→ 但 Link=True、health 还在写、50000 两端 ESTABLISHED（假活）
+```
+
+**两个候选根因**：
+
+* **A（平板侧）**：读取/解码协程挂在 **MainActivity 生命周期**上 → Activity finish 后没人读 socket → TCP 背压 → 代理 send 阻塞、整环停转。
+* **B（代理侧）**：「静止降速」还有更深一级——静止 N 秒后**彻底停发**等输入唤醒（日志 `静止降速中 | 静止时 5 fps` 目标 5 实际 0.0，可疑）。
+
+**鉴别实验（2 分钟）**：`adb shell am start -n com.screenlink.android/.MainActivity` 拉起界面 →
+
+* 帧**立刻恢复** = A → 修法：读循环挪进 Service，或 BACK 只隐藏窗口不 finish；
+* **不恢复** = B → 查 `LinkSessionRunner` 静止停发分支，确认是不是故意的。
+
+> 修复前 BACK 是 `doExit()`（更糟：会话直接死 + 写标记连不上）；现在至少**会话活着、拉起 UI 即恢复**，属于"待优化"不是"致命"。
+
+#### 🧰 体检方法坑（都是这次踩过的，省下次时间）
+
+1. **quit.flag 判断**：`adb shell "ls xx 2>/dev/null"` 文件不存在时输出是**空串**，PowerShell 里 grep `No such` 永远匹配不上 → 误报"存在"。正确写法：
+   `if [ -f <path> ]; then echo YES; else echo NO; fi`。
+2. **进程 CPU**：服务子进程上 `OpenProcess/GetProcessTimes` 可能**拒绝访问**；最稳的是 `Win32_Process.KernelModeTime/UserModeTime` 两次采样差分（单位 100ns，÷10000=ms），不需要 Get-Counter。
+3. **同源码两次构建哈希必然不同**（MVID/时间戳非确定性）→ 部署一致性看 **git 是否同提交**，别拿 SHA256 硬比对然后吓一跳。
+4. **netstat 的 TIME_WAIT 行 PID 恒为 0（Idle）** → 无法归因；要么 grep 代码，要么**隔 45 秒抓两次看有没有新增**。
+5. **体检直接读 `agent-health.txt`**：字段有 Stamp(unix ms)、FramesSent、Fps、Displays[]（DeviceName/DeviceString/Left/Top/Width/Height）、DisplayModes[]、DisconnectKind——比翻日志快得多。
+6. **判断"是不是我们崩了"看 Id=1000 + 模块名**；Id=1001(WER) 里 `LiveKernelEvent`/`AppTermFailureEvent(atk.*)` 是显卡看门狗/华硕工具的事。
+7. **代理日志在 `C:\ProgramData\ScreenLink\logs\agent-YYYYMMDD.log`**（按天滚动），健康文件同目录 `agent-health.txt`；PowerShell 控制台读会乱码，用文件工具读原文件。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
