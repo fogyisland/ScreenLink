@@ -2992,6 +2992,89 @@ Windows 端代理每 10 秒崩溃重启（DXGI 原生崩溃，4.19）
 
 ⇒ **两边都修**：崩溃不再发生（4.19）+ Toast 不再刷屏（4.22）→ 现象消失。
 
+### 4.23 🐛 2026-12-30 续：返回键把平板端「自杀」+ cfgtool 不用密码也能改配置
+
+#### 🐛 返回键按到底 = 平板端自杀（投屏会话直接断掉）
+
+**现象**：外面来一个 `adb shell input keyevent KEYCODE_BACK`（误触、系统手势、别的脚本）
+→ 平板 App 的 `handleBack()` 走到最后一档 → 调 `doExit()` →
+**写「用户手动退出」标记 + 停服务 + 关界面** →
+
+* 平板不再监听 50000 → Windows 端连不上；
+* 代理看到标记就**不再自动拉起 App** → 用户只看到"连不上"，完全不知道原因。
+
+logcat 里的证据：
+
+```
+I/adbd: adbd service requested 'shell,v2,raw:input keyevent KEYCODE_BACK'
+I/MainActivity: 用户请求完全退出
+I/QuitMarker: 已标记「用户手动退出」
+I/ScreenLinkService: 收到退出指令，停止服务
+```
+
+**修法**（语义分家）：
+
+| 动作 | 语义 | 写标记？ | 停服务？ |
+|---|---|---|---|
+| **返回键**（按到底） | **收起界面** | ❌ | ❌（`closingByBack` 让 onDestroy 跳过 stopService） |
+| 设置里的「完全退出」按钮 | 真的退出 | ✅ | ✅ |
+
+⇒ 返回键误触只是收起界面，**投屏会话不断**；想真退出就点那个按钮。
+（`onDestroy` 里加 `&& !closingByBack` 才不会停服务 —— 只改 `handleBack()` 是不够的。）
+
+#### ⭐ `cfgtool` 不用密码也能读/写加密配置
+
+**为什么需要**：设置锁启用后配置是加密的，`cfgtool` 原来只在"给了密码"时才继续，
+否则直接退出 —— 于是**改配置必须去点界面**。
+
+**关键**：生产代码里 `OptionsStore.Load()` / `TryReadConfigJson()` **本来就**会回退到
+`ServiceKeyStore.TryLoadKey()`（`svc\key.dat`，**机器密钥**，拥有者能读）——
+但**保存**路径 `TrySaveCore()` 只认**进程内的会话密钥**。
+
+⇒ `cfgtool` 的修法：没给密码时，把机器密钥 `SetSessionKey()` 进去，然后照常走。
+
+```csharp
+byte[]? machineKey = null;
+try { machineKey = ServiceKeyStore.TryLoadKey(); } catch { }
+if (machineKey is not null && machineKey.Length > 0) {
+    OptionsStore.SetSessionKey(machineKey);   // ← 没有这句就「跳过保存」
+}
+```
+
+> ⚠️ `svc\key.dat` 的 ACL：**SYSTEM 完全控制 + 拥有者（登录用户）Modify**
+> （AGENTS.md 4.5 说"只有 SYSTEM 能读"是**过时的** —— 实测拥有者能读，
+> 这正是 cfgtool 能用机器密钥的原因）。
+
+用法（**密码留空**即可，脚本里要记得给 stdin，否则它会等密码挂住）：
+
+```powershell
+"" | MfTest.exe cfgtool --show
+"" | MfTest.exe cfgtool --set Fps=20 --set MaxWidth=2880 --set MaxHeight=1800
+```
+
+#### ⭐ 「退不出小窗」其实是**时机问题**，不是"MIUI 不给退"
+
+4.22 里我判"这台 ROM 没有可用的编程退出接口" —— **那个结论要修正**：
+
+* `requestFullscreenMode(1)` **调用成功但当时没生效**（App 刚起来，MIUI 还没稳）；
+* 隔一会儿（onResume 的 `postDelayed(500 ms)` 那次）**再请求就成功了**：
+
+```
+APP: smallWindow check: container=3048 小窗=true
+APP: 已请求 MIUI 全屏模式 (requestFullscreenMode(1))
+...
+APP: smallWindow check: container=3048 小窗=false     ← 退出来了
+APP: upscale: container=3048x1695 rect=2724x1695 video=2880x1792 windowScale=1.0 → 0.9458
+```
+
+⇒ **结论**：退小窗是能退的，**只要重试得够久**（原来 3 次 × 600 ms ≈ 1.8 s，太短）。
+现在有 `onResume` 的 500 ms 再来一次 + 每次进入小窗都重试 → 实际退得出来。
+
+> ⚠️ 但**「重起新 task」那个方案仍然不能用**（会无限重起循环）—— 4.22 的结论不变。
+
+**最终效果**（实测）：流 **2880×1792 @ 20fps**（静止时 5fps），
+平板 `windowScale=1.0 → 0.9458`（**1:1 不放大**，字是锐的）。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。

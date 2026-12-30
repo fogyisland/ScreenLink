@@ -43,10 +43,28 @@ public static class ConfigTool
         {
             if (string.IsNullOrEmpty(password))
             {
-                Console.WriteLine("配置已加密，但没有给密码 —— 读不了也改不了。");
-                return 2;
+                // ⚠️⚠️ 没有密码时，先试**服务侧那把机器密钥**（2026-12-30 加）。
+                //
+                //    为什么需要：`OptionsStore.Load()` / `TryReadConfigJson()` 本来就会
+                //    回退到 `ServiceKeyStore.TryLoadKey()`（svc\key.dat，机器包装，
+                //    **拥有者能读**）—— 所以"读"其实不需要密码。
+                //    但**写**路径 `TrySaveCore()` 只认**进程内的会话密钥**，
+                //    没有它就会「配置已加密但本进程没有密钥 —— 跳过保存」。
+                //    ⇒ 这里必须显式 SetSessionKey，才能真正写进去。
+                byte[]? machineKey = null;
+                try { machineKey = ServiceKeyStore.TryLoadKey(); } catch { }
+                if (machineKey is not null && machineKey.Length > 0)
+                {
+                    OptionsStore.SetSessionKey(machineKey);
+                    Console.WriteLine("（没给密码，改用服务侧的机器密钥）");
+                }
+                else
+                {
+                    Console.WriteLine("配置已加密，但没有给密码 —— 读不了也改不了。");
+                    return 2;
+                }
             }
-            if (!UiLock.Unlock(password))
+            else if (!UiLock.Unlock(password))
             {
                 Console.WriteLine("密码不对。");
                 return 2;

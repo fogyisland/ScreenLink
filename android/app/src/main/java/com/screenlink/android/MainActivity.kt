@@ -1078,7 +1078,13 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         }
 
         // 旋转屏幕 / 切换语言导致 Activity 重建时不要停止服务（服务负责持续监听端口）
-        if (!isChangingConfigurations && !recreatingForLanguage) {
+        //
+        // ⚠️⚠️ **返回键收起界面时也不能停服务**（2026-12-30 改）：
+        //    服务停了 → 平板不再监听 50000 → Windows 端连不上，
+        //    而且代理看到「已手动退出」标记就**不再自动拉起 App**
+        //    → 用户只看到"连不上"，完全不知道原因。
+        //    （返回键最容易被误触：外面一个 KEYCODE_BACK 就把整个会话干掉了。）
+        if (!isChangingConfigurations && !recreatingForLanguage && !closingByBack) {
             stopService(Intent(this, ScreenLinkService::class.java))
         }
         super.onDestroy()
@@ -3763,23 +3769,43 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             }
             fullscreen -> setFullscreen(false)
             else -> {
-                // 已经没有东西可退了 → 走「完全退出」。
+                // 已经没有东西可退了 → **收起界面**（不是「完全退出」）。
                 //
-                // ⚠️ 不能用 super.onBackPressed()：那样只会结束 Activity，
-                //    服务被停掉后 Windows 端发现"平板没在监听"，
-                //    会立刻把 App 重新拉起来 —— 用户看到的是"按返回键关不掉，
-                //    反而又弹回来"（2026-12-04 实测：t1028 → t1029）。
-                //    doExit() 会写退出标记，Windows 端就不再自动拉起。
+                // ⚠️⚠️ 这里以前调的是 `doExit()`（2026-12-30 改）——
+                //    doExit() 会做三件事：写「用户手动退出」标记 + 停服务 + 关界面。
+                //    后果是**整个投屏会话断掉而且再也连不上**：
+                //    · 平板不再监听 50000 端口 → Windows 端连不上；
+                //    · 代理看到标记就**不再自动拉起 App** → 用户只看到"连不上"，
+                //      完全不知道要自己去平板上重新打开 App。
+                //
+                //    而返回键**最容易被误触**（连按两下就到底了）——
+                //    实测 2026-12-30：外面发来一个 `KEYCODE_BACK`，
+                //    平板 App 立刻自杀（写标记 + 停服务），投屏会话直接断掉。
+                //
+                // ⇒ 现在：**只关界面**（`closingByBack` 让 onDestroy 不停服务），
+                //    服务继续在后台监听 50000 → Windows 端照旧连着；
+                //    用户想看画面时从「最近任务」划回来就行。
+                //
+                //    真的要"退出程序" → 用设置里的「完全退出」按钮（那才写标记）。
+                closingByBack = true
                 try {
-                    doExit()
+                    finish()
                 } catch (e: Throwable) {
-                    Log.w(TAG, "退出时出错，退回系统默认行为: ${e.message}")
+                    Log.w(TAG, "收起界面时出错: ${e.message}")
                     @Suppress("DEPRECATION")
                     super.onBackPressed()
                 }
             }
         }
     }
+
+    /**
+     * 用户是按返回键收起界面的（不是「完全退出」）。
+     *
+     * ⚠️ 这种情况下**不能停服务** —— 服务停了平板就不再监听 50000，
+     *    Windows 端会立刻连不上（而且代理看到「已手动退出」标记就不再自动拉起）。
+     */
+    private var closingByBack = false
 
     /** 打开/关闭设置浮层。 */
     /**
