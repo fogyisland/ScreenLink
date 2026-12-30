@@ -2521,7 +2521,13 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
         val small = isInSmallWindow()
         smallWindowMode = small
 
-        Log.i(TAG, "smallWindow check: container=${container.width} 小窗=$small")
+        // ⚠️ **状态没变就别打日志**（2026-12-30 修）：
+        //    这个函数每秒都被调一次（布局变化就调），原来每次都打一行
+        //    → 日志被刷爆、排查别的问题时根本找不到有用的行。
+        if (small != lastSmallWindowState) {
+            lastSmallWindowState = small
+            Log.i(TAG, "smallWindow check: container=${container.width} 小窗=$small")
+        }
 
         if (small && !smallWindowHintShown) {
             smallWindowHintShown = true
@@ -2529,8 +2535,12 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             exitSmallWindow()
         } else if (!small) {
             smallWindowHintShown = false
+            smallWindowToastShownAt = 0L
         }
     }
+
+    /** 上一次检测到的小窗状态（只为不刷日志）。 */
+    private var lastSmallWindowState: Boolean? = null
 
     /**
      * 当前是不是在小窗/分屏里。
@@ -2667,13 +2677,9 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
     private fun scheduleSmallWindowRetry() {
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             if (smallWindowRetries >= 3) {
-                // 还是小窗 → 提示用户手动切（全屏按钮在 MIUI 的最近任务界面里）
+                // 还是小窗 → 只能提示用户手动切（见 showSmallWindowFailToast 的说明）
                 if (isInSmallWindow()) {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.toast_small_window_fail),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    showSmallWindowFailToast()
                 }
                 return@postDelayed
             }
@@ -2682,6 +2688,38 @@ class MainActivity : Activity(), ScreenLinkService.Listener {
             scheduleSmallWindowRetry()
         }, 600)
     }
+
+    /**
+     * 「退不出小窗」的提示 —— **只弹一次**（2026-12-30 修）。
+     *
+     * ## 为什么只能靠用户手动切
+     *
+     * ⚠️⚠️ **MIUI 的「自由小窗」没有可用的编程退出接口**（实测这台 ROM）：
+     *   * `Activity.setInFreeFormMode(boolean)` —— **不存在**（HyperOS 去掉了）；
+     *   * `Activity.setInMultiWindowMode(boolean)` —— **不存在**；
+     *   * `Activity.requestFullscreenMode(int, OutcomeReceiver)` —— **调用成功**
+     *     （日志「已请求 MIUI 全屏模式」），但**窗口纹丝不动**。
+     *   ⇒ 唯一的办法是用户在 MIUI 的**最近任务**里点「全屏」按钮。
+     *
+     * ## 为什么以前会「反复提示」
+     *
+     * 以前每次退出小窗失败都弹一次 Toast，而 App 被反复拉起（每次重连都 `am start`）
+     * 就变成"连接时不停弹提示"—— 用户体验极差。
+     * ⇒ 现在**5 分钟内只弹一次**；并且 App 一旦退出小窗成功，计数立刻清零。
+     */
+    private fun showSmallWindowFailToast() {
+        val now = System.currentTimeMillis()
+        if (smallWindowToastShownAt != 0L && now - smallWindowToastShownAt < 5 * 60 * 1000L) return
+        smallWindowToastShownAt = now
+        Toast.makeText(
+            this,
+            getString(R.string.toast_small_window_fail),
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /** 上次弹「退不出小窗」提示的时刻（限流用）。 */
+    private var smallWindowToastShownAt = 0L
 
     /** 是否已经提示过小窗（避免反复弹）。 */
     private var smallWindowHintShown = false

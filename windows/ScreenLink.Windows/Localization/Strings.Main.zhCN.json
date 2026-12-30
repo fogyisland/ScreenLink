@@ -45,6 +45,7 @@
   "Main_Disconnect_Network": "网络中断（Wi-Fi 断开或网络不可达）",
   "Main_Disconnect_Protocol": "协议错误（两端版本可能不匹配）",
   "Main_Disconnect_Local": "本机主动断开",
+  "Main_Disconnect_TabletQuit": "平板端已退出投屏 —— 请在平板上重新打开 ScreenLink App（或拔插一次 USB）",
   "Main_Disconnect_Generic": "链路中断（{0}）",
   "Main_Status_ServiceRunning": "服务运行中",
   "Main_Status_ServiceNotRunning": "服务未运行",

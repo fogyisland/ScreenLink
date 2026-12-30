@@ -2878,6 +2878,120 @@ ScreenLink.Agent.dll    ← ★真正的代码在这里★
 > ⚠️ `dotnet build`（不是 publish）产出的就是 `xxx.dll` + `xxx.exe` 两个文件；
 > `ScreenLink.Windows` / `ScreenLink.Service` 大概率同理 —— **部署前先确认清楚**。
 
+### 4.21 ✅ 界面覆盖用户配置：4.18 的方案②「基线比对」已实现（2026-12-30）
+
+**做法的核心一句话**：
+> **只写用户真正改过的字段** —— 控件值和「界面上次从磁盘读到的值（基线）」一样
+> ⇒ 用户没动过 ⇒ **保留磁盘上现在的值**（可能是别的进程刚写进去的）。
+
+```csharp
+// 界面每次从磁盘刷新控件时记一份基线
+_baseline = o;          // ApplyOptionsToUi 末尾
+
+// 保存时逐字段比对
+int fps = (int)Math.Round(FpsSlider.Value);
+if (b != null && b.Fps != fps) o.Fps = fps;      // 用户没动过 → 不写（保留磁盘的值）
+```
+
+覆盖的字段：`Fps` / `Bitrate` / `TouchReturn` / `MaxWidth` / `MaxHeight` /
+`Encoder` / `RateControl` / `LinkMode` / `WifiHost` / `Port` / `BroadcastMode` /
+`SharedFolders` / `Source` + `DisplayIndex` + `DisplayName`。
+
+⚠️ **为什么不用「只写显示字段」那种小修**：
+「刷新显示器列表」那条自动路径（`SaveOptionsToDisk(Main_What_Display, announce:false)`）
+会走**整个**保存函数 → 十几个字段全被控件的旧值盖回去。
+只豁免显示字段解决不了 `Fps` / `MaxWidth` 这些 —— **基线比对才是对症的**。
+
+⚠️ **验证套路（照着跑）**：
+
+```powershell
+# 1) 记下审计日志的当前行数（**不要删它**）
+$a = "$env:ProgramData\ScreenLink\logs\config-writes.log"
+# 2) 改配置
+"" | MfTest.exe cfgtool --set Fps=20 --set MaxWidth=2880 --set MaxHeight=1800
+# 3) 把界面开起来（ScreenLink.exe --tray），等 80 秒
+# 4) 配置必须还是 Fps=20 / 2880×1800；审计日志里界面那一行的内容应与磁盘一致
+```
+
+> ⚠️ **别用 `Get-Content`/`Set-Content` 读写源码**（见血泪规则 1）；
+> 读日志文件用 `[IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)`，
+> 而且**代理/服务正在写日志时要用共享读**（`FileShare.ReadWrite`），
+> 否则会抛"文件正被另一进程使用"。
+
+### 4.22 🐛 2026-12-30 续：平板端「自由小窗」退不出 → **反复弹提示 + 画面被缩小**
+
+用户原话：**"连接的时候总是会反复提示发现额外设备"** + **"主机屏幕一缩"**。
+到这一步才把最后这环对上 —— 提示在**平板上**，画面缩小也因为**同一个原因**。
+
+#### 现象（平板端 logcat）
+
+```
+I/MainActivity: smallWindow check: container=3048 小窗=true     ← 一直是小窗
+I/MainActivity: 已请求 MIUI 全屏模式 (requestFullscreenMode(1)) ← 调用成功了
+I/MainActivity: API requestFullscreenMode(int, OutcomeReceiver)  ← API 确实存在
+```
+
+* 窗口 bounds 超出屏幕（left=558、right=3606，屏幕只有 3048 宽）——
+  **MIUI 的「自由小窗」是系统级缩放**，应用视图仍是全屏尺寸，只是整个窗口被缩小显示。
+* ⇒ 视频区只有 **3048×1628**（不是 3048×2032）→ **画面缩在中间 = 用户说的「主机屏幕一缩」**。
+
+#### ⭐ 这台 ROM 上**没有任何编程退出的接口**（实测，别再试）
+
+| API | 结果 |
+|---|---|
+| `Activity.setInFreeFormMode(boolean)` | **不存在**（HyperOS 去掉了） |
+| `Activity.setInMultiWindowMode(boolean)` | **不存在** |
+| `Activity.requestFullscreenMode(int, OutcomeReceiver)` | **调用成功但窗口纹丝不动** |
+
+App 实际存在的相关 API（`logFullscreenApis()` 打出来的）：
+`isInMultiWindowMode()` / `onMultiWindowModeChanged(boolean)` / `requestFullscreenMode(int, OutcomeReceiver)`。
+
+⇒ **唯一的办法是用户在 MIUI「最近任务」里点「全屏」**。
+（自由小窗通常是用户自己把窗口拖成小窗造成的 —— 系统日志里有
+`MiuiDesktopModeController: fullScreenToFreeformOrToBack`。）
+
+#### 🐛 真正让用户抓狂的是「反复弹提示」
+
+`scheduleSmallWindowRetry()` 失败后**每次都弹一次 Toast**
+（「无法自动退出小窗，请点最近任务里的『全屏』按钮」），
+而 Windows 端**每次重连都会 `am start` 拉起 App** → 每拉起一次就弹一次
+⇒ **"连接的时候总是会反复提示"** ✓
+
+**修法**：
+
+1. Toast **5 分钟内只弹一次**（`smallWindowToastShownAt`）；
+   退出小窗成功后计数立刻清零；
+2. `checkSmallWindow()` 的日志**只在状态变化时打**
+   （这个函数每秒被调一次，原来每秒刷一行 → 日志被刷爆）；
+3. ⚠️ **试过但**❌**的方案**：「重起一个新 task 退出自由小窗」
+   （`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK` + `finish()`）
+   —— **会变成无限重起循环**（新 task 照样是自由小窗 → 又触发退出 → 又重起…），
+   比原 bug 更糟。**别再试。**
+
+#### 🐛 配套：Windows 端要能说清「为什么连不上」
+
+平板端点了「完全退出」（或返回键按到底）→ 平板写 `quit.flag`
+→ Windows 端代理**不再自动拉起它** → 用户在电脑上只看到"连不上"，完全不知道原因。
+
+**修法**：代理把这个状态写进健康文件（`disconnectKind = "TabletQuit"`），
+界面据此显示：
+
+> **平板端已退出投屏 —— 请在平板上重新打开 ScreenLink App（或拔插一次 USB）**
+
+（新增本地化 key `Main_Disconnect_TabletQuit`，中英文各一份。）
+
+#### ⭐ 整条因果链（这一轮的"总账"）
+
+```
+Windows 端代理每 10 秒崩溃重启（DXGI 原生崩溃，4.19）
+   └→ 每次重启都 am start 重新拉起平板 App
+        └→ App 每次都进「退出自由小窗」的重试链
+             └→ 失败就弹一次 Toast   ← 用户说的「反复提示」
+                  └→ 且画面一直缩在小窗里  ← 用户说的「主机屏幕一缩」
+```
+
+⇒ **两边都修**：崩溃不再发生（4.19）+ Toast 不再刷屏（4.22）→ 现象消失。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。

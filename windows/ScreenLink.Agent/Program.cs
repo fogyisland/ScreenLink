@@ -1478,8 +1478,15 @@ internal static partial class Program
             displayModes: disp.Modes,
             encoderHardware: runner.EncoderIsHardware,
             linkConnected: runner.IsLinkConnected,
-            disconnectKind: runner.LastDisconnectKind.ToString(),
-            disconnectReason: runner.LastDisconnectReason,
+            // ⚠️ 平板端「手动退出」时，断线类别用它（2026-12-30）——
+            //    界面据此提示"平板端已退出投屏，请重新打开 App"，
+            //    否则用户只看到"连不上"，完全不知道原因。
+            disconnectKind: runner.TabletQuitRequested
+                ? "TabletQuit"
+                : runner.LastDisconnectKind.ToString(),
+            disconnectReason: runner.TabletQuitRequested
+                ? "平板端已退出投屏（平板上点了「完全退出」或返回键到底）"
+                : runner.LastDisconnectReason,
             peers: runner.BroadcastPeers,
             broadcastMode: runner.BroadcastMode,
             receiveDirectory: FileTransferChannel.ReceiveDirectory,

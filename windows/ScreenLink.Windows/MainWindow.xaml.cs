@@ -1476,6 +1476,9 @@ public partial class MainWindow : Window
             "NetworkError" => "Main_Disconnect_Network",
             "ProtocolError" => "Main_Disconnect_Protocol",
             "LocalShutdown" => "Main_Disconnect_Local",
+            // ⚠️ 平板端「用户手动退出投屏」→ 代理不会再自动拉起它，
+            //    不说清楚的话用户只看到"连不上"，完全不知道要做什么。
+            "TabletQuit" => "Main_Disconnect_TabletQuit",
             _ => "",
         };
 

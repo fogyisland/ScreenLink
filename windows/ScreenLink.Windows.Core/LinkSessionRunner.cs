@@ -603,6 +603,16 @@ public sealed class LinkSessionRunner : IAsyncDisposable
     /// </summary>
     public string LastDisconnectReason { get; private set; } = "";
 
+    /// <summary>
+    /// 平板端是不是「用户手动退出投屏」了（平板上写了 quit.flag）。
+    ///
+    /// 这时代理**不会**再自动拉起 App（用户的退出意图要尊重），
+    /// 于是 Windows 端看起来就是"怎么都连不上" —— 用户完全不知道原因。
+    /// ⇒ 健康文件把这个状态带上去，界面据此明确提示
+    /// 「平板端已退出投屏，请重新打开 App」。
+    /// </summary>
+    public bool TabletQuitRequested { get; private set; }
+
     /// <summary>最近一次断开的时间（UTC）；<see cref="DateTime.MinValue"/> = 没断过。</summary>
     public DateTime LastDisconnectAt { get; private set; } = DateTime.MinValue;
 
@@ -1854,6 +1864,13 @@ public sealed class LinkSessionRunner : IAsyncDisposable
                     quitRequested = await _adb.IsAndroidAppQuitRequestedAsync(serial);
                 }
                 catch { /* 读不到标记就当没有 */ }
+
+                // ⚠️ **把「平板端已手动退出」这个状态记下来**（2026-12-30）。
+                //    代理这时会安静地等着（不建隧道、不连），
+                //    用户在 Windows 端看到的却是"连不上"却不知道为什么 ——
+                //    健康文件会带上这个标志，界面据此明确告诉用户
+                //    「平板端已退出投屏，请重新打开 App」。
+                TabletQuitRequested = quitRequested;
 
                 if (quitRequested && _deviceDisappeared)
                 {

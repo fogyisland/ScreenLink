@@ -45,6 +45,7 @@
   "Main_Disconnect_Network": "network lost (Wi-Fi disconnected or unreachable)",
   "Main_Disconnect_Protocol": "protocol error (the two versions may not match)",
   "Main_Disconnect_Local": "disconnected by this PC",
+  "Main_Disconnect_TabletQuit": "the tablet stopped casting — reopen the ScreenLink app on the tablet (or replug USB)",
   "Main_Disconnect_Generic": "link interrupted ({0})",
   "Main_Status_ServiceRunning": "Service running",
   "Main_Status_ServiceNotRunning": "Service not running",
