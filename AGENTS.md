@@ -3075,6 +3075,46 @@ APP: upscale: container=3048x1695 rect=2724x1695 video=2880x1792 windowScale=1.0
 **最终效果**（实测）：流 **2880×1792 @ 20fps**（静止时 5fps），
 平板 `windowScale=1.0 → 0.9458`（**1:1 不放大**，字是锐的）。
 
+### 4.24 ✅ v1.0.1 发布（2026-12-30）
+
+* **tag** `v1.0.1` → commit `caed124`
+* **GitHub Release**：https://github.com/fogyisland/ScreenLink/releases/tag/v1.0.1
+* **资产**（10 个，每个包都带 `.sha256`）：
+  `ScreenLink-1.0.1-win-x64.msi`（英文）、
+  `ScreenLink-1.0.1-win-x64-zh-CN.msi`（中文）、
+  `ScreenLink-1.0.1-android.apk`、
+  两个 `.wixpdb`（MSI 调试符号）
+* **校验和三方一致** ✅：本地 `Get-FileHash` = `.sha256` 文件 = 从 GitHub 下载回来的那份
+
+**这一版的内容**（一整串互相叠加的 bug，见 4.19 / 4.20 / 4.22 / 4.23）：
+
+| # | 修的东西 | 在哪 |
+|---|---|---|
+| ① | DXGI 守卫漏判虚拟屏 → 原生崩溃 0xC0000005 → 代理每 10 秒重启 | Core |
+| ② | 副屏分辨率同步每 30 秒重启设备节点的死循环 | Agent |
+| ③ | 自适应缩放的锁改成由配置驱动（流不再停在 80%） | Agent |
+| ④ | 界面保存改成**基线比对**（只写用户真正改过的字段） | UI |
+| ⑤ | 平板端退出小窗失败不再反复弹 Toast（5 分钟一次） | Android |
+| ⑥ | 平板端**返回键**改成只收起界面，不再自杀 | Android |
+| ⑦ | 界面明确提示「平板端已退出投屏」 | Core/Agent/UI |
+| ⑧ | 安卓端版本号对齐到 1.0.1（versionCode 1→2） | Android |
+| ⑨ | `cfgtool` 不用密码也能读写加密配置（走服务侧机器密钥） | MfTest |
+
+**发布时的实测状态**：服务 Running · 代理 1 个 · 流 **2880×1792**（Fps=20，静止降到 5）
+· 拓扑 Extend / 2 块屏 · 平板端 1:1 不放大（`windowScale 1.0 → 0.946`）· 崩溃 0 次。
+
+> ⚠️ **发布前的清单**（照着做，别跳）：
+> 1. `dotnet build`（改了 Core 一定要 `--no-incremental`）
+> 2. `installer\build-msi.ps1`（含 `msiexec /a` 验证）
+> 3. `D:\packageAPK\package-apk.ps1 -BuildType release`（**不要**带 `-Install` 就发版）
+> 4. `git tag -a v1.0.1` + `git push origin v1.0.1`
+> 5. `gh release create v1.0.1 --notes-file ... <资产>`
+> 6. 校验和自检：本地 vs `.sha256` 文件 vs 从 GitHub 下载回来的那份，**三者一致**
+>
+> ⚠️ **安卓端版本号要跟着发布版本走**（`app/build.gradle.kts` 的 `versionCode` / `versionName`）——
+>   以前一直写 1.0，发布出去的包却叫 1.0.1，平板上「关于」显示的版本对不上。
+>   这两个值**不参与协议握手**（协议版本是 `Protocol.kt` 的 `PROTOCOL_VERSION = 2`），改它不影响连通性。
+
 ### 5. 仍留着的
 
 - 配对码 6 位 + 无 TLS（抓包可离线穷举）—— 架构级，见第六节。
